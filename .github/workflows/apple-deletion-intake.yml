@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - 'trust_voice_account_deletion.py'
+      - 'trust_voice_account_erasure.py'
+      - 'trust_voice_signaling.py'
+      - 'tests/test_account_erasure_pg.py'
       - 'tests/test_circle_apple_deletion_intake.py'
       - 'main.py'
       - '.github/workflows/apple-deletion-intake.yml'
@@ -10,11 +13,27 @@ on:
     branches: [main]
     paths:
       - 'trust_voice_account_deletion.py'
+      - 'trust_voice_account_erasure.py'
+      - 'trust_voice_signaling.py'
+      - 'tests/test_account_erasure_pg.py'
       - 'tests/test_circle_apple_deletion_intake.py'
   workflow_dispatch:
 jobs:
   verified-deletion-intake:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: erasure_test
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: erasure_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U erasure_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      VERIFYD_ACCOUNT_ERASURE_TEST_PG_URL: postgresql://erasure_test:disposable_ci_only@localhost:5432/erasure_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,3 +46,4 @@ jobs:
         run: |
           python -m py_compile trust_voice_account_deletion.py main.py tests/test_circle_apple_deletion_intake.py
           python -m unittest discover -s tests -p 'test_circle_apple_deletion_intake.py' -v
+          python -m unittest discover -s tests -p 'test_account_erasure_pg.py' -v
