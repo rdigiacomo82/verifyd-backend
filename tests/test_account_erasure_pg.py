@@ -116,4 +116,20 @@ class ErasureTests(unittest.TestCase):
         self.run_delete()
         with self.assertRaises(HTTPException):self.run_delete()
 
+
+    def test_real_signed_tokens_stop_working_after_erasure(self):
+        from fastapi import HTTPException
+        import trust_voice_signaling as signaling
+        from trust_voice_messages import _identity_from_bearer
+        import time
+        with patch.object(signaling,'get_db',db),patch.object(signaling,'ensure_persistent_session_schema'),patch.object(signaling,'_secret',return_value=b'disposable-test-secret'):
+            persistent=signaling._sign({'purpose':'trust_voice_session','identity_id':'alice','session_id':'s1'})
+            legacy=signaling._sign({'purpose':'trust_voice_session','identity_id':'alice','exp':int(time.time())+3600})
+            self.assertEqual(_identity_from_bearer('Bearer '+persistent)['id'],'alice')
+            self.run_delete()
+            for token in (persistent,legacy):
+                with self.assertRaises(HTTPException) as exc:
+                    _identity_from_bearer('Bearer '+token)
+                self.assertEqual(exc.exception.status_code,401)
+
 if __name__=='__main__':unittest.main()
