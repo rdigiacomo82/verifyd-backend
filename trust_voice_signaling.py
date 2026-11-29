@@ -1680,6 +1680,28 @@ def verify_session(
     }
 
 
+@router.get(
+    "/session/me"
+)
+def get_session_identity(
+    authorization: Optional[str] = Header(
+        default=None
+    ),
+):
+    """Return the minimal, server-bound identity for an active session."""
+    _require_enabled()
+    token = _token_from_authorization(authorization)
+    payload = _verify_token(token)
+    identity_id = str(payload.get("identity_id") or "").strip()
+    identity = _identity_by_id(identity_id)
+    if not identity:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "invalid_session"},
+        )
+    return {"ok": True, "identity": _public_identity(identity)}
+
+
 @router.post(
     "/session/revoke"
 )
