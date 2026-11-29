@@ -812,6 +812,8 @@ def _verify_token(
                 "expired"
             )
 
+        if not _identity_by_id(identity_id):
+            raise ValueError("identity no longer active")
         return payload
 
     except HTTPException:
