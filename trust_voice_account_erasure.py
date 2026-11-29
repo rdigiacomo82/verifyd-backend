@@ -86,6 +86,8 @@ PRIVATE_ROWS = {
     'verifyd_safety_training_members': ('identity_id',),
     'verifyd_safety_training_guardians': ('guardian_id',),
     'verifyd_safety_managed_roster_previews': ('admin_id',),
+    'verifyd_safety_comms_preferences': ('guardian_id',),
+    'verifyd_safety_comms_recipients': ('guardian_id',),
     'verifyd_safety_student_device_sessions': ('student_id',),
     'verifyd_safety_student_device_codes': ('student_id',),
     'verifyd_safety_student_email_bindings': ('student_id',),
@@ -214,6 +216,11 @@ def erase_in_transaction(cur, actor):
     if 'verifyd_circle_email_received_events' in tables and 'verifyd_circle_email_messages' in tables:
         cur.execute("""DELETE FROM verifyd_circle_email_received_events WHERE mail_id IN
             (SELECT mail_id FROM verifyd_circle_email_messages WHERE owner_id=%s OR sender_id=%s)""", (identity_id,identity_id))
+    if 'verifyd_safety_comms_posts' in tables:
+        for table in ('verifyd_safety_comms_attachments','verifyd_safety_comms_recipients'):
+            if table in tables:
+                cur.execute(sql.SQL('DELETE FROM {} WHERE post_id IN (SELECT post_id FROM verifyd_safety_comms_posts WHERE author_id=%s)').format(sql.Identifier(table)), (identity_id,))
+        _delete(cur, tables, 'verifyd_safety_comms_posts', ('author_id',), identity_id)
     if 'verifyd_voice_community_posts' in tables:
         for table in ('verifyd_voice_community_alerts','verifyd_voice_community_rsvps',
                       'verifyd_voice_community_reports','verifyd_voice_community_moderation_audit',
