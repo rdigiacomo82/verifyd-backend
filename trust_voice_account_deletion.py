@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from database import get_db
@@ -129,10 +129,13 @@ def _notify_operator(receipt: str):
 
 @router.post("/account-deletion",status_code=202)
 def create_deletion_request(payload: DeleteRequest,
-                            authorization: Optional[str] = Header(default=None)):
+                            authorization: Optional[str] = Header(default=None),
+                            background_tasks: BackgroundTasks = None):
     actor = _actor(authorization)
     _require_intake_ready()
     identity_id = str(actor["id"])
+    if os.getenv('VERIFYD_ACCOUNT_ERASURE_IMMEDIATE', '').lower() in {'1','true','yes','on'}:
+        return _erase_now(actor, background_tasks)
     _schema()
     newly_created = False
     with get_db() as conn:
@@ -240,3 +243,55 @@ def confirm_manual_erasure(payload:ConfirmErasure,
             raise HTTPException(404,detail={"error":"pending_deletion_request_not_found"})
     return {"ok":True,"request_id":row["request_id"],
             "status":"completed","deletion_complete":True}
+
+
+async def _disconnect_deleted_account(identity_id):
+    from trust_voice_signaling import _connections
+    for websocket in list(_connections.get(identity_id, ())):
+        try:
+            await websocket.send_json({'type':'session_revoked','reason':'account_deleted'})
+            await websocket.close(code=4401)
+        except Exception:
+            pass
+
+
+def _notify_completion(address):
+    if not address:
+        return
+    try:
+        from emailer import FROM_NAME, FROM_ADDRESS, _send
+        _send({'from':f'{FROM_NAME} <{FROM_ADDRESS}>', 'to':[address],
+               'subject':'Your VeriFYD Circle account has been deleted',
+               'html':'<p>Your VeriFYD Circle account and private Circle data have been removed and access revoked.</p>'
+                      '<p>Shared school records are managed separately by the school. Copies of messages already delivered outside VeriFYD cannot be recalled.</p>'
+                      '<p>Deleting the account does not cancel an Apple or PayPal subscription. Manage billing with the payment provider.</p>'})
+    except Exception:
+        log.warning('Account deletion completion email unavailable')
+
+
+def _erase_now(actor, background_tasks=None):
+    from trust_voice_account_erasure import erase_in_transaction
+    _schema()
+    receipt = 'tvdel_' + uuid.uuid4().hex
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', ('account_deletion:' + str(actor['id']),))
+        cur.execute('SELECT * FROM verifyd_identities WHERE id=%s FOR UPDATE', (str(actor['id']),))
+        locked = cur.fetchone()
+        if not locked or locked['status'] != 'active':
+            raise HTTPException(401, detail={'message':'This account is no longer active.'})
+        placeholder = erase_in_transaction(cur, dict(locked))
+        # Resolve the earlier manual request without leaving the deleted identity
+        # in the receipt ledger. Nothing is marked completed before erasure.
+        cur.execute("DELETE FROM verifyd_voice_account_deletion_requests WHERE identity_id=%s", (placeholder,))
+        cur.execute("""INSERT INTO verifyd_voice_account_deletion_requests
+            (request_id,identity_id,created_at,target_completion_at,status,completed_at,operator_note)
+            VALUES(%s,%s,NOW(),NOW(),'completed',NOW(),'Synchronous account erasure completed')""", (receipt,placeholder))
+    if background_tasks is not None:
+        background_tasks.add_task(_disconnect_deleted_account, str(actor['id']))
+        background_tasks.add_task(_notify_completion, str(locked.get('email_lower') or ''))
+    return {'ok':True,'request_id':receipt,'status':'completed',
+            'account_deleted':True,'deletion_complete':True,'sessions_revoked':True,
+            'manual_processing':False,'subscription_cancellation_separate':True,
+            'shared_school_records_separate':True,
+            'message':'Your account has been deleted and signed-in access has been revoked. Shared school records are managed separately by the school. Subscription cancellation is separate.'}
