@@ -98,7 +98,7 @@ class SchoolOwnerApprovalTests(unittest.TestCase):
 
     def test_owner_notification_address_is_fixed_and_not_applicant_controlled(self):
         self.assertEqual(reg._OWNER_NOTIFICATION_ADDRESS, "support@vfvid.com")
-        self.assertEqual(reg._OWNER_NOTIFICATION_FROM, "VeriFYD Safety <support@vfvid.com>")
+        self.assertEqual(reg._OWNER_NOTIFICATION_FROM, "VeriFYD Safety <noreply@vfvid.com>")
         self.assertEqual(reg._OWNER_DASHBOARD_URL, "https://vfvid.com/admin")
 
     def test_email_failure_does_not_grant_school_access(self):
@@ -121,6 +121,7 @@ class SchoolOwnerApprovalTests(unittest.TestCase):
         import inspect
         source = inspect.getsource(reg._send_owner_application_notification)
         self.assertIn("Idempotency-Key", source)
+        self.assertIn("VeriFYD-Safety-Transactional/1.0", source)
         self.assertIn("No school access has been granted", source)
         self.assertNotIn("principal_application_approved", source)
 
