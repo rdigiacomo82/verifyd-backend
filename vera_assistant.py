@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import os
 import re
 import threading
@@ -32,6 +31,7 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1, max_length=8)
+    external_processing_consent: bool
 
 
 class SupportRequest(BaseModel):
@@ -106,6 +106,8 @@ def vera_health():
 @router.post("/chat")
 def vera_chat(payload: ChatRequest, request: Request):
     _rate_limit(request, "chat", 20)
+    if not payload.external_processing_consent:
+        raise HTTPException(400, detail="Consent is required before VERA sends your question to its AI service.")
     api_key = _openai_key()
     if not api_key:
         raise HTTPException(503, detail="VERA chat is temporarily unavailable. Please contact support@vfvid.com.")
@@ -157,8 +159,9 @@ def vera_chat(payload: ChatRequest, request: Request):
                 if part.get("type") == "output_text" and part.get("text"):
                     answer_parts.append(part["text"])
                     for annotation in part.get("annotations", []):
-                        if annotation.get("type") == "url_citation" and annotation.get("url", "").startswith("https://"):
-                            source = {"url": annotation["url"], "title": annotation.get("title") or annotation["url"]}
+                        citation = annotation.get("url_citation", annotation)
+                        if annotation.get("type") == "url_citation" and citation.get("url", "").startswith("https://"):
+                            source = {"url": citation["url"], "title": citation.get("title") or citation["url"]}
                             if source not in sources:
                                 sources.append(source)
         answer = "\n\n".join(answer_parts).strip()
@@ -199,7 +202,7 @@ def create_support_case(payload: SupportRequest, request: Request):
         raise HTTPException(503, detail="Support request delivery is temporarily unavailable. Please email support@vfvid.com.")
 
     _ensure_schema()
-    case_id = "VERA-" + uuid.uuid4().hex[:20].upper()
+    case_id = "VERA-" + uuid.uuid4().hex.upper()
     now = datetime.now(timezone.utc)
     with get_db() as conn:
         cur = conn.cursor()
@@ -207,7 +210,6 @@ def create_support_case(payload: SupportRequest, request: Request):
             VALUES(%s,%s,%s,%s,'open',%s,%s)""", (case_id, email, payload.area, payload.summary.strip(), now, now))
 
     from_email = os.getenv("VERA_FROM_EMAIL", "support@vfvid.com").strip()
-    safe_summary = html.escape(payload.summary.strip())
     received = _resend_send(resend_key, from_email, "support@vfvid.com", f"VERA support case {case_id} · {payload.area}",
         f"Case: {case_id}\nArea: {payload.area}\nReply email: {email}\n\n{payload.summary.strip()}")
     receipt = _resend_send(resend_key, from_email, email, f"VeriFYD support request received · {case_id}",
@@ -224,7 +226,7 @@ def create_support_case(payload: SupportRequest, request: Request):
 def track_support_case(case_id: str, request: Request):
     _rate_limit(request, "track", 30)
     normalized = case_id.strip().upper()
-    if not re.fullmatch(r"VERA-[A-F0-9]{20}", normalized):
+    if not re.fullmatch(r"VERA-[A-F0-9]{32}", normalized):
         raise HTTPException(404, detail="No matching support case was found.")
     _ensure_schema()
     with get_db() as conn:
@@ -246,7 +248,7 @@ def update_support_case(case_id: str, payload: TicketStatusUpdate,
     if not configured or not x_admin_key or not hmac.compare_digest(configured, x_admin_key.strip()):
         raise HTTPException(401, detail="Unauthorized.")
     normalized = case_id.strip().upper()
-    if not re.fullmatch(r"VERA-[A-F0-9]{20}", normalized):
+    if not re.fullmatch(r"VERA-[A-F0-9]{32}", normalized):
         raise HTTPException(404, detail="No matching support case was found.")
     _ensure_schema()
     with get_db() as conn:
