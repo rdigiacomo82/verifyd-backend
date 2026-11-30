@@ -60,6 +60,8 @@ on:
       - 'tests/test_school_staff_invites_and_family_interest.py'
       - 'tests/test_school_family_bulk_review.py'
       - 'tests/test_school_staff_auto_prefix.py'
+      - 'trust_voice_safety_apple_review.py'
+      - 'tests/test_safety_apple_review.py'
       - '.github/workflows/verifyd-safety-training.yml'
       - 'main.py'
   push:
@@ -124,6 +126,8 @@ on:
       - 'tests/test_school_staff_invites_and_family_interest.py'
       - 'tests/test_school_family_bulk_review.py'
       - 'tests/test_school_staff_auto_prefix.py'
+      - 'trust_voice_safety_apple_review.py'
+      - 'tests/test_safety_apple_review.py'
       - '.github/workflows/verifyd-safety-training.yml'
 jobs:
   training-contract:
@@ -169,3 +173,4 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_school_unified_student_office.py' -v
       - run: python -m unittest discover -s tests -p 'test_school_auto_guardian_routing_directory.py' -v
       - run: python -m unittest discover -s tests -p 'test_school_student_conduct.py' -v
+      - run: python -m unittest discover -s tests -p 'test_safety_apple_review.py' -v

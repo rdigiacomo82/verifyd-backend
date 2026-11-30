@@ -713,6 +713,10 @@ def _verify_token(
             ).decode("utf-8")
         )
 
+        if payload.get("purpose") == "safety_apple_review_v1":
+            from trust_voice_safety_apple_review import verify_scope
+            return verify_scope(payload)
+
         if (
             payload.get("purpose")
             != "trust_voice_session"
