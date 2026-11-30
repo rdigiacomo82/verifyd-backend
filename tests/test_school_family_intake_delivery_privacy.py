@@ -71,7 +71,8 @@ class FamilyIntakeDeliveryPrivacyContracts(unittest.TestCase):
         self.assertIn("recipient_hash=%s",reserve)
         send=inspect.getsource(electronic.send_schoolwide_campaign)
         self.assertIn("campaign_id",send)
-        self.assertIn("student_refs=refs_for_email",send)
+        self.assertIn("student_refs,created_by",send)
+        self.assertIn('if str(r["guardian_email"]).strip().lower()==email',send)
         self.assertNotIn("s.first_name",send)
         self.assertIn("skipped_due_to_quota_or_recent_send",send)
 
