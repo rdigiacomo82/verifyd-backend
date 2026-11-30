@@ -45,9 +45,11 @@ class SchoolSafetyChoiceContractTests(unittest.TestCase):
             expected_revision=0,
             choices=[catalog.SafetyChoice(**item) for item in catalog.default_choices()])
 
-    def test_twelve_defaults_and_free_text_other(self):
+    def test_thirteen_defaults_and_free_text_other(self):
         choices = catalog.default_choices()
-        self.assertEqual(len(choices), 12)
+        self.assertEqual(len(choices), 13)
+        self.assertEqual(choices[0]["id"], "lock_down")
+        self.assertEqual(choices[0]["label"], "Lock Down in place until further notice")
         self.assertEqual(choices[-1]["id"], "other")
         self.assertEqual(choices[-1]["category"], "other")
         self.assertFalse(choices[-1]["hint"])
