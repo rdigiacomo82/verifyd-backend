@@ -97,6 +97,17 @@ def _openai_key() -> str:
     return os.getenv("OPENAI_API_KEY", "").strip()
 
 
+def _school_safety_runtime_context() -> str:
+    """Read only public feature flags; never inspect or return school/user records."""
+    try:
+        from trust_voice_school_safety_training import health as school_safety_health
+        status = school_safety_health()
+        keys = ("training_enabled", "live_emergency_delivery", "location_sharing", "emergency_services_connected")
+        return "Current Safety service status: " + ", ".join(f"{key}={bool(status.get(key))}" for key in keys) + "."
+    except Exception:
+        return "Current Safety service status is unavailable; do not assume alerts are enabled or delivered."
+
+
 @router.get("/health")
 def vera_health():
     return {"assistant": "VERA", "chat_available": bool(_openai_key()),
@@ -117,17 +128,24 @@ def vera_chat(payload: ChatRequest, request: Request):
         if _looks_like_direct_identifier(message["content"]):
             raise HTTPException(400, detail="Please remove email addresses, phone numbers, and other identifying details before asking VERA.")
 
+    product_manual = (
+        "VeriFYD PRODUCT GUIDE (authoritative app behavior): "
+        "Trust Voice is the communications app at /voice. Users create or sign into a Trust Voice ID with an email verification code; never request an email password or verification code. "
+        "The /voice home includes Messages, My Trust Circle, call and video-call controls, Groups, Calendar, Community Board, VeriFYD Email, Circle Activities, My Progress, and Settings. "
+        "Trust Circle members are found by exact VeriFYD @handle. Call privacy is managed in Settings. Microphone/camera permission is needed for the corresponding call feature; network conditions may route WebRTC through a relay. "
+        "The main call control also provides a five-second hold for a Trust Circle distress alert; this is not a 911 call and does not guarantee receipt. Trust Voice includes a separate Text-to-911 option that prepares a native phone message; the person must review, manually send, and monitor it, and local Text-to-911 availability varies. "
+        "Accessibility options include adaptive access for switch and eye-gaze users when configured on the device. Avoid promising a device-specific permission or locked-screen behavior; explain that OS settings and device support can affect it. "
+        "VeriFYD Safety is at /Safety (lowercase /safety redirects there). It has school representative/Principal, family/guardian, student, and existing-account flows. School roles require authorization; a registration or invitation by itself does not grant school access. Guardians use school-issued invitations and acknowledge the assigned student; students use the school-approved account/device flow. "
+        "Where enabled, the student alert flow is: hold the Safety control five seconds, choose a school-approved situation, review details, then hold SEND five seconds. A saved report ID means a record was stored; it does not prove that a guardian or staff device received or read a notification. Safety reports and private follow-up are reviewed in the authorized signed-in Safety app; VERA cannot read them. "
+        "VERA’s support form sends a request to VeriFYD support and returns an opaque VERA case ID; the Track case tab checks that support case. This is separate from a Safety incident. "
+        "Do not invent unavailable account controls, permissions, emergency routing, or notification guarantees. Use current product context before public web search; public search may be used for general outside information only, never for private incident details. "
+    )
     instructions = (
-        "You are VERA, VeriFYD's website guide for vfvid.com/voice (Trust Voice) and vfvid.com/safety (VeriFYD Safety). "
-        "Give concise step-by-step navigation help. Never claim to have accessed, changed, sent, or tracked a private account, alert, or incident. "
-        "Direct users to sign in and use the relevant app's own incident inbox for Safety reports and /voice call/message history for Trust Voice. "
-        "Do not ask for or process student, child, guardian, health, account credential, or other sensitive personal information. "
-        "Do not claim VeriFYD calls, texts, or dispatches 911. In immediate danger, tell the user to call 911 directly or use Text-to-911 where locally supported and follow their organization's emergency plan. "
-        "For current product facts, use the provided VeriFYD context and official public pages. External web search is allowed only for general public information; never search for or transmit personal incident details. "
-        "If uncertain about VeriFYD functionality, say so and offer the support request tool. Do not invent product behavior. "
-        "Current product context: Trust Voice is the /voice communications app. VeriFYD Safety is at /safety and includes school workflows. "
-        "Safety alert delivery and receipt must not be represented as guaranteed; a saved incident record is not proof a recipient saw it. VeriFYD has no automatic 911 connection. "
-        "VERA support cases receive opaque VERA case IDs. Safety incident records themselves must be viewed inside the authorized signed-in Safety app."
+        "You are VERA, VeriFYD's website guide for vfvid.com/voice and vfvid.com/safety. Give concise, numbered navigation steps when useful. "
+        "Never claim to have accessed, changed, sent, or tracked a private account, alert, or incident. Never ask for student, child, guardian, health, account credential, or other sensitive personal information. "
+        "VeriFYD does not automatically call, text, or dispatch 911. In immediate danger, tell the user to call 911 directly or use Text-to-911 where locally supported and follow their organization's emergency plan. Do not tell anyone to wait for VERA or the app. "
+        "A saved incident record or provider acceptance is not proof of device delivery or human receipt. If uncertain about app behavior, say so and offer the support request tool. "
+        + product_manual + _school_safety_runtime_context()
     )
     try:
         response = requests.post(
