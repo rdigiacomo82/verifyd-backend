@@ -29,7 +29,7 @@ class SchoolSafetyTrainingTests(unittest.TestCase):
         )
         self.assertTrue(result["stored_on_server"])
         self.assertEqual(result["incident_reports"], 12)
-        self.assertEqual(result["delivery_status"], "TRAINING_RECORD_ONLY")
+        self.assertEqual(result["delivery_status"], "NO_TEST_PUSH_GATE")
         self.assertFalse(result["staff_notified"])
         self.assertFalse(result["parents_notified"])
         self.assertFalse(result["emergency_services_notified"])
