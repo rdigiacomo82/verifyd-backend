@@ -162,7 +162,7 @@ class RosterRoleEdit(BaseModel):
 
 # A notification is informational only. A message or link never grants school access.
 _OWNER_NOTIFICATION_ADDRESS = "support@vfvid.com"
-_OWNER_NOTIFICATION_FROM = "VeriFYD Safety <support@vfvid.com>"
+_OWNER_NOTIFICATION_FROM = "VeriFYD Safety <noreply@vfvid.com>"
 _OWNER_DASHBOARD_URL = "https://vfvid.com/admin"
 
 
@@ -221,6 +221,7 @@ def _send_owner_application_notification(application_id: str) -> str:
             headers={
                 "Authorization": "Bearer " + key,
                 "Content-Type": "application/json",
+                "User-Agent": "VeriFYD-Safety-Transactional/1.0",
                 "Idempotency-Key": "verifyd-safety-application-" + application_id,
             },
         )
@@ -336,6 +337,7 @@ def _send_principal_decision_notification(application_id: str) -> str:
             headers={
                 "Authorization": "Bearer " + api_key,
                 "Content-Type": "application/json",
+                "User-Agent": "VeriFYD-Safety-Transactional/1.0",
                 "Idempotency-Key": "verifyd-safety-decision-" + application_id,
             },
         )
