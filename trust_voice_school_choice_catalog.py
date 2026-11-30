@@ -21,6 +21,7 @@ _lock = threading.Lock()
 _ready = False
 
 DEFAULT_CHOICES = (
+    ("lock_down", "Lock Down in place until further notice", "active_threat", "Follow the school’s established lockdown instructions and remain in place until further notice."),
     ("weapon", "Weapon or immediate threat", "active_threat", "I observed a possible weapon or immediate threat at school."),
     ("unsafe_person", "Unknown or threatening person", "active_threat", "There is an unfamiliar person or someone making threats near me."),
     ("fight", "Fight or physical violence", "violence", "I witnessed a fight or someone being physically hurt."),
