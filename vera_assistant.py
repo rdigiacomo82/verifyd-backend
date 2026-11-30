@@ -89,6 +89,7 @@ def _ensure_schema() -> None:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )""")
             cur.execute("CREATE INDEX IF NOT EXISTS verifyd_vera_support_created ON verifyd_vera_support_cases(created_at DESC)")
+            cur.execute("DELETE FROM verifyd_vera_support_cases WHERE status='resolved' AND created_at < NOW() - INTERVAL '180 days'")
         _schema_ready = True
 
 
@@ -209,7 +210,7 @@ def create_support_case(payload: SupportRequest, request: Request):
         cur.execute("""INSERT INTO verifyd_vera_support_cases(case_id,contact_email,area,summary,status,created_at,updated_at)
             VALUES(%s,%s,%s,%s,'open',%s,%s)""", (case_id, email, payload.area, payload.summary.strip(), now, now))
 
-    from_email = os.getenv("VERA_FROM_EMAIL", "support@vfvid.com").strip()
+    from_email = os.getenv("VERA_FROM_EMAIL", "noreply@vfvid.com").strip()
     received = _resend_send(resend_key, from_email, "support@vfvid.com", f"VERA support case {case_id} · {payload.area}",
         f"Case: {case_id}\nArea: {payload.area}\nReply email: {email}\n\n{payload.summary.strip()}")
     receipt = _resend_send(resend_key, from_email, email, f"VeriFYD support request received · {case_id}",
