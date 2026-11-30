@@ -74,7 +74,8 @@ class FamilyIntakeDeliveryPrivacyContracts(unittest.TestCase):
         self.assertIn("student_refs,created_by",send)
         self.assertIn('if str(r["guardian_email"]).strip().lower()==email',send)
         self.assertNotIn("s.first_name",send)
-        self.assertIn("skipped_due_to_quota_or_recent_send",send)
+        self.assertIn("already_pending",send)
+        self.assertIn("deferred_by_quota",send)
 
 
 if __name__=="__main__":
