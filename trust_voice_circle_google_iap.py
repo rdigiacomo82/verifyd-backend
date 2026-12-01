@@ -270,9 +270,6 @@ def verify(payload: VerifyRequest):
             raise HTTPException(403, detail={"error": "google_play_account_mismatch"})
         if not active:
             raise HTTPException(403, detail={"error": "google_play_subscription_inactive"})
-        acknowledgement = str(resource.get("acknowledgementState") or "")
-        if acknowledgement != "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED":
-            _acknowledge(payload.purchase_token)
         token_hash = _token_hash(payload.purchase_token)
         cur.execute("""
             INSERT INTO circle_google_iap_owners(purchase_token_hash,circle_identity_id)
@@ -283,6 +280,9 @@ def verify(payload: VerifyRequest):
         owner = cur.fetchone()
         if not owner or str(owner["circle_identity_id"]) != identity_id:
             raise HTTPException(409, detail={"error": "google_purchase_claimed_by_other_account"})
+        acknowledgement = str(resource.get("acknowledgementState") or "")
+        if acknowledgement != "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED":
+            _acknowledge(payload.purchase_token)
         cur.execute("""
             INSERT INTO circle_google_iap_entitlements
               (purchase_token_hash,circle_identity_id,package_name,product_id,base_plan_id,
