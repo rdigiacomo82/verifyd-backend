@@ -34,13 +34,63 @@ def _enabled():
     return os.getenv("VERIFYD_SAFETY_PRINCIPAL_ALERTS_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _automatic_enabled():
+    return os.getenv("VERIFYD_SAFETY_STAFF_AUTO_ACTIVATION_ENABLED", "false").strip().lower() in {"1","true","yes","on"}
+
+
+def _readiness(cur, school_id):
+    # An approved application and current school signoff are prerequisites,
+    # not substitutes for the separately versioned operational agreement.
+    cur.execute("""SELECT EXISTS(SELECT 1 FROM verifyd_safety_school_applications a
+        WHERE a.school_id=%s AND a.status='approved' AND a.reviewed_by IS NOT NULL) AS approved,
+        EXISTS(SELECT 1 FROM verifyd_safety_live_school_activation l
+        WHERE l.school_id=%s AND l.active=FALSE) AS suspended,
+        EXISTS(SELECT 1 FROM verifyd_safety_staff_operational_ack o
+        JOIN verifyd_safety_training_members m ON m.school_id=o.school_id
+          AND m.identity_id=o.principal_id AND m.role='principal'
+        JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active'
+        WHERE o.school_id=%s AND o.policy_version='2026-12-01.staff-operational.v1'
+          AND o.revoked_at IS NULL) AS acknowledged""",(school_id,school_id,school_id))
+    row = cur.fetchone() or {}
+    from trust_voice_school_safety_consents import _school_accepted
+    from trust_voice_push import _enabled as push_enabled, _configured as push_configured
+    accepted = bool(row.get("approved") and _school_accepted(cur,school_id))
+    backups = 0
+    if accepted:
+        cur.execute("""SELECT count(*) AS n FROM verifyd_safety_school_admin_delegations d
+            JOIN verifyd_safety_training_members m ON m.school_id=d.school_id
+                AND m.identity_id=d.identity_id AND m.role='responder'
+            JOIN verifyd_identities i ON i.id=d.identity_id AND i.status='active'
+            WHERE d.school_id=%s AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL""",(school_id,))
+        backups = int((cur.fetchone() or {}).get("n") or 0)
+    return {"approved":accepted,"suspended":bool(row.get("suspended")),
+        "acknowledged":bool(row.get("acknowledged")),"accepted_backups":backups,
+        "push_configured":bool(push_enabled() and push_configured()),
+        "automatic_enabled":_automatic_enabled()}
+
+
+def _auto_ready(cur,school_id):
+    if not _automatic_enabled():
+        return False
+    r = _readiness(cur,school_id)
+    return bool(r["approved"] and not r["suspended"] and r["acknowledged"]
+        and r["accepted_backups"] and r["push_configured"])
+
+
 def _gate(cur, school_id):
-    return _enabled() and _live_allowed_in_cursor(cur, school_id)
+    # Staff-only rollout. Do not reclassify student training reports or grant
+    # guardian live delivery based on a staff operational acknowledgment.
+    return _enabled() and (_live_allowed_in_cursor(cur, school_id) or _auto_ready(cur,school_id))
 
 
 def _require_live(cur, school_id):
     if not _gate(cur, school_id):
         _fail(503, "principal_operational_alerts_not_enabled")
+
+
+def _sender(cur, school_id, actor_id):
+    if _school_response_authorized(cur, school_id, actor_id) not in ("principal","responder"):
+        _fail(403, "principal_alert_sender_required")
 
 
 def _principal(cur, school_id, actor_id):
@@ -80,6 +130,13 @@ def _schema():
                 revoked_at TIMESTAMPTZ,
                 PRIMARY KEY(alert_id,recipient_id)
             )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_staff_operational_ack (
+                school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id),
+                principal_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+                policy_version TEXT NOT NULL,
+                accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                revoked_at TIMESTAMPTZ
+            )""")
             cur.execute("CREATE INDEX IF NOT EXISTS principal_alert_school_idx ON verifyd_safety_principal_alerts(school_id,created_at DESC)")
             cur.execute("CREATE INDEX IF NOT EXISTS principal_alert_recipient_idx ON verifyd_safety_principal_alert_recipients(recipient_id,alert_id)")
         _ready = True
@@ -94,6 +151,48 @@ class AlertInput(BaseModel):
 
 class CloseInput(BaseModel):
     confirmed: Literal[True]
+
+
+class OperationalAcknowledgment(BaseModel):
+    policy_version: Literal["2026-12-01.staff-operational.v1"]
+    district_authorized: Literal[True]
+    staff_delivery_verified: Literal[True]
+    procedures_and_privacy_reviewed: Literal[True]
+
+
+@router.post("/schools/{school_id}/principal-alerts/operational-acknowledgment")
+def accept_operational(school_id:str,payload:OperationalAcknowledgment,
+                       authorization:Optional[str]=Header(default=None)):
+    actor_id=str(_actor(authorization)["id"])
+    _schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        _principal(cur,school_id,actor_id)
+        readiness=_readiness(cur,school_id)
+        if not readiness["automatic_enabled"] or not readiness["approved"] or readiness["suspended"]:
+            _fail(409,"school_operational_readiness_required")
+        if not readiness["accepted_backups"] or not readiness["push_configured"]:
+            _fail(409,"school_staff_delivery_setup_required")
+        cur.execute("""INSERT INTO verifyd_safety_staff_operational_ack
+            (school_id,principal_id,policy_version) VALUES(%s,%s,%s)
+            ON CONFLICT(school_id) DO UPDATE SET principal_id=EXCLUDED.principal_id,
+                policy_version=EXCLUDED.policy_version,accepted_at=NOW(),revoked_at=NULL""",
+            (school_id,actor_id,payload.policy_version))
+        _audit(cur,school_id,actor_id,"school_staff_operational_acknowledged",payload.policy_version)
+    return {"ok":True,"recorded":True,"staff_only":True}
+
+
+@router.post("/schools/{school_id}/principal-alerts/operational-withdrawal")
+def withdraw_operational(school_id:str,payload:CloseInput,
+                         authorization:Optional[str]=Header(default=None)):
+    actor_id=str(_actor(authorization)["id"])
+    _schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        _principal(cur,school_id,actor_id)
+        cur.execute("UPDATE verifyd_safety_staff_operational_ack SET revoked_at=NOW() WHERE school_id=%s",(school_id,))
+        _audit(cur,school_id,actor_id,"school_staff_operational_withdrawn",school_id)
+    return {"ok":True,"withdrawn":True,"legacy_live_authorization_unchanged":True}
 
 
 def _instructions(payload):
@@ -129,6 +228,7 @@ def read_alerts(school_id: str, authorization: Optional[str] = Header(default=No
         cur.execute("""SELECT a.alert_id,a.category,a.instructions,a.created_at,a.closed_at,
             CASE WHEN a.sender_id=%s THEN a.client_id ELSE NULL END AS client_id,
             i.handle AS sender_handle,r.acknowledged_at AS my_acknowledged_at,
+            (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL) AS assigned_to_me,
             (SELECT count(*) FROM verifyd_safety_principal_alert_recipients x WHERE x.alert_id=a.alert_id) AS recipient_count,
             (SELECT count(*) FROM verifyd_safety_principal_alert_recipients x WHERE x.alert_id=a.alert_id AND x.provider_accepted_at IS NOT NULL) AS provider_accepted_count,
             (SELECT count(*) FROM verifyd_safety_principal_alert_recipients x WHERE x.alert_id=a.alert_id AND x.acknowledged_at IS NOT NULL) AS acknowledged_count,
@@ -136,9 +236,9 @@ def read_alerts(school_id: str, authorization: Optional[str] = Header(default=No
             FROM verifyd_safety_principal_alerts a
             JOIN verifyd_identities i ON i.id=a.sender_id
             LEFT JOIN verifyd_safety_principal_alert_recipients r ON r.alert_id=a.alert_id AND r.recipient_id=%s
-            WHERE a.school_id=%s AND (%s='principal' OR (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL))
+            WHERE a.school_id=%s AND (%s='principal' OR a.sender_id=%s OR (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL))
             AND (a.closed_at IS NULL OR a.closed_at>NOW()-INTERVAL '24 hours')
-            ORDER BY (a.closed_at IS NULL) DESC,a.created_at DESC LIMIT 50""", (actor_id,actor_id,school_id,role))
+            ORDER BY (a.closed_at IS NULL) DESC,a.created_at DESC LIMIT 50""", (actor_id,actor_id,school_id,role,actor_id))
         alerts = [dict(x) for x in cur.fetchall()]
         if role == "principal":
             for a in alerts:
@@ -148,11 +248,19 @@ def read_alerts(school_id: str, authorization: Optional[str] = Header(default=No
                 a["recipients"] = [dict(x) for x in cur.fetchall()]
         else:
             for a in alerts:
-                for k in ("recipient_count","provider_accepted_count","acknowledged_count","revoked_count"):
-                    a.pop(k,None)
-        recipients = len([x for x in _school_response_recipients(cur,school_id) if x != actor_id]) if role == "principal" and live else 0
+                if a.get("client_id") is None:
+                    for k in ("recipient_count","provider_accepted_count","acknowledged_count","revoked_count"):
+                        a.pop(k,None)
+                else:
+                    cur.execute("""SELECT i.handle,r.provider_accepted_at,r.acknowledged_at,r.revoked_at,r.attempts
+                        FROM verifyd_safety_principal_alert_recipients r JOIN verifyd_identities i ON i.id=r.recipient_id
+                        WHERE r.alert_id=%s ORDER BY i.handle""",(a["alert_id"],))
+                    a["recipients"]=[dict(x) for x in cur.fetchall()]
+        recipients = len([x for x in _school_response_recipients(cur,school_id) if x != actor_id]) if role in ("principal","responder") and live else 0
+        readiness = _readiness(cur,school_id) if _automatic_enabled() else None
     return {"ok": True,"mode":"live","role":role,"live_enabled":live,
-            "send_enabled":bool(live and role=="principal" and recipients),
+            "operational_readiness":readiness,
+            "send_enabled":bool(live and role in ("principal","responder") and recipients),
             "eligible_recipient_count":recipients,"alerts":alerts,"emergency_services_connected":False}
 
 
@@ -165,10 +273,10 @@ def create_alert(school_id: str, payload: AlertInput, background_tasks: Backgrou
     client_id = str(payload.client_id)
     with get_db() as conn:
         cur = conn.cursor()
-        _principal(cur,school_id,actor_id)
+        _sender(cur,school_id,actor_id)
         # Serialize duplicate requests, then recheck authorization inside the transaction.
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("principal-alert:"+school_id,))
-        _principal(cur,school_id,actor_id)
+        _sender(cur,school_id,actor_id)
         cur.execute("""SELECT alert_id,category,instructions FROM verifyd_safety_principal_alerts
             WHERE school_id=%s AND sender_id=%s AND client_id=%s""",(school_id,actor_id,client_id))
         old = cur.fetchone()
@@ -276,7 +384,7 @@ def dispatch_principal_pending_once(alert_id=None,limit=12):
                 if not cur.fetchone() or not _gate(cur,job["school_id"]):
                     continue
                 try:
-                    _principal(cur,job["school_id"],str(job["sender_id"]))
+                    _sender(cur,job["school_id"],str(job["sender_id"]))
                     _school_response_authorized(cur,job["school_id"],str(job["recipient_id"]))
                 except HTTPException:
                     cur.execute("""UPDATE verifyd_safety_principal_alert_recipients SET revoked_at=NOW()
