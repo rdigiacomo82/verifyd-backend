@@ -452,7 +452,7 @@ def notify_identity_push(
 
     # A 30-second incoming call can expire while the handset is idle.
     # RFC 8030 defines high urgency for incoming calls.
-    is_incoming_call = notification_type in {"call_incoming", "school_safety_test_alert"}
+    is_incoming_call = notification_type in {"call_incoming", "school_safety_test_alert", "school_safety_principal_alert"}
 
     for subscription in subscriptions:
         subscription_id = str(

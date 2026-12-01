@@ -89,10 +89,12 @@ from trust_voice_school_communications import router as school_communications_ro
 from trust_voice_school_family_onboarding import router as school_family_onboarding_router
 from trust_voice_school_child_activation import router as school_child_activation_router
 from trust_voice_school_demo_location import router as school_demo_location_router
+from trust_voice_school_safety_anywhere import router as school_safety_anywhere_router
 from trust_voice_school_unified_signup import router as school_unified_signup_router
 from trust_voice_school_multi_admin import router as school_multi_admin_router
 from trust_voice_school_guardian_contacts import router as school_guardian_contacts_router
 from trust_voice_school_incident_chat import router as school_incident_chat_router
+from trust_voice_school_principal_alerts import router as school_principal_alerts_router
 from trust_voice_school_staff_responses import router as school_staff_responses_router
 from trust_voice_account_deletion import router as trust_voice_account_deletion_router
 from trust_voice_school_choice_catalog import router as school_choice_catalog_router
@@ -351,6 +353,13 @@ async def lifespan(app: FastAPI):
                             escalations.get("escalation_jobs_queued",0))
                 except Exception as _incident_exc:
                     log.warning("School incident delivery unavailable (%s)",type(_incident_exc).__name__)
+            # Separate operational principal-alert delivery; no student-report mutation.
+            if os.getenv("VERIFYD_SAFETY_PRINCIPAL_ALERTS_ENABLED", "0").lower() in ("1", "true", "yes", "on"):
+                try:
+                    from trust_voice_school_principal_alerts import dispatch_principal_pending_once
+                    dispatch_principal_pending_once()
+                except Exception as _principal_alert_exc:
+                    log.warning("Principal school alert delivery unavailable (%s)",type(_principal_alert_exc).__name__)
             _time.sleep(30)
 
     _safety_delivery_thread=_threading.Thread(
@@ -445,10 +454,12 @@ app.include_router(school_communications_router)
 app.include_router(school_family_onboarding_router)
 app.include_router(school_child_activation_router)
 app.include_router(school_demo_location_router)
+app.include_router(school_safety_anywhere_router)
 app.include_router(school_unified_signup_router)
 app.include_router(school_multi_admin_router)
 app.include_router(school_guardian_contacts_router)
 app.include_router(school_incident_chat_router)
+app.include_router(school_principal_alerts_router)
 app.include_router(school_staff_responses_router)
 # App Store 5.1.1(v): authenticated permanent-account-deletion request intake.
 app.include_router(trust_voice_account_deletion_router)
