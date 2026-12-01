@@ -51,14 +51,18 @@ class GuardianResponseSplit(unittest.TestCase):
         self.assertIn("private_family_conversation_only",family)
         response = inspect.getsource(school._school_response_recipients)
         self.assertIn("role='principal'",response)
-        self.assertIn("verifyd_safety_school_response_team",response)
+        self.assertIn("verifyd_safety_school_admin_delegations",response)
+        self.assertIn("d.accepted_at IS NOT NULL AND d.revoked_at IS NULL",response)
+        self.assertNotIn("verifyd_safety_school_response_team",response)
         self.assertNotIn("verifyd_safety_training_guardians",response)
 
     def test_training_report_routes_to_guardian_and_school_staff_separately(self):
         code = inspect.getsource(school._create_training_report_for_student)
         self.assertIn("_school_response_recipients",code)
         self.assertIn("if contacts[\"backup_id\"]:",code)
-        self.assertIn("recipients.add",code)
+        self.assertIn('guardians.add(str(contacts["backup_id"]))',code)
+        self.assertIn("set(school_team) | guardians",code)
+        self.assertIn("- guardians",code)
         self.assertIn("_verified_training_contact",code)
         self.assertIn("require_training_signoffs",code)
 
