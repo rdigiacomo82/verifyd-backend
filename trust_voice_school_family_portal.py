@@ -356,7 +356,8 @@ def publish_school_update(school_id: str,payload: SchoolUpdate,
         raise HTTPException(422,detail={"error":"use_official_emergency_channels"})
     with get_db() as conn:
         cur=conn.cursor()
-        _school_admin(cur,school_id,str(actor["id"]))
+        if _school_admin(cur,school_id,str(actor["id"])) != "principal":
+            raise HTTPException(403, detail={"error": "school_principal_required_to_publish"})
         update_id="ssupd_"+uuid.uuid4().hex
         cur.execute("""INSERT INTO verifyd_safety_school_updates
             (update_id,school_id,author_id,title,body)
