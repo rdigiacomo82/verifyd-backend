@@ -66,10 +66,29 @@ class Contract(unittest.TestCase):
         p=m.AlertInput(client_id=uuid.uuid4(),category='other',hold_confirmed=True,instructions='  ')
         self.err(422,m._instructions,p)
         self.assertEqual(m._instructions(self.payload),'Go to assigned site.')
-    def test_backup_cannot_initiate(self):
+    def test_accepted_backup_can_initiate(self):
         m._school_response_authorized.return_value='responder'
+        with patch.object(m,'_gate',return_value=True),patch.object(m,'_receipt',return_value={'ok':True}):
+            self.assertTrue(m.create_alert('school-a',self.payload,self.tasks,'Bearer synthetic')['ok'])
+        self.assertEqual(len(self.tasks.tasks),1)
+    def test_unapproved_role_cannot_send(self):
+        m._school_response_authorized.return_value='guardian'
         self.err(403,m.create_alert,'school-a',self.payload,self.tasks,'Bearer synthetic')
-        self.assertNotIn('INSERT',self.sql());self.assertEqual(len(self.tasks.tasks),0)
+        self.assertNotIn('INSERT',self.sql())
+    def test_auto_readiness_requires_every_prerequisite(self):
+        os.environ['VERIFYD_SAFETY_STAFF_AUTO_ACTIVATION_ENABLED']='true'
+        good={'approved':True,'suspended':False,'acknowledged':True,'accepted_backups':1,'push_configured':True}
+        with patch.object(m,'_readiness',return_value=good):self.assertTrue(m._auto_ready(self.cur,'school-a'))
+        for key,value in [('approved',False),('suspended',True),('acknowledged',False),('accepted_backups',0),('push_configured',False)]:
+            with patch.object(m,'_readiness',return_value={**good,key:value}):self.assertFalse(m._auto_ready(self.cur,'school-a'))
+    def test_auto_off_by_default(self):
+        with patch.object(m,'_readiness') as readiness:
+            self.assertFalse(m._auto_ready(self.cur,'school-a'));readiness.assert_not_called()
+    def test_backup_cannot_acknowledge_operational_policy(self):
+        m._school_response_authorized.return_value='responder'
+        p=m.OperationalAcknowledgment(policy_version='2026-12-01.staff-operational.v1',district_authorized=True,staff_delivery_verified=True,procedures_and_privacy_reviewed=True)
+        self.err(403,m.accept_operational,'school-a',p,'Bearer synthetic')
+        self.assertNotIn('INSERT',self.sql())
     def test_non_member_rejected_before_storage(self):
         m._school_response_authorized.side_effect=HTTPException(403)
         self.err(403,m.create_alert,'school-b',self.payload,self.tasks,'Bearer synthetic')
