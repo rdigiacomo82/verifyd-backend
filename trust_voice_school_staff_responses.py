@@ -79,6 +79,8 @@ def _send_school_response(report_id: str, actor_id: str, payload: Reply,
         report = _school_chat_authorize(cur, report_id, actor_id)
         if school_id is not None and str(report["school_id"]) != school_id:
             raise HTTPException(403, detail={"error": "restricted_student_school_mismatch"})
+        if str(report["student_id"]) == actor_id:
+            raise HTTPException(403, detail={"error":"student_replies_are_for_guardians_only"})
         if report["closed_at"] or report["incident_status"] != "active":
             raise HTTPException(409, detail={"error": "incident_closed"})
         cur.execute("""INSERT INTO verifyd_safety_incident_school_responses

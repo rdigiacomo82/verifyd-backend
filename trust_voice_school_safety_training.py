@@ -389,30 +389,38 @@ def _school_response_authorized(cur, school_id, staff_id):
     person = cur.fetchone()
     if not person or person["status"] != "active":
         raise HTTPException(403, detail={"error": "school_response_staff_inactive"})
-    if role == "principal":
-        _school_admin(cur, school_id, staff_id)
-        return role
-    cur.execute("""SELECT 1 FROM verifyd_safety_school_response_team
-      WHERE school_id=%s AND responder_id=%s""", (school_id, staff_id))
-    if not cur.fetchone():
-        raise HTTPException(403, detail={"error": "school_response_staff_not_designated"})
+    _school_admin(cur, school_id, staff_id)
     return role
 
 
 def _school_response_recipients(cur, school_id):
-    cur.execute("""SELECT identity_id FROM verifyd_safety_training_members
-        WHERE school_id=%s AND role='principal'
-        UNION SELECT responder_id FROM verifyd_safety_school_response_team
-        WHERE school_id=%s""", (school_id, school_id))
-    candidates = [str(row["identity_id"]) for row in cur.fetchall()]
-    approved = []
-    for adult_id in candidates:
-        try: _school_response_authorized(cur, school_id, adult_id)
-        except HTTPException: continue
-        approved.append(adult_id)
-    if not approved:
+    cur.execute("""SELECT m.identity_id, m.role FROM verifyd_safety_training_members m
+        JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active'
+        WHERE m.school_id=%s AND (m.role='principal' OR (m.role='responder' AND EXISTS (
+            SELECT 1 FROM verifyd_safety_school_admin_delegations d
+            WHERE d.school_id=m.school_id AND d.identity_id=m.identity_id
+              AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL)))""", (school_id,))
+    rows = cur.fetchall()
+    principal = next((r for r in rows if r["role"] == "principal"), None)
+    if principal is None:
         raise HTTPException(409, detail={"error": "verified_school_principal_required"})
-    return approved
+    _school_response_authorized(cur, school_id, str(principal["identity_id"]))
+    return [str(r["identity_id"]) for r in rows]
+
+
+def _staff_at_notification_cap(cur, incident_id):
+    # Both report creation and backup escalation take this incident row lock.
+    cur.execute("SELECT incident_id FROM verifyd_safety_training_incidents WHERE incident_id=%s FOR NO KEY UPDATE", (incident_id,))
+    cur.execute("""SELECT recipient_id FROM (
+        SELECT x.recipient_id FROM verifyd_safety_training_recipients x
+        JOIN verifyd_safety_training_reports r ON r.report_id=x.report_id
+        WHERE r.incident_id=%s AND x.reason!='STAFF_INCIDENT_REVIEW_ONLY'
+        UNION ALL
+        SELECT o.recipient_id FROM verifyd_safety_incident_outbox o
+        JOIN verifyd_safety_training_reports r ON r.report_id=o.report_id
+        WHERE r.incident_id=%s AND o.event_key='escalation:1'
+    ) notices GROUP BY recipient_id HAVING count(*) >= 10""", (incident_id,incident_id))
+    return {str(row["recipient_id"]) for row in cur.fetchall()}
 
 
 class SchoolVerifiedContactRoute(BaseModel):
@@ -483,7 +491,8 @@ def update_alert_escalation_policy(school_id:str,payload:SchoolAlertEscalationPo
             JOIN verifyd_safety_school_response_team t ON t.school_id=m.school_id
               AND t.responder_id=m.identity_id
             JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active'
-            WHERE m.school_id=%s AND m.role='responder' AND m.identity_id=ANY(%s)""",
+            WHERE m.school_id=%s AND m.role='responder' AND EXISTS (SELECT 1 FROM verifyd_safety_school_admin_delegations d WHERE d.school_id=m.school_id
+                AND d.identity_id=m.identity_id AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL) AND m.identity_id=ANY(%s)""",
             (school_id,ids))
         eligible={str(r["identity_id"]) for r in cur.fetchall()}
         if eligible!=set(ids):
@@ -552,7 +561,8 @@ def get_verified_school_response_team(school_id: str, authorization: Optional[st
         _school_admin(cur, school_id, str(actor["id"]))
         cur.execute("""SELECT m.identity_id,i.handle,i.display_name,m.role
             FROM verifyd_safety_training_members m JOIN verifyd_identities i ON i.id=m.identity_id
-            WHERE m.school_id=%s AND m.role IN ('principal','responder') AND i.status='active'
+            WHERE m.school_id=%s AND (m.role='principal' OR (m.role='responder' AND EXISTS (SELECT 1 FROM verifyd_safety_school_admin_delegations d WHERE d.school_id=m.school_id
+                AND d.identity_id=m.identity_id AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL))) AND i.status='active'
             ORDER BY CASE WHEN m.role='principal' THEN 0 ELSE 1 END,i.handle""", (school_id,))
         members = [dict(x) for x in cur.fetchall()]
         cur.execute("""SELECT responder_id FROM verifyd_safety_school_response_team WHERE school_id=%s""", (school_id,))
@@ -582,7 +592,8 @@ def update_verified_school_response_team(school_id: str, payload: SchoolResponse
         if selected:
             cur.execute("""SELECT m.identity_id FROM verifyd_safety_training_members m
                  JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active'
-                 WHERE m.school_id=%s AND m.role='responder' AND m.identity_id=ANY(%s)""", (school_id, selected))
+                 WHERE m.school_id=%s AND m.role='responder' AND EXISTS (SELECT 1 FROM verifyd_safety_school_admin_delegations d WHERE d.school_id=m.school_id
+                AND d.identity_id=m.identity_id AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL) AND m.identity_id=ANY(%s)""", (school_id, selected))
             eligible = {str(r["identity_id"]) for r in cur.fetchall()}
             if eligible != set(selected):
                 raise HTTPException(403, detail={"error": "school_response_staff_must_be_verified_responder"})
@@ -811,15 +822,20 @@ def _create_training_report_for_student(payload: ReportInput, student_id: str):
            (report_id,incident_id,school_id,student_id,client_key,category,description,report_mode)
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""", (report_id,incident_id,payload.school_id,
            student_id,payload.idempotency_key,payload.category,initial_description,report_mode))
-        recipients = set(school_team) | {str(contacts["primary_id"])}
+        guardians = {str(contacts["primary_id"])}
         if contacts["backup_id"]:
-            recipients.add(str(contacts["backup_id"]))
+            guardians.add(str(contacts["backup_id"]))
+        recipients = set(school_team) | guardians
+        quiet = (_staff_at_notification_cap(cur, incident_id) & set(school_team)) - guardians
         for recipient in recipients:
+            reason = "SCHOOL_ALERT_RECIPIENT" if report_mode == "live" else "TRAINING_ONLY_NEVER_SENT"
+            if recipient in quiet:
+                reason = "STAFF_INCIDENT_REVIEW_ONLY"
             cur.execute("""INSERT INTO verifyd_safety_training_recipients
                 (report_id,recipient_id,reason) VALUES(%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (report_id,recipient,"SCHOOL_ALERT_RECIPIENT" if report_mode=="live" else "TRAINING_ONLY_NEVER_SENT"))
+                (report_id,recipient,reason))
         _record_event(cur,report_id,payload.school_id,"report_accepted",student_id,{"mode":report_mode})
-        queued_recipients=queue_report(cur, report_id, payload.school_id, student_id, recipients) or 0
+        queued_recipients=queue_report(cur, report_id, payload.school_id, student_id, recipients - quiet) or 0
         if not queued_recipients:
             _record_event(cur,report_id,payload.school_id,"delivery_not_queued",details={
                 "reason":"mode_gate_disabled" if not (_test_push_allowed(payload.school_id) or report_mode=="live") else "no_authorized_recipients"})
@@ -942,7 +958,7 @@ def resolve_training_incident(incident_id: str, payload: ResolveInput, authoriza
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT school_id,status FROM verifyd_safety_training_incidents WHERE incident_id=%s FOR UPDATE", (incident_id,))
+        cur.execute("SELECT school_id,status FROM verifyd_safety_training_incidents WHERE incident_id=%s FOR NO KEY UPDATE", (incident_id,))
         record = cur.fetchone()
         if not record:
             raise HTTPException(404, detail={"error": "incident_not_found"})
