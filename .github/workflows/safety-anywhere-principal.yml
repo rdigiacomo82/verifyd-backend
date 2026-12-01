@@ -1,0 +1,41 @@
+name: Safety Anywhere and Principal Emergency Contracts
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_school_safety_anywhere.py'
+      - 'trust_voice_school_principal_alerts.py'
+      - 'register_safety_anywhere.py'
+      - 'register_principal_alerts.py'
+      - 'tests/test_school_safety_anywhere.py'
+      - 'tests/test_school_principal_alerts.py'
+      - 'main.py'
+      - 'trust_voice_push.py'
+      - '.github/workflows/safety-anywhere-principal.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'trust_voice_school_safety_anywhere.py'
+      - 'trust_voice_school_principal_alerts.py'
+      - 'register_safety_anywhere.py'
+      - 'register_principal_alerts.py'
+      - 'tests/test_school_safety_anywhere.py'
+      - 'tests/test_school_principal_alerts.py'
+      - 'main.py'
+      - 'trust_voice_push.py'
+      - '.github/workflows/safety-anywhere-principal.yml'
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'fastapi>=0.109,<1' 'pydantic>=2,<3'
+      - run: python -m py_compile main.py trust_voice_push.py trust_voice_school_safety_anywhere.py trust_voice_school_principal_alerts.py register_safety_anywhere.py register_principal_alerts.py
+      - run: python -m unittest discover -s tests -p 'test_school_safety_anywhere.py' -v
+      - run: python -m unittest discover -s tests -p 'test_school_principal_alerts.py' -v
+      - run: python register_safety_anywhere.py
+      - run: python register_principal_alerts.py
