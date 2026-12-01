@@ -11,7 +11,7 @@ from typing import Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from database import get_db
-from trust_voice_school_safety_training import _actor,_schema as _school_schema,_audit,_membership,_school_response_authorized
+from trust_voice_school_safety_training import _actor,_schema as _school_schema,_audit,_membership,_school_response_authorized,_staff_at_notification_cap
 from trust_voice_school_safety_registration import _school_admin
 from trust_voice_school_safety_consents import POLICY_VERSION
 from trust_voice_push import notify_identity_push, _enabled as _web_push_enabled, _configured as _web_push_configured, _active_subscriptions
@@ -272,7 +272,7 @@ def dispatch_escalations_once(limit=30):
     _schema()
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT r.report_id,r.school_id,r.report_mode,p.delay_seconds,p.backup_responder_ids
+        cur.execute("""SELECT r.report_id,r.incident_id,r.school_id,r.report_mode,p.delay_seconds,p.backup_responder_ids
             FROM verifyd_safety_training_reports r
             JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
             JOIN verifyd_safety_incident_escalation_policies p ON p.school_id=r.school_id
@@ -283,6 +283,8 @@ def dispatch_escalations_once(limit=30):
                  WHERE o.report_id=r.report_id AND o.event_key='created')
               AND NOT EXISTS(SELECT 1 FROM verifyd_safety_incident_outbox o
                  WHERE o.report_id=r.report_id AND o.event_key='escalation:1')
+              AND NOT EXISTS(SELECT 1 FROM verifyd_safety_incident_lifecycle_events e
+                 WHERE e.report_id=r.report_id AND e.event_type IN ('escalation_at_staff_cap','escalation_skipped_no_active_backup'))
               AND NOT EXISTS(SELECT 1 FROM verifyd_safety_incident_acknowledgments a
                  JOIN verifyd_safety_training_members m ON m.identity_id=a.recipient_id
                    AND m.school_id=r.school_id AND m.role IN ('principal','responder')
@@ -308,20 +310,32 @@ def dispatch_escalations_once(limit=30):
             ids=[str(x) for x in (report["backup_responder_ids"] or [])]
             cur.execute("""SELECT m.identity_id FROM verifyd_safety_training_members m
                 JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active'
+                JOIN verifyd_safety_school_admin_delegations d ON d.identity_id=m.identity_id
+                  AND d.school_id=m.school_id AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL
+                JOIN verifyd_safety_training_recipients x ON x.recipient_id=m.identity_id
+                  AND x.report_id=%s AND x.reason!='STAFF_INCIDENT_REVIEW_ONLY'
                 WHERE m.school_id=%s AND m.role='responder' AND m.identity_id=ANY(%s)""",
-                (report["school_id"],ids))
+                (report["report_id"],report["school_id"],ids))
             recipients=[str(x["identity_id"]) for x in cur.fetchall()]
+            capped = _staff_at_notification_cap(cur,report["incident_id"])
+            if recipients and all(r in capped for r in recipients):
+                _record_event(cur,report["report_id"],report["school_id"],"escalation_at_staff_cap")
+                continue
+            added = 0
             for recipient in recipients:
+                if recipient in capped:
+                    continue
                 try:_school_response_authorized(cur,str(report["school_id"]),recipient)
                 except HTTPException:continue
                 cur.execute("""INSERT INTO verifyd_safety_incident_outbox
                     (report_id,recipient_id,event_key,escalation_level)
                     VALUES(%s,%s,'escalation:1',1) ON CONFLICT DO NOTHING""",
                     (report["report_id"],recipient))
-                queued+=int(cur.rowcount>0)
-            if recipients:
+                added+=int(cur.rowcount>0)
+            queued += added
+            if added:
                 _record_event(cur,str(report["report_id"]),str(report["school_id"]),
-                    "escalation_queued",details={"level":1,"recipient_count":len(recipients),
+                    "escalation_queued",details={"level":1,"recipient_count":added,
                     "delay_seconds":int(report["delay_seconds"])})
             else:
                 _record_event(cur,str(report["report_id"]),str(report["school_id"]),
@@ -370,7 +384,7 @@ def inbox(authorization:Optional[str]=Header(default=None)):
           JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
           WHERE r.student_id=%s OR EXISTS(
              SELECT 1 FROM verifyd_safety_training_recipients x
-             WHERE x.report_id=r.report_id AND x.recipient_id=%s)
+             WHERE x.report_id=r.report_id AND x.recipient_id=%s AND x.reason!='STAFF_INCIDENT_REVIEW_ONLY')
           ORDER BY r.created_at DESC LIMIT 80""",(aid,aid,aid,aid))
         rows=[]
         for row in cur.fetchall():
