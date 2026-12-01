@@ -154,7 +154,8 @@ def create_post(school_id:str,payload:PostInput,authorization:Optional[str]=Head
         raise HTTPException(422,detail={"error":"schedule_too_far"})
     with get_db() as conn:
         cur=conn.cursor()
-        _school_admin(cur,school_id,str(actor["id"]))
+        if _school_admin(cur,school_id,str(actor["id"])) != "principal":
+            raise HTTPException(403, detail={"error": "school_principal_required_to_publish"})
         eligible=_eligible(cur,school_id)
         allowed={str(r["guardian_id"]) for r in eligible}
         if payload.audience_type=="school": targets=allowed
@@ -276,7 +277,9 @@ def attach(school_id:str,post_id:str,payload:AttachmentInput,authorization:Optio
     filename=re.sub(r"[^A-Za-z0-9._ -]","_",payload.filename).strip(" .")
     if not filename: raise HTTPException(422,detail={"error":"invalid_filename"})
     with get_db() as conn:
-        cur=conn.cursor();_school_admin(cur,school_id,str(actor["id"]))
+        cur=conn.cursor()
+        if _school_admin(cur,school_id,str(actor["id"])) != "principal":
+            raise HTTPException(403, detail={"error": "school_principal_required_to_publish"})
         cur.execute("SELECT publish_at FROM verifyd_safety_comms_posts WHERE school_id=%s AND post_id=%s AND archived_at IS NULL",(school_id,post_id))
         p=cur.fetchone()
         if not p: raise HTTPException(404,detail={"error":"post_not_found"})
