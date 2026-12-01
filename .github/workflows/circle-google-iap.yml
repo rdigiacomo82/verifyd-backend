@@ -1,0 +1,22 @@
+name: VeriFYD Circle Google Play IAP gate
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_circle_google_iap.py'
+      - 'tests/test_circle_google_iap_contract.py'
+      - '.github/workflows/circle-google-iap.yml'
+  workflow_dispatch:
+jobs:
+  google-iap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install isolated dependencies
+        run: pip install 'fastapi>=0.109,<1' 'pydantic>=2,<3' 'google-auth>=2,<3' 'requests>=2,<3'
+      - name: Compile billing module
+        run: python -m py_compile trust_voice_circle_google_iap.py tests/test_circle_google_iap_contract.py
+      - name: Test fail-closed billing and authenticated notifications
+        run: python -m unittest discover -s tests -p 'test_circle_google_iap_contract.py' -v
