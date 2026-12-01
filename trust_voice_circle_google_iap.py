@@ -61,16 +61,31 @@ def _account_hmac_key() -> bytes:
     return os.getenv("VERIFYD_CIRCLE_GOOGLE_ACCOUNT_ID_HMAC_SECRET", "").encode("utf-8")
 
 
+def _notifications_configured() -> bool:
+    return bool(
+        _flag("VERIFYD_CIRCLE_GOOGLE_IAP_NOTIFICATIONS_ENABLED")
+        and os.getenv("VERIFYD_CIRCLE_GOOGLE_RTDN_AUDIENCE", "").strip()
+        and os.getenv("VERIFYD_CIRCLE_GOOGLE_RTDN_SERVICE_ACCOUNT_EMAIL", "").strip()
+    )
+
+
 def _configured() -> bool:
     path = _service_file()
     return bool(
         _flag("VERIFYD_CIRCLE_GOOGLE_IAP_ENABLED")
-        and _flag("VERIFYD_CIRCLE_GOOGLE_IAP_NOTIFICATIONS_ENABLED")
+        and _notifications_configured()
         and path and Path(path).is_file()
         and len(_account_hmac_key()) >= 32
-        and os.getenv("VERIFYD_CIRCLE_GOOGLE_RTDN_AUDIENCE", "").strip()
-        and os.getenv("VERIFYD_CIRCLE_GOOGLE_RTDN_SERVICE_ACCOUNT_EMAIL", "").strip()
     )
+
+
+def _checkout_allowed(identity_id: str) -> bool:
+    # Fail closed until explicit public rollout. Use immutable Circle identity IDs.
+    if _flag("VERIFYD_CIRCLE_GOOGLE_IAP_PUBLIC_CHECKOUT"):
+        return True
+    allowed = {v.strip() for v in os.getenv(
+        "VERIFYD_CIRCLE_GOOGLE_IAP_TEST_IDENTITY_IDS", "").split(",") if v.strip()}
+    return bool(identity_id and identity_id in allowed)
 
 
 def _ready() -> None:
@@ -215,9 +230,10 @@ def _acknowledge(token: str) -> None:
 
 @router.get("/config")
 def config(authorization: Optional[str] = Header(None)):
-    _identity(authorization)
+    actor = _identity(authorization)
     return {"package_name": PACKAGE, "product_id": PRODUCT, "base_plan_id": BASE_PLAN,
-            "verification_ready": _configured(), "purchase_method": "google_play_only"}
+            "verification_ready": _configured() and _checkout_allowed(str(actor.get("id") or "")),
+            "purchase_method": "google_play_only"}
 
 
 @router.post("/session")
@@ -228,6 +244,8 @@ def create_session(authorization: Optional[str] = Header(None)):
     identity_id = str(actor.get("id") or "")
     if not identity_id:
         raise HTTPException(401, detail={"error": "identity_not_found"})
+    if not _checkout_allowed(identity_id):
+        raise HTTPException(403, detail={"error": "google_play_checkout_not_enabled_for_account"})
     ticket = secrets.token_urlsafe(32)
     obfuscated = _obfuscated_id(identity_id)
     _schema()
@@ -261,6 +279,8 @@ def verify(payload: VerifyRequest):
         if not ticket:
             raise HTTPException(401, detail={"error": "billing_session_expired"})
         identity_id = str(ticket["circle_identity_id"])
+        if not _checkout_allowed(identity_id):
+            raise HTTPException(403, detail={"error": "google_play_checkout_not_enabled_for_account"})
         expected_obfuscated = str(ticket["obfuscated_account_id"])
         if not hmac.compare_digest(expected_obfuscated, payload.obfuscated_account_id):
             raise HTTPException(403, detail={"error": "billing_account_mismatch"})
@@ -337,7 +357,8 @@ def _verify_pubsub_oidc(authorization: Optional[str]) -> None:
 @router.post("/notifications")
 def rtdn(payload: PubSubPush, authorization: Optional[str] = Header(None)):
     """Authenticated Pub/Sub push handler; re-reads current status from Google."""
-    _ready()
+    if not _notifications_configured():
+        raise HTTPException(503, detail={"error": "google_iap_notifications_not_configured"})
     _verify_pubsub_oidc(authorization)
     message = payload.message or {}
     message_id = str(message.get("messageId") or "")
@@ -350,6 +371,9 @@ def rtdn(payload: PubSubPush, authorization: Optional[str] = Header(None)):
         raise HTTPException(400, detail={"error": "pubsub_payload_invalid"})
     if event.get("packageName") != PACKAGE:
         return {"accepted": True, "ignored": True}
+    if event.get("testNotification"):
+        log.info("Google Play authenticated RTDN test notification accepted")
+        return {"accepted": True, "test_notification": True}
     subscription_event = event.get("subscriptionNotification") or {}
     if not subscription_event:
         # Test notifications and non-subscription notifications are acknowledged.
@@ -359,6 +383,8 @@ def rtdn(payload: PubSubPush, authorization: Optional[str] = Header(None)):
     purchase_token = str(subscription_event.get("purchaseToken") or "")
     if not purchase_token:
         raise HTTPException(400, detail={"error": "purchase_token_missing"})
+    if not _configured():
+        raise HTTPException(503, detail={"error": "google_iap_not_configured"})
     resource = _subscription(purchase_token)
     state, expiry, active, _ = _state(resource)
     token_hash = _token_hash(purchase_token)
