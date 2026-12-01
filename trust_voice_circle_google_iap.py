@@ -37,11 +37,14 @@ PUBLISHER_SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 PUBLISHER_ROOT = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications"
 
 
-class VerifyRequest(BaseModel):
+class CheckoutTicket(BaseModel):
     session_ticket: str = Field(min_length=32, max_length=256)
+    obfuscated_account_id: str = Field(min_length=64, max_length=64)
+
+
+class VerifyRequest(CheckoutTicket):
     purchase_token: str = Field(min_length=20, max_length=4096)
     product_id: str = Field(min_length=1, max_length=100)
-    obfuscated_account_id: str = Field(min_length=64, max_length=64)
 
 
 class PubSubPush(BaseModel):
@@ -261,6 +264,24 @@ def create_session(authorization: Optional[str] = Header(None)):
             "product_id": PRODUCT, "base_plan_id": BASE_PLAN}
 
 
+@router.post("/checkout-ready")
+def checkout_ready(payload: CheckoutTicket):
+    """Authorize the native Play sheet without consuming the verification ticket."""
+    _ready()
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT circle_identity_id, obfuscated_account_id FROM circle_google_iap_tickets
+            WHERE ticket_hash=%s AND used_at IS NULL AND expires_at>NOW()""",
+                    (_ticket_hash(payload.session_ticket),))
+        ticket = cur.fetchone()
+    if not ticket:
+        raise HTTPException(401, detail={"error": "billing_session_expired"})
+    if (not _checkout_allowed(str(ticket["circle_identity_id"]))
+            or not hmac.compare_digest(str(ticket["obfuscated_account_id"]), payload.obfuscated_account_id)):
+        raise HTTPException(403, detail={"error": "billing_account_not_authorized"})
+    return {"checkout_ready": True}
+
+
 @router.post("/verify")
 def verify(payload: VerifyRequest):
     """Verify a Play purchase token, bind it to its Circle user and acknowledge it."""
@@ -375,12 +396,17 @@ def rtdn(payload: PubSubPush, authorization: Optional[str] = Header(None)):
         log.info("Google Play authenticated RTDN test notification accepted")
         return {"accepted": True, "test_notification": True}
     subscription_event = event.get("subscriptionNotification") or {}
-    if not subscription_event:
-        # Test notifications and non-subscription notifications are acknowledged.
+    voided = event.get("voidedPurchaseNotification") or {}
+    if subscription_event:
+        if subscription_event.get("subscriptionId") not in (None, PRODUCT):
+            return {"accepted": True, "ignored": True}
+        notification_type = str(subscription_event.get("notificationType") or "unknown")
+        purchase_token = str(subscription_event.get("purchaseToken") or "")
+    elif voided.get("productType") == 1:
+        notification_type = "voided_subscription"
+        purchase_token = str(voided.get("purchaseToken") or "")
+    else:
         return {"accepted": True, "ignored": True}
-    if subscription_event.get("subscriptionId") != PRODUCT:
-        return {"accepted": True, "ignored": True}
-    purchase_token = str(subscription_event.get("purchaseToken") or "")
     if not purchase_token:
         raise HTTPException(400, detail={"error": "purchase_token_missing"})
     if not _configured():
@@ -394,7 +420,7 @@ def rtdn(payload: PubSubPush, authorization: Optional[str] = Header(None)):
         cur.execute("""
             INSERT INTO circle_google_iap_notifications(message_id,notification_type,purchase_token_hash)
             VALUES (%s,%s,%s) ON CONFLICT (message_id) DO NOTHING RETURNING message_id
-            """, (message_id, str(subscription_event.get("notificationType") or "unknown"), token_hash))
+            """, (message_id, notification_type, token_hash))
         if not cur.fetchone():
             return {"accepted": True, "duplicate": True}
         cur.execute("""SELECT circle_identity_id FROM circle_google_iap_owners

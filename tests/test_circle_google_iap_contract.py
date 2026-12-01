@@ -63,6 +63,31 @@ class GoogleBillingContract(unittest.TestCase):
             self.assertEqual(exc.exception.status_code, 403)
             schema.assert_not_called()
 
+    def test_native_preflight_requires_fresh_matching_allowlisted_ticket(self):
+        account = "a" * 64
+        payload = billing.CheckoutTicket(session_ticket="x" * 43, obfuscated_account_id=account)
+        os.environ["VERIFYD_CIRCLE_GOOGLE_IAP_TEST_IDENTITY_IDS"] = "tester"
+        with patch.object(billing, "_ready"), patch.object(billing, "get_db") as db:
+            cursor = db.return_value.__enter__.return_value.cursor.return_value
+            for row, status in [(None, 401), ({"circle_identity_id": "other", "obfuscated_account_id": account}, 403),
+                                ({"circle_identity_id": "tester", "obfuscated_account_id": "b" * 64}, 403)]:
+                cursor.fetchone.return_value = row
+                with self.assertRaises(HTTPException) as exc:
+                    billing.checkout_ready(payload)
+                self.assertEqual(exc.exception.status_code, status)
+            cursor.fetchone.return_value = {"circle_identity_id": "tester", "obfuscated_account_id": account}
+            self.assertTrue(billing.checkout_ready(payload)["checkout_ready"])
+
+    def test_voided_subscription_rechecks_play(self):
+        self.notifications()
+        data = base64.b64encode(json.dumps({"packageName": billing.PACKAGE,
+            "voidedPurchaseNotification": {"productType": 1, "purchaseToken": "example"}}).encode()).decode()
+        with patch.object(billing, "_verify_pubsub_oidc"), patch.object(billing, "_configured", return_value=True), patch.object(
+            billing, "_subscription", side_effect=HTTPException(503)) as lookup:
+            with self.assertRaises(HTTPException):
+                billing.rtdn(billing.PubSubPush(message={"messageId": "void", "data": data}), "Bearer fake")
+            lookup.assert_called_once_with("example")
+
     def test_rtdn_requires_auth(self):
         self.notifications()
         with self.assertRaises(HTTPException) as exc:
