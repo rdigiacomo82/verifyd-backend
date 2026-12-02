@@ -22,7 +22,7 @@ with patch.dict(sys.modules,{
     'database':stub(get_db=Mock()),
     'trust_voice_school_safety_training':stub(_actor=lambda token:{"id":token},_audit=Mock()),
     'trust_voice_school_safety_consents':stub(_school_accepted=lambda *a:True,POLICY_VERSION='synthetic'),
-    'trust_voice_school_principal_alerts':stub(_schema=Mock(),_auto_ready=lambda *a:True),
+    'trust_voice_school_principal_alerts':stub(_schema=Mock(),_auto_ready=lambda *a:True,_readiness=lambda *a:{'automatic_enabled':True,'approved':True,'suspended':False,'acknowledged':True,'accepted_backups':1,'push_configured':True}),
     'trust_voice_push':stub(notify_identity_push=Mock()),
 }):
     spec=importlib.util.spec_from_file_location('school_broadcast_pg_under_test',ROOT/'trust_voice_school_broadcasts.py')

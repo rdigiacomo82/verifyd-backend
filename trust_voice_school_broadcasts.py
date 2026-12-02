@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from database import get_db
 from trust_voice_school_safety_training import _actor, _audit
 from trust_voice_school_safety_consents import _school_accepted, POLICY_VERSION
-from trust_voice_school_principal_alerts import _schema as _staff_schema, _auto_ready
+from trust_voice_school_principal_alerts import _schema as _staff_schema, _auto_ready, _readiness
 from trust_voice_push import notify_identity_push
 
 router=APIRouter(prefix="/trust-voice/school-safety",tags=["School operational broadcasts"])
@@ -165,6 +165,24 @@ def roster(cur,school_id,actor_id,audience):
         (POLICY_VERSION,POLICY_VERSION,school_id,sorted(AUDIENCES[audience]),actor_id))
     return [dict(x) for x in cur.fetchall()]
 
+def readiness_details(cur,school_id,kind,authorized):
+    # No enrollment counts or school setup details for students or guardians.
+    if kind not in SENDER_ROLES:return None
+    state=_readiness(cur,school_id)
+    blockers=[]
+    for key,condition in (
+        ("automatic_staff_activation_disabled",not state["automatic_enabled"]),
+        ("school_approval_required",not state["approved"]),
+        ("school_suspended",state["suspended"]),
+        ("staff_authorization_required",not state["acknowledged"]),
+        ("accepted_administrator_required",not state["accepted_backups"]),
+        ("push_configuration_required",not state["push_configured"]),
+        ("schoolwide_authorization_required",not authorized),
+    ):
+        if condition:blockers.append(key)
+    return {"blockers":blockers,"accepted_administrators":state["accepted_backups"],
+            "schoolwide_authorization_recorded":bool(authorized)}
+
 def read_for(school_id,aid):
     if not enabled():return {"ok":True,"feature_enabled":False,"alerts":[]}
     schema()
@@ -174,6 +192,7 @@ def read_for(school_id,aid):
         staff_ready=kind in SENDER_ROLES and _auto_ready(cur,school_id)
         ready=bool(staff_ready and authorized)
         can_record=bool(principal and staff_ready)
+        readiness=readiness_details(cur,school_id,kind,authorized)
         cur.execute("""SELECT a.alert_id,a.category,a.audience,a.instructions,a.created_at,a.closed_at,
             a.sender_id=%s AS my_alert, CASE WHEN a.sender_id=%s THEN a.client_id ELSE NULL END AS client_id,
             i.handle AS sender_handle,r.acknowledged_at AS my_acknowledged_at,
@@ -211,7 +230,8 @@ def read_for(school_id,aid):
                 counts[audience]=sum(role_counts.get(k,0) for k in AUDIENCES[audience])
     return {"ok":True,"feature_enabled":True,"role":kind,"principal":principal,"authorized":authorized,
             "can_record":can_record,"send_enabled":ready and kind in SENDER_ROLES,
-            "audiences":allowed_audiences(kind),"recipient_counts":counts,"alerts":alerts}
+            "audiences":allowed_audiences(kind),"recipient_counts":counts,"alerts":alerts,
+            "readiness":readiness}
 
 @router.get("/schools/{school_id}/broadcasts")
 def read(school_id:str,authorization:Optional[str]=Header(default=None)):

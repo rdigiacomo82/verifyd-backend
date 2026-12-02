@@ -14,7 +14,7 @@ with patch.dict(sys.modules,{
     'database':stub(get_db=Mock()),
     'trust_voice_school_safety_training':stub(_actor=Mock(),_audit=Mock()),
     'trust_voice_school_safety_consents':stub(_school_accepted=Mock(),POLICY_VERSION='synthetic'),
-    'trust_voice_school_principal_alerts':stub(_schema=Mock(),_auto_ready=Mock()),
+    'trust_voice_school_principal_alerts':stub(_schema=Mock(),_auto_ready=Mock(),_readiness=Mock()),
     'trust_voice_push':stub(notify_identity_push=Mock()),
 }):
     spec=importlib.util.spec_from_file_location('school_broadcast_under_test',ROOT/'trust_voice_school_broadcasts.py')
@@ -41,3 +41,11 @@ class Contract(unittest.TestCase):
     def test_gate_requires_separate_authorization(self):
         with patch.dict(os.environ,{'VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED':'true'},clear=True),patch.object(m,'_auto_ready',return_value=True),patch.object(m,'acknowledged',return_value=False):
             self.assertFalse(m.gate(Mock(),'school-a'))
+
+    def test_readiness_details_are_role_scoped(self):
+        state={'automatic_enabled':True,'approved':True,'suspended':False,'acknowledged':False,'accepted_backups':0,'push_configured':True}
+        with patch.object(m,'_readiness',return_value=state) as readiness:
+            self.assertIsNone(m.readiness_details(Mock(),'school-a','guardian',False))
+            self.assertIsNone(m.readiness_details(Mock(),'school-a','student',False))
+            readiness.assert_not_called()
+            self.assertEqual(m.readiness_details(Mock(),'school-a','admin',False)['blockers'],['staff_authorization_required','accepted_administrator_required','schoolwide_authorization_required'])
