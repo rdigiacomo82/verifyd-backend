@@ -20,7 +20,10 @@ RUN set -eux; \
     python -m unittest discover -s tests -p test_legacy_security_hardening.py -v; \
     python -m unittest discover -s tests -p test_legacy_security_integration.py -v; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" REDIS_URL=redis://127.0.0.1:6379/0 ADMIN_KEY=synthetic-ci-admin DATA_ROOT=/tmp/verifyd-ci VERIFYD_SAFETY_MAIL_QUEUE_WORKER_ENABLED=0 VERIFYD_SAFETY_INCIDENT_DELIVERY_WORKER_ENABLED=0 VERIFYD_SAFETY_PRINCIPAL_ALERTS_ENABLED=0 VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED=0 VERIFYD_CIRCLE_FCM_PREFLIGHT_ON_STARTUP=0 PYTHONPATH=/checks python ops/legacy-validation/full_app_smoke.py; \
-    printf '%s\n' '{"ok":true,"candidate":"eb475e6dfb680a91497d0d267f5f6eb6f12c28de","scope":"isolated synthetic PostgreSQL, ZIP, Twilio and API startup/admin/OTP smoke tests","production_connected":false}' > /checks/result.json
+    env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks VERIFYD_SAFETY_STUDENT_REGISTRATION_INVITES_ENABLED=0 python -m unittest discover -s tests -p 'test_school_student_email.py' -v; \
+    env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks VERIFYD_SAFETY_STUDENT_REGISTRATION_INVITES_ENABLED=0 python -m unittest discover -s tests -p 'test_school_student_device.py' -v; \
+    env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks VERIFYD_SAFETY_TRAINING_ENABLED=1 VERIFYD_SAFETY_STUDENT_DEVICE_ENABLED=1 VERIFYD_SAFETY_STUDENT_DEVICE_SCHOOL_IDS=synthetic-school VERIFYD_SAFETY_STUDENT_EMAIL_ENABLED=1 VERIFYD_SAFETY_STUDENT_EMAIL_SCHOOL_IDS=synthetic-school VERIFYD_SAFETY_STUDENT_REGISTRATION_INVITES_ENABLED=0 python ops/legacy-validation/student_invite_smoke.py; \
+    printf '%s\n' '{"ok":true,"candidate":"eb475e6dfb680a91497d0d267f5f6eb6f12c28de","scope":"isolated synthetic PostgreSQL, ZIP, Twilio and API startup/admin/OTP smoke tests","student_candidate":"7b13902ba577ba8c7f1a7a007164e3d2b68ea61e","student_invite_checks":true,"production_connected":false}' > /checks/result.json
 FROM python:3.11-slim-bookworm
 WORKDIR /app
 COPY --from=checks /checks/result.json /app/result.json
