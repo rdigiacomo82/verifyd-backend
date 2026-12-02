@@ -6,11 +6,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import database
 import trust_voice_school_student_email as email
+from trust_voice_identity import _ensure_identity_schema
 
 url = urlparse(database.DATABASE_URL)
 assert url.hostname == "127.0.0.1" and url.path == "/verifyd_legacy_ci"
 assert not os.environ.get("RESEND_API_KEY")
 assert not email._registration_invites_enabled()
+# Initialize the real upstream identity schema in the disposable database.
+_ensure_identity_schema()
 email._schema()
 email._schema()  # idempotency
 with database.get_db() as conn:
