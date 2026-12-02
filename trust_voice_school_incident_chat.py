@@ -452,6 +452,7 @@ def dispatch_school_pending_once():
            FROM verifyd_safety_incident_outbox o
            JOIN verifyd_safety_training_reports r ON r.report_id=o.report_id
            WHERE o.state='pending' AND o.attempts<4
+             AND (r.closed_at IS NULL OR o.event_key='studentclosure:created')
              AND (o.attempted_at IS NULL OR o.attempted_at<NOW()-INTERVAL '75 seconds')
            ORDER BY r.school_id,o.report_id,o.event_key LIMIT 30""")
         jobs=[dict(x) for x in cur.fetchall()]
