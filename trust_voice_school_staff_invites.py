@@ -55,6 +55,9 @@ def _schema():
                 accepted_identity_id TEXT REFERENCES verifyd_identities(id),
                 revoked_at TIMESTAMPTZ
             )""")
+            conn.cursor().execute("""ALTER TABLE verifyd_safety_staff_invites
+                ADD COLUMN IF NOT EXISTS access_kind TEXT NOT NULL DEFAULT 'administrator'
+                CHECK (access_kind IN ('administrator','staff'))""")
             conn.cursor().execute("""CREATE UNIQUE INDEX IF NOT EXISTS safety_staff_email_pending_unique
                 ON verifyd_safety_staff_invites(school_id,lower(staff_email))
                 WHERE accepted_at IS NULL AND revoked_at IS NULL""")
@@ -107,6 +110,7 @@ class StaffInvite(BaseModel):
     official_email:str=Field(min_length=5,max_length=254)
     position:str=Field(min_length=3,max_length=100)
     principal_verified_employment_and_authority:Literal[True]
+    access_kind:Literal["administrator","staff"]="administrator"
 
 
 class StaffInviteCode(BaseModel):
@@ -137,11 +141,18 @@ def list_staff_invites(school_id:str,authorization:Optional[str]=Header(default=
         if _school_admin(cur,school_id,str(actor["id"]))!="principal":
             raise HTTPException(403,detail={"error":"principal_required"})
         cur.execute("""SELECT invite_id,staff_name,staff_email,position,proposed_handle,
-            delivery_status,created_at,expires_at,accepted_at,revoked_at
+            delivery_status,created_at,expires_at,accepted_at,revoked_at,access_kind
             FROM verifyd_safety_staff_invites WHERE school_id=%s
             ORDER BY created_at DESC LIMIT 60""",(school_id,))
         rows=[dict(x) for x in cur.fetchall()]
-    return {"ok":True,"invitations":rows,"real_account_created_before_acceptance":False}
+        cur.execute("""SELECT m.identity_id,i.handle,i.display_name,m.staff_accepted_at
+            FROM verifyd_safety_training_members m JOIN verifyd_identities i ON i.id=m.identity_id
+            WHERE m.school_id=%s AND m.role='responder' AND m.staff_accepted_at IS NOT NULL
+              AND i.status='active' AND i.email_verified=TRUE ORDER BY i.handle""",(school_id,))
+        staff=[dict(x) for x in cur.fetchall()]
+    return {"ok":True,"invitations":rows,"staff":staff,
+            "supported_access_kinds":["administrator","staff"],
+            "real_account_created_before_acceptance":False}
 
 
 @router.post("/schools/{school_id}/staff-invitations")
@@ -173,26 +184,26 @@ def create_staff_invite(school_id:str,payload:StaffInvite,
         assigned=int(cur.fetchone()["n"])
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_staff_invites
             WHERE school_id=%s AND accepted_at IS NULL AND revoked_at IS NULL
-              AND expires_at>NOW()""",(school_id,))
+              AND expires_at>NOW() AND access_kind='administrator'""",(school_id,))
         pending=int(cur.fetchone()["n"])
-        if assigned+pending>=10:
+        if payload.access_kind=="administrator" and assigned+pending>=10:
             raise HTTPException(409,detail={"error":"school_admin_limit_reached"})
         cur.execute("""SELECT 1 FROM verifyd_safety_staff_invites
             WHERE school_id=%s AND lower(staff_email)=%s
               AND accepted_at IS NULL AND revoked_at IS NULL""",(school_id,email))
         if cur.fetchone():
             raise HTTPException(409,detail={"error":"staff_email_already_invited"})
-        cur.execute("""SELECT m.role,d.identity_id FROM verifyd_identities i
+        cur.execute("""SELECT m.role,d.identity_id,m.staff_accepted_at FROM verifyd_identities i
             LEFT JOIN verifyd_safety_training_members m
              ON m.school_id=%s AND m.identity_id=i.id
             LEFT JOIN verifyd_safety_school_admin_delegations d
              ON d.school_id=%s AND d.identity_id=i.id AND d.revoked_at IS NULL
             WHERE i.email_lower=%s""",(school_id,school_id,email))
         membership=cur.fetchone()
-        if membership and (membership["role"] in ("student","guardian") or membership["identity_id"]):
+        if membership and (membership["role"] in ("student","guardian","principal") or membership["identity_id"] or (payload.access_kind=="staff" and membership["staff_accepted_at"])):
             raise HTTPException(409,detail={"error":"staff_email_is_existing_student_guardian_or_admin"})
         for _ in range(20):
-            candidate=prefix+"_ADM"+secrets.token_hex(3).upper()
+            candidate=prefix+("_ADM" if payload.access_kind=="administrator" else "_STF")+secrets.token_hex(3).upper()
             if len(candidate)>24:continue
             cur.execute("""SELECT 1 FROM verifyd_identities WHERE handle_lower=%s
                 UNION SELECT 1 FROM verifyd_safety_staff_invites
@@ -205,9 +216,9 @@ def create_staff_invite(school_id:str,payload:StaffInvite,
             WHERE school_id=%s""",(school_id,))
         school_name=cur.fetchone()["school_name"]
         cur.execute("""INSERT INTO verifyd_safety_staff_invites
-          (invite_id,school_id,staff_name,staff_email,position,proposed_handle,token_hash,invited_by)
-          VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
-          (invite_id,school_id,staff_name,email,position,proposed,_hash(code),str(actor["id"])))
+          (invite_id,school_id,staff_name,staff_email,position,proposed_handle,token_hash,invited_by,access_kind)
+          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+          (invite_id,school_id,staff_name,email,position,proposed,_hash(code),str(actor["id"]),payload.access_kind))
         _audit(cur,school_id,str(actor["id"]),"principal_staff_invitation_issued",invite_id)
     url="https://vfvid.com/Safety#school-staff="+code
     delivered=False
@@ -215,7 +226,7 @@ def create_staff_invite(school_id:str,payload:StaffInvite,
         delivered=bool(_send({
           "from":f"{FROM_NAME} <{FROM_ADDRESS}>",
           "to":[email],
-          "subject":"VeriFYD Safety — Your school administrator invitation",
+          "subject":"VeriFYD Safety — Your school "+payload.access_kind+" invitation",
           "html":"<p>You have been invited to accept a school-only VeriFYD Safety role at "
               +html.escape(school_name)+".</p><p><a href=\""+html.escape(url,quote=True)
               +"\">Verify email and accept role</a></p><p>Expires in 7 days. "
@@ -227,7 +238,7 @@ def create_staff_invite(school_id:str,payload:StaffInvite,
             SET delivery_status=%s WHERE invite_id=%s""",
             ("accepted_by_provider" if delivered else "failed",invite_id))
     return {"ok":True,"invite_id":invite_id,"proposed_handle":"@"+proposed,
-            "school_prefix":prefix,"school_prefix_auto_initialized":prefix_created,
+            "school_prefix":prefix,"school_prefix_auto_initialized":prefix_created,"access_kind":payload.access_kind,
             "delivery_status":"accepted_by_provider" if delivered else "failed",
             "new_account_active":False,"pending_staff_email_verification":True,
             "administrator_access_granted":False}
@@ -249,7 +260,7 @@ def staff_invite_email_code(payload:StaffInviteCode):
     otp=create_otp(email)
     if not send_otp_email(email,otp):
         raise HTTPException(503,detail={"error":"verification_email_not_sent"})
-    return {"ok":True,"sent":True,"expires_minutes":10}
+    return {"ok":True,"sent":True,"expires_minutes":10,"access_kind":invite["access_kind"]}
 
 
 @router.post("/staff-invitations/accept")
@@ -291,7 +302,7 @@ def staff_accept_invitation(payload:StaffAccept):
             raise HTTPException(409,detail={"error":"already_school_administrator"})
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_school_admin_delegations
             WHERE school_id=%s AND revoked_at IS NULL""",(school_id,))
-        if int(cur.fetchone()["n"])>=10:
+        if int(cur.fetchone()["n"])>=10 and invite["access_kind"]=="administrator":
             raise HTTPException(409,detail={"error":"school_admin_limit_reached"})
         if not existing:
             cur.execute("""SELECT 1 FROM verifyd_identities WHERE handle_lower=%s""",
@@ -310,19 +321,24 @@ def staff_accept_invitation(payload:StaffAccept):
                 (school_id,identity_id,role,verified_by)
                 VALUES(%s,%s,'responder',%s)""",
                 (school_id,identity_id,invite["invited_by"]))
-        cur.execute("""INSERT INTO verifyd_safety_school_admin_delegations
-            (school_id,identity_id,approved_by,approved_at,accepted_at,revoked_at)
-            VALUES(%s,%s,%s,NOW(),NOW(),NULL)
-            ON CONFLICT(school_id,identity_id) DO UPDATE SET
-                approved_by=EXCLUDED.approved_by,approved_at=NOW(),
-                accepted_at=NOW(),revoked_at=NULL""",
-            (school_id,identity_id,invite["invited_by"]))
+        if invite["access_kind"]=="administrator":
+            cur.execute("""INSERT INTO verifyd_safety_school_admin_delegations
+                (school_id,identity_id,approved_by,approved_at,accepted_at,revoked_at)
+                VALUES(%s,%s,%s,NOW(),NOW(),NULL)
+                ON CONFLICT(school_id,identity_id) DO UPDATE SET
+                    approved_by=EXCLUDED.approved_by,approved_at=NOW(),
+                    accepted_at=NOW(),revoked_at=NULL""",
+                (school_id,identity_id,invite["invited_by"]))
+        else:
+            cur.execute("""UPDATE verifyd_safety_training_members SET staff_accepted_at=NOW()
+                WHERE school_id=%s AND identity_id=%s AND role='responder'""",(school_id,identity_id))
         cur.execute("""UPDATE verifyd_safety_staff_invites
            SET accepted_at=NOW(),accepted_identity_id=%s
            WHERE invite_id=%s""",(identity_id,invite["invite_id"]))
         _audit(cur,school_id,identity_id,"staff_verified_email_and_accepted_role",
                invite["invite_id"])
-    return {"ok":True,"status":"active_school_administrator",
+    return {"ok":True,"status":"active_school_administrator" if invite["access_kind"]=="administrator" else "active_school_staff",
+            "access_kind":invite["access_kind"],
             "handle":"@"+handle,"school_only":True,
             "account_created":existing is None,
             "email_verified":True,"emergency_dispatch_active":False}
@@ -343,3 +359,19 @@ def principal_revoke_pending_staff_invitation(school_id:str,invite_id:str,
             raise HTTPException(404,detail={"error":"pending_staff_invite_not_found"})
         _audit(cur,school_id,str(actor["id"]),"principal_staff_invitation_revoked",invite_id)
     return {"ok":True,"pending_invitation_revoked":True,"account_deleted":False}
+
+
+@router.post("/schools/{school_id}/staff-members/{identity_id}/revoke")
+def revoke_school_staff(school_id:str,identity_id:str,authorization:Optional[str]=Header(default=None)):
+    actor=_actor(authorization);_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        if _school_admin(cur,school_id,str(actor["id"]))!="principal":
+            raise HTTPException(403,detail={"error":"principal_required"})
+        cur.execute("""UPDATE verifyd_safety_training_members SET staff_accepted_at=NULL
+            WHERE school_id=%s AND identity_id=%s AND role='responder'
+              AND staff_accepted_at IS NOT NULL RETURNING identity_id""",(school_id,identity_id))
+        if not cur.fetchone():
+            raise HTTPException(404,detail={"error":"active_school_staff_not_found"})
+        _audit(cur,school_id,str(actor["id"]),"principal_revoked_school_staff",identity_id)
+    return {"ok":True,"staff_access_revoked":True,"administrator_delegation_unchanged":True}
