@@ -323,6 +323,7 @@ def student_device_me(x_safety_device_session: Optional[str] = Header(default=No
             "student_conduct":conduct,
             "school_directory":directory,
             "guardian_handles":family_handles,
+            "student_guardian_only_distress": __import__("trust_voice_school_safety_training",fromlist=["_guardian_only_distress"])._guardian_only_distress(),
             "recipients_ready": bool(recipients_ready),
             "can_submit_test_report": bool(signed and recipients_ready
                        and conduct["acknowledged"] and not conduct["restricted"]),

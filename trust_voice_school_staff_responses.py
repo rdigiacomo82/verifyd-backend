@@ -44,6 +44,8 @@ def _school_chat_authorize(cur, report_id: str, actor_id: str):
     whose approval has been revoked. A guardian may never enter this thread.
     """
     report = _authorize(cur, report_id, actor_id)
+    if report.get("guardian_only"):
+        raise HTTPException(403,detail={"error":"private_family_distress_only"})
     if actor_id == str(report["student_id"]):
         _membership(cur, report["school_id"], actor_id, {"student"})
         return report

@@ -32,6 +32,10 @@ def _enabled():
     return os.getenv("VERIFYD_SAFETY_TRAINING_ENABLED", "0").lower().strip() in {"1", "true", "on", "yes"}
 
 
+def _guardian_only_distress():
+    return os.getenv("VERIFYD_SAFETY_STUDENT_GUARDIAN_ONLY_ENABLED","false").lower().strip() in {"1","true","on","yes"}
+
+
 def _require():
     if not _enabled():
         raise HTTPException(503, detail={"error": "school_safety_training_not_enabled", "message": "Training is not available. No report was sent."})
@@ -118,6 +122,8 @@ def _schema():
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 resolved_at TIMESTAMPTZ, resolved_by TEXT, resolution_reason TEXT
             )""")
+            cur.execute("""ALTER TABLE verifyd_safety_training_incidents
+                ADD COLUMN IF NOT EXISTS guardian_only BOOLEAN NOT NULL DEFAULT FALSE""")
             cur.execute("CREATE INDEX IF NOT EXISTS safety_training_incident_lookup ON verifyd_safety_training_incidents(school_id,category,status,created_at DESC)")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_reports (
                 report_id TEXT PRIMARY KEY,
@@ -256,6 +262,7 @@ def _id_for_handle(handle):
 def health():
     # Public, sanitized, no student data, no transport credentials.
     return {"feature": "verifyd_safety_training_v1", "training_enabled": _enabled(),
+            "student_guardian_only_distress": _guardian_only_distress(),
             "live_emergency_delivery": False, "location_sharing": False, "emergency_services_connected": False}
 
 
@@ -292,6 +299,7 @@ def enrollment(authorization: Optional[str] = Header(default=None)):
             cur.execute("""SELECT primary_id,backup_id FROM verifyd_safety_training_contacts
                 WHERE school_id=%s AND student_id=%s""", (school["school_id"], identity_id))
             school["contacts"] = dict(cur.fetchone() or {})
+            school["student_guardian_only_distress"] = _guardian_only_distress()
     # Current signed-in identity; never accept a client-supplied role or email.
     with get_db() as conn:
         cur = conn.cursor()
@@ -787,7 +795,8 @@ def _create_training_report_for_student(payload: ReportInput, student_id: str):
                 _verified_training_contact(cur,payload.school_id,student_id,str(contacts["backup_id"]))
         except HTTPException:
             raise HTTPException(409, detail={"error": "selected_guardian_no_longer_eligible"})
-        school_team = _school_response_recipients(cur, payload.school_id)
+        guardian_only = _guardian_only_distress()
+        school_team = [] if guardian_only else _school_response_recipients(cur, payload.school_id)
         # Serialize attempts with the same per-student idempotency key, even if
         # clients retry with different categories at the same time.
         replay_lock_hash = hashlib.sha256(
@@ -806,16 +815,20 @@ def _create_training_report_for_student(payload: ReportInput, student_id: str):
         raw_lock = hashlib.sha256((payload.school_id + ":" + payload.category).encode()).digest()
         lock = int.from_bytes(raw_lock[:8], "big") % (2**63 - 1)
         cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock,))
-        cur.execute("""SELECT incident_id FROM verifyd_safety_training_incidents
-            WHERE school_id=%s AND category=%s AND status='active'
-              AND created_at>NOW()-(%s * interval '1 minute')
-            ORDER BY created_at DESC LIMIT 1""", (payload.school_id, payload.category, WINDOW_MINUTES))
-        group = cur.fetchone()
+        group = None
+        # Family-only reports never share a grouped incident with other students,
+        # even if their category and timestamp match.
+        if not guardian_only:
+            cur.execute("""SELECT incident_id FROM verifyd_safety_training_incidents
+                WHERE school_id=%s AND category=%s AND status='active' AND guardian_only=FALSE
+                  AND created_at>NOW()-(%s * interval '1 minute')
+                ORDER BY created_at DESC LIMIT 1""", (payload.school_id, payload.category, WINDOW_MINUTES))
+            group = cur.fetchone()
         incident_id = group["incident_id"] if group else "ssinc_" + uuid.uuid4().hex
         if not group:
             cur.execute("""INSERT INTO verifyd_safety_training_incidents
-                (incident_id,school_id,category) VALUES(%s,%s,%s)""",
-                (incident_id,payload.school_id,payload.category))
+                (incident_id,school_id,category,guardian_only) VALUES(%s,%s,%s,%s)""",
+                (incident_id,payload.school_id,payload.category,guardian_only))
         report_id = "ssrep_" + uuid.uuid4().hex
         from trust_voice_school_incident_chat import _allowed as _test_push_allowed,_live_allowed_in_cursor,_record_event
         report_mode="live" if _live_allowed_in_cursor(cur,payload.school_id) else "test"
@@ -828,7 +841,7 @@ def _create_training_report_for_student(payload: ReportInput, student_id: str):
         if contacts["backup_id"]:
             guardians.add(str(contacts["backup_id"]))
         recipients = set(school_team) | guardians
-        quiet = (_staff_at_notification_cap(cur, incident_id) & set(school_team)) - guardians
+        quiet = set() if guardian_only else (_staff_at_notification_cap(cur, incident_id) & set(school_team)) - guardians
         for recipient in recipients:
             reason = "SCHOOL_ALERT_RECIPIENT" if report_mode == "live" else "TRAINING_ONLY_NEVER_SENT"
             if recipient in quiet:
@@ -927,7 +940,7 @@ def training_school_incidents(school_id: str, authorization: Optional[str] = Hea
         cur.execute("""SELECT i.incident_id,i.category,i.status,i.created_at,i.resolved_at,
             COUNT(r.report_id) AS report_count
             FROM verifyd_safety_training_incidents i LEFT JOIN verifyd_safety_training_reports r
-            ON r.incident_id=i.incident_id WHERE i.school_id=%s
+            ON r.incident_id=i.incident_id WHERE i.school_id=%s AND i.guardian_only=FALSE
             GROUP BY i.incident_id ORDER BY i.created_at DESC LIMIT 60""", (school_id,))
         incidents = [dict(v) for v in cur.fetchall()]
         _audit(cur, school_id, str(actor["id"]), "training_incidents_viewed")
@@ -940,7 +953,7 @@ def incident_training_reports(incident_id: str, authorization: Optional[str] = H
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT school_id FROM verifyd_safety_training_incidents WHERE incident_id=%s", (incident_id,))
+        cur.execute("SELECT school_id FROM verifyd_safety_training_incidents WHERE incident_id=%s AND guardian_only=FALSE", (incident_id,))
         incident = cur.fetchone()
         if not incident:
             raise HTTPException(404, detail={"error": "incident_not_found"})
@@ -960,7 +973,7 @@ def resolve_training_incident(incident_id: str, payload: ResolveInput, authoriza
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT school_id,status FROM verifyd_safety_training_incidents WHERE incident_id=%s FOR NO KEY UPDATE", (incident_id,))
+        cur.execute("SELECT school_id,status FROM verifyd_safety_training_incidents WHERE incident_id=%s AND guardian_only=FALSE FOR NO KEY UPDATE", (incident_id,))
         record = cur.fetchone()
         if not record:
             raise HTTPException(404, detail={"error": "incident_not_found"})

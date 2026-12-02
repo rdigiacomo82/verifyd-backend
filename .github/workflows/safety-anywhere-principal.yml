@@ -3,9 +3,14 @@ on:
   pull_request:
     paths:
       - 'trust_voice_school_safety_anywhere.py'
+      - 'trust_voice_school_safety_training.py'
+      - 'trust_voice_school_incident_chat.py'
+      - 'trust_voice_school_staff_responses.py'
+      - 'trust_voice_school_student_device.py'
+      - 'tests/test_school_guardian_only_contract.py'
       - 'trust_voice_school_staff_invites.py'
       - 'trust_voice_school_safety_registration.py'
-      - 'trust_voice_school_safety_training.py'
+      - 'trust_voice_school_demo_location.py'
       - 'tests/test_school_staff_role_contract.py'
       - 'trust_voice_school_principal_alerts.py'
       - 'register_safety_anywhere.py'
@@ -19,9 +24,14 @@ on:
     branches: [main]
     paths:
       - 'trust_voice_school_safety_anywhere.py'
+      - 'trust_voice_school_safety_training.py'
+      - 'trust_voice_school_incident_chat.py'
+      - 'trust_voice_school_staff_responses.py'
+      - 'trust_voice_school_student_device.py'
+      - 'tests/test_school_guardian_only_contract.py'
       - 'trust_voice_school_staff_invites.py'
       - 'trust_voice_school_safety_registration.py'
-      - 'trust_voice_school_safety_training.py'
+      - 'trust_voice_school_demo_location.py'
       - 'tests/test_school_staff_role_contract.py'
       - 'trust_voice_school_principal_alerts.py'
       - 'register_safety_anywhere.py'
@@ -45,6 +55,8 @@ jobs:
       - run: python -m py_compile main.py trust_voice_push.py trust_voice_school_safety_anywhere.py trust_voice_school_principal_alerts.py register_safety_anywhere.py register_principal_alerts.py
       - run: python -m unittest discover -s tests -p 'test_school_safety_anywhere.py' -v
       - run: python -m unittest discover -s tests -p 'test_school_principal_alerts.py' -v
+      - run: python -m unittest discover -s tests -p 'test_school_guardian_only_contract.py' -v
       - run: python -m unittest discover -s tests -p 'test_school_staff_role_contract.py' -v
+      - run: python -m py_compile trust_voice_school_demo_location.py
       - run: python register_safety_anywhere.py
       - run: python register_principal_alerts.py

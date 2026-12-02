@@ -98,7 +98,7 @@ def _schema():
 
 def _authorize(cur,report_id,actor_id):
     cur.execute("""SELECT r.report_id,r.school_id,r.student_id,r.closed_at,r.report_mode,
-        i.status AS incident_status
+        i.status AS incident_status,i.guardian_only
         FROM verifyd_safety_training_reports r
         JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
         WHERE r.report_id=%s""",(report_id,))
@@ -112,6 +112,8 @@ def _authorize(cur,report_id,actor_id):
         WHERE report_id=%s AND recipient_id=%s""",(report_id,actor_id))
     if not cur.fetchone():raise HTTPException(403,detail={"error":"not_incident_recipient"})
     if role in ("principal","responder"):
+        if report.get("guardian_only"):
+            raise HTTPException(403,detail={"error":"private_family_distress_only"})
         # Designated responders may access INITIAL reports only, not the
         # private student–guardian conversation or school administration.
         _school_response_authorized(cur,report["school_id"],actor_id)
@@ -277,7 +279,7 @@ def dispatch_escalations_once(limit=30):
             JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
             JOIN verifyd_safety_incident_escalation_policies p ON p.school_id=r.school_id
             WHERE p.enabled=TRUE AND cardinality(p.backup_responder_ids)>0
-              AND r.closed_at IS NULL AND i.status='active'
+              AND r.closed_at IS NULL AND i.status='active' AND i.guardian_only=FALSE
               AND r.created_at<=NOW()-(p.delay_seconds*INTERVAL '1 second')
               AND EXISTS(SELECT 1 FROM verifyd_safety_incident_outbox o
                  WHERE o.report_id=r.report_id AND o.event_key='created')

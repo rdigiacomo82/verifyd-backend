@@ -76,13 +76,15 @@ def share_demo_location(report_id:str,payload:DemoLocation,authorization:Optiona
     with get_db() as conn:
         cur=conn.cursor()
         _purge(cur)
-        cur.execute("""SELECT r.school_id,r.student_id,r.closed_at,i.status AS incident_status
+        cur.execute("""SELECT r.school_id,r.student_id,r.closed_at,i.status AS incident_status,i.guardian_only
             FROM verifyd_safety_training_reports r
             JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
             WHERE r.report_id=%s""",(report_id,))
         record=cur.fetchone()
         if not record or str(record["student_id"])!=student_id:
             raise HTTPException(404,detail={"error":"practice_report_unavailable"})
+        if record.get("guardian_only"):
+            raise HTTPException(403,detail={"error":"private_family_distress_only"})
         _enabled_for(record["school_id"])
         _membership(cur,record["school_id"],student_id,{"student"})
         if record["closed_at"] is not None or record["incident_status"]!="active":
@@ -120,7 +122,7 @@ def incident_demo_locations(incident_id:str,authorization:Optional[str]=Header(d
     actor=_actor(authorization);_schema()
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("SELECT school_id FROM verifyd_safety_training_incidents WHERE incident_id=%s",(incident_id,))
+        cur.execute("SELECT school_id FROM verifyd_safety_training_incidents WHERE incident_id=%s AND guardian_only=FALSE",(incident_id,))
         incident=cur.fetchone()
         if not incident:raise HTTPException(404,detail={"error":"incident_not_found"})
         _enabled_for(incident["school_id"])
