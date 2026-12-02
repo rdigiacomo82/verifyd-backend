@@ -95,6 +95,7 @@ from trust_voice_school_multi_admin import router as school_multi_admin_router
 from trust_voice_school_guardian_contacts import router as school_guardian_contacts_router
 from trust_voice_school_incident_chat import router as school_incident_chat_router
 from trust_voice_school_principal_alerts import router as school_principal_alerts_router
+from trust_voice_school_broadcasts import router as school_broadcasts_router
 from trust_voice_school_staff_responses import router as school_staff_responses_router
 from trust_voice_account_deletion import router as trust_voice_account_deletion_router
 from trust_voice_school_choice_catalog import router as school_choice_catalog_router
@@ -367,8 +368,27 @@ async def lifespan(app: FastAPI):
     _safety_delivery_thread.start()
     log.info("School Safety delivery scheduler started (incident delivery gated separately)")
 
-    yield
-    # Shutdown (add cleanup here if needed)
+    # Independent bounded queue drainer: large broadcasts must not block
+    # family replies, school mail or the existing principal-alert worker.
+    _broadcast_stop=_threading.Event()
+    def _school_broadcast_scheduler():
+        while not _broadcast_stop.is_set():
+            delay=5
+            if os.getenv("VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED", "0").lower() in ("1", "true", "yes", "on"):
+                try:
+                    from trust_voice_school_broadcasts import dispatch_pending as dispatch_school_broadcasts
+                    result=dispatch_school_broadcasts(limit=100)
+                    if result.get("jobs"):
+                        delay=1
+                        log.info("School broadcast queue: jobs=%d provider_accepted=%d",result.get("jobs",0),result.get("provider_accepted",0))
+                except Exception as _broadcast_exc:
+                    log.warning("School broadcast delivery unavailable (%s)",type(_broadcast_exc).__name__)
+            _broadcast_stop.wait(delay)
+    _threading.Thread(target=_school_broadcast_scheduler,daemon=True,name="school-broadcast-delivery").start()
+    try:
+        yield
+    finally:
+        _broadcast_stop.set()
 
 app = FastAPI(title="VeriFYD", lifespan=lifespan)
 
@@ -460,6 +480,7 @@ app.include_router(school_multi_admin_router)
 app.include_router(school_guardian_contacts_router)
 app.include_router(school_incident_chat_router)
 app.include_router(school_principal_alerts_router)
+app.include_router(school_broadcasts_router)
 app.include_router(school_staff_responses_router)
 # App Store 5.1.1(v): authenticated permanent-account-deletion request intake.
 app.include_router(trust_voice_account_deletion_router)
