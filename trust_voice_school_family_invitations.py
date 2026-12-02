@@ -168,7 +168,8 @@ class ConfirmFamily(BaseModel):
 class FinalBatchApproval(BaseModel):
     invite_ids: list[str] = Field(min_length=1, max_length=250)
     independently_verified_family_relationships: Literal[True]
-    review_note: str = Field(min_length=15, max_length=700)
+    # Optional administrative context; independent verification remains required.
+    review_note: str = Field(default="", max_length=700)
 
 
 def _invite_locked(cur, code: str):
