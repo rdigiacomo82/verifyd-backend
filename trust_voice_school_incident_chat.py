@@ -99,6 +99,11 @@ def _schema():
             recipient_id TEXT NOT NULL REFERENCES verifyd_identities(id),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY(report_id,recipient_id))""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_student_closure_notices (
+            report_id TEXT NOT NULL REFERENCES verifyd_safety_training_reports(report_id),
+            recipient_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+            acknowledged_at TIMESTAMPTZ,
+            PRIMARY KEY(report_id,recipient_id))""")
         cur.execute("""CREATE INDEX IF NOT EXISTS safety_school_notice_recipient
             ON verifyd_safety_school_initial_notices(recipient_id,created_at DESC)""")
         cur.execute("""CREATE INDEX IF NOT EXISTS safety_alert_inbox_idx
@@ -147,6 +152,12 @@ def _family_chat_authorize(cur, report_id: str, actor_id: str):
     # _authorize already verifies report recipient, active guardian-school link,
     # and current guardian acknowledgment. Staff have no access.
     return report
+
+
+def _lock_family_report(cur,report_id,actor_id):
+    _family_chat_authorize(cur,report_id,actor_id)
+    cur.execute("SELECT report_id FROM verifyd_safety_training_reports WHERE report_id=%s FOR UPDATE",(report_id,))
+    return _family_chat_authorize(cur,report_id,actor_id)
 
 
 def _initial_notice_authorize(cur,report_id,actor_id):
@@ -229,6 +240,88 @@ def acknowledge_initial_school_notice(report_id:str,authorization:Optional[str]=
     return {"ok":True,"acknowledged":True,"private_conversation_visible":False}
 
 
+def _closure_authorize(cur,report_id,actor_id):
+    cur.execute("""SELECT 1 FROM verifyd_safety_student_closure_notices
+        WHERE report_id=%s AND recipient_id=%s""",(report_id,actor_id))
+    if not cur.fetchone():
+        raise HTTPException(403,detail={"error":"not_closure_recipient"})
+    try:
+        return _family_chat_authorize(cur,report_id,actor_id)
+    except HTTPException:
+        return _initial_notice_authorize(cur,report_id,actor_id)
+
+
+def close_student_family_report(report_id,student_id,school_id,note):
+    """Close only the reporting student's private TEST report, never a school broadcast."""
+    _schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        r=_lock_family_report(cur,report_id,student_id)
+        if str(r["student_id"])!=student_id or str(r["school_id"])!=school_id or not r["guardian_only"] or r["report_mode"]!="test":
+            raise HTTPException(403,detail={"error":"student_private_test_report_only"})
+        if r["closed_at"]:
+            return {"ok":True,"closed":True,"closed_at":r["closed_at"],"already_closed":True}
+        if r["incident_status"]!="active":
+            raise HTTPException(409,detail={"error":"incident_closed"})
+        if note.strip():
+            mid="ssmsg_"+uuid.uuid4().hex
+            cur.execute("""INSERT INTO verifyd_safety_incident_messages
+                (message_id,report_id,sender_id,client_id,body)
+                VALUES(%s,%s,%s,%s,%s)""",(mid,report_id,student_id,mid,note.strip()))
+        cur.execute("""UPDATE verifyd_safety_training_reports SET closed_at=NOW(),student_status='safe'
+            WHERE report_id=%s RETURNING closed_at""",(report_id,))
+        closed_at=cur.fetchone()["closed_at"]
+        cur.execute("""SELECT recipient_id FROM verifyd_safety_training_recipients WHERE report_id=%s
+            UNION SELECT recipient_id FROM verifyd_safety_school_initial_notices WHERE report_id=%s""",(report_id,report_id))
+        for row in cur.fetchall():
+            rid=str(row["recipient_id"])
+            if rid==student_id:continue
+            try:
+                try:_family_chat_authorize(cur,report_id,rid)
+                except HTTPException:_initial_notice_authorize(cur,report_id,rid)
+            except HTTPException:continue
+            cur.execute("""INSERT INTO verifyd_safety_student_closure_notices(report_id,recipient_id)
+                VALUES(%s,%s) ON CONFLICT DO NOTHING""",(report_id,rid))
+            if _allowed(school_id):
+                cur.execute("""INSERT INTO verifyd_safety_incident_outbox(report_id,recipient_id,event_key)
+                    VALUES(%s,%s,'studentclosure:created') ON CONFLICT DO NOTHING""",(report_id,rid))
+        _audit(cur,school_id,student_id,"student_confirmed_family_report_closed",report_id)
+        _record_event(cur,report_id,school_id,"student_confirmed_family_report_closed",student_id)
+    try:_dispatch(report_id,"studentclosure:created")
+    except Exception:pass
+    return {"ok":True,"closed":True,"closed_at":closed_at,"schoolwide_all_clear":False}
+
+
+@router.get("/alerts/student-closures")
+def student_closures(authorization:Optional[str]=Header(default=None)):
+    aid=str(_actor(authorization)["id"]);_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT n.report_id,n.acknowledged_at,r.category,r.closed_at,v.handle AS student_handle
+            FROM verifyd_safety_student_closure_notices n
+            JOIN verifyd_safety_training_reports r ON r.report_id=n.report_id
+            JOIN verifyd_identities v ON v.id=r.student_id
+            WHERE n.recipient_id=%s AND r.closed_at IS NOT NULL
+            ORDER BY r.closed_at DESC LIMIT 80""",(aid,))
+        rows=[]
+        for row in cur.fetchall():
+            try:_closure_authorize(cur,row["report_id"],aid)
+            except HTTPException:continue
+            rows.append(dict(row))
+    return {"ok":True,"closures":rows}
+
+
+@router.post("/alerts/student-closures/{report_id}/acknowledge")
+def acknowledge_student_closure(report_id:str,authorization:Optional[str]=Header(default=None)):
+    aid=str(_actor(authorization)["id"]);_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        _closure_authorize(cur,report_id,aid)
+        cur.execute("""UPDATE verifyd_safety_student_closure_notices
+            SET acknowledged_at=COALESCE(acknowledged_at,NOW()) WHERE report_id=%s AND recipient_id=%s""",(report_id,aid))
+    return {"ok":True,"acknowledged":True}
+
+
 def queue_report(cur,report_id,school_id,student_id,recipients):
     """Called inside report creation transaction; never bypasses a mode gate."""
     cur.execute("SELECT report_mode FROM verifyd_safety_training_reports WHERE report_id=%s",(report_id,))
@@ -257,6 +350,7 @@ def _dispatch(report_id, event_key):
         cur.execute("""SELECT o.recipient_id,o.attempts,r.school_id,r.report_mode FROM verifyd_safety_incident_outbox o
            JOIN verifyd_safety_training_reports r ON r.report_id=o.report_id
            WHERE o.report_id=%s AND o.event_key=%s AND o.state='pending'
+              AND (r.closed_at IS NULL OR o.event_key='studentclosure:created')
               AND o.attempts<4
               AND (o.attempted_at IS NULL OR o.attempted_at < NOW()-INTERVAL '75 seconds')
            ORDER BY o.created_at LIMIT 100""",(report_id,event_key))
@@ -266,10 +360,12 @@ def _dispatch(report_id, event_key):
         if not _notifications_allowed(str(job["school_id"]),str(job["report_mode"] or "test")):continue
         with get_db() as conn:
             try:
-                if event_key=="schoolnotice:created":
+                if event_key=="studentclosure:created":
+                    _closure_authorize(conn.cursor(),report_id,str(job["recipient_id"]))
+                elif event_key=="schoolnotice:created":
                     _initial_notice_authorize(conn.cursor(),report_id,str(job["recipient_id"]))
                 elif str(event_key).startswith("reply:"):
-                    _family_chat_authorize(conn.cursor(),report_id,str(job["recipient_id"]))
+                    if _family_chat_authorize(conn.cursor(),report_id,str(job["recipient_id"]))["closed_at"]:continue
                 elif str(event_key).startswith("schoolreply:"):
                     from trust_voice_school_staff_responses import _school_chat_authorize
                     _school_chat_authorize(conn.cursor(),report_id,str(job["recipient_id"]))
@@ -285,30 +381,37 @@ def _dispatch(report_id, event_key):
                  SET attempts=attempts+1,attempted_at=NOW()
                  WHERE report_id=%s AND recipient_id=%s AND event_key=%s
                     AND state='pending' AND attempts<4
+                    AND (event_key='studentclosure:created' OR EXISTS(
+                        SELECT 1 FROM verifyd_safety_training_reports r
+                        WHERE r.report_id=verifyd_safety_incident_outbox.report_id AND r.closed_at IS NULL))
                     AND (attempted_at IS NULL OR attempted_at<NOW()-INTERVAL '75 seconds')
                  RETURNING recipient_id""",(report_id,recipient,event_key))
             claimed=bool(cur.fetchone())
         if not claimed:continue
         try:
+            closure = event_key=="studentclosure:created"
             private_reply = str(event_key).startswith("reply:")
             school_reply = str(event_key).startswith("schoolreply:")
             escalation = str(event_key).startswith("escalation:")
             live = str(job["report_mode"] or "test")=="live"
             result=notify_identity_push(recipient,
-                notification_type=("school_safety_live_family_reply" if private_reply and live
+                notification_type=("school_safety_test_alert" if closure
+                                   else "school_safety_live_family_reply" if private_reply and live
                                    else "school_safety_family_reply_test" if private_reply
                                    else "school_safety_live_escalation" if escalation and live
                                    else "school_safety_test_escalation" if escalation
                                    else "school_safety_live_alert" if live
                                    else "school_safety_test_alert"),
-                title=("VeriFYD Safety — private family text" if private_reply
+                title=("VeriFYD Safety — student reported safe" if closure
+                       else "VeriFYD Safety — private family text" if private_reply
                        else "VeriFYD Safety — school response" if school_reply and live
                        else "VeriFYD Safety — school TEST response" if school_reply
                        else "VeriFYD Safety — escalation" if escalation and live
                        else "VeriFYD Safety — TEST escalation" if escalation
                        else "VeriFYD Safety — school alert" if live
                        else "VeriFYD Safety — Test School notification"),
-                body=("A private family text is ready in VeriFYD Safety." if private_reply and live
+                body=("A student closed their TEST report. Open Safety for confirmation." if closure
+                      else "A private family text is ready in VeriFYD Safety." if private_reply and live
                       else "A private TEST family text is ready in VeriFYD Safety." if private_reply
                       else "A school alert is still awaiting staff acknowledgment. Open VeriFYD Safety now." if escalation and live
                       else "A TEST alert is still awaiting staff acknowledgment. Open VeriFYD Safety." if escalation
@@ -317,7 +420,7 @@ def _dispatch(report_id, event_key):
                       else "A school safety report needs your attention. Open VeriFYD Safety." if live
                       else "An initial test school incident needs your attention."),
                 url="/Safety",
-                tag="verifyd-school-"+report_id+("-family" if private_reply else "-school" if school_reply else ""),
+                tag="verifyd-school-"+report_id+("-closed" if closure else "-family" if private_reply else "-school" if school_reply else ""),
                 ttl=600)
         except Exception:
             result={"sent":0}
@@ -349,6 +452,7 @@ def dispatch_school_pending_once():
            FROM verifyd_safety_incident_outbox o
            JOIN verifyd_safety_training_reports r ON r.report_id=o.report_id
            WHERE o.state='pending' AND o.attempts<4
+             AND (r.closed_at IS NULL OR o.event_key='studentclosure:created')
              AND (o.attempted_at IS NULL OR o.attempted_at<NOW()-INTERVAL '75 seconds')
            ORDER BY r.school_id,o.report_id,o.event_key LIMIT 30""")
         jobs=[dict(x) for x in cur.fetchall()]
@@ -470,7 +574,7 @@ def inbox(authorization:Optional[str]=Header(default=None)):
     actor=_actor(authorization);_schema();aid=str(actor["id"])
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT r.report_id,r.school_id,r.report_mode,r.category,r.description,r.student_status,r.created_at,
+        cur.execute("""SELECT r.report_id,r.school_id,r.report_mode,r.category,r.description,r.student_status,r.created_at,r.closed_at,
           i.status AS incident_status,
           EXISTS(SELECT 1 FROM verifyd_safety_incident_acknowledgments a
              WHERE a.report_id=r.report_id AND a.recipient_id=%s) AS acknowledged,
@@ -563,7 +667,7 @@ def conversation(report_id:str,authorization:Optional[str]=Header(default=None))
 def send_reply(report_id:str,payload:Reply,authorization:Optional[str]=Header(default=None)):
     actor=_actor(authorization);_schema();aid=str(actor["id"])
     with get_db() as conn:
-        cur=conn.cursor();r=_family_chat_authorize(cur,report_id,aid)
+        cur=conn.cursor();r=_lock_family_report(cur,report_id,aid)
         if r["closed_at"] or r["incident_status"]!="active":
             raise HTTPException(409,detail={"error":"incident_closed"})
         mid="ssmsg_"+uuid.uuid4().hex
