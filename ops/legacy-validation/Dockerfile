@@ -24,6 +24,7 @@ RUN set -eux; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks VERIFYD_SAFETY_STUDENT_REGISTRATION_INVITES_ENABLED=0 python -m unittest discover -s tests -p 'test_school_student_device.py' -v; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks VERIFYD_SAFETY_TRAINING_ENABLED=1 VERIFYD_SAFETY_STUDENT_DEVICE_ENABLED=1 VERIFYD_SAFETY_STUDENT_DEVICE_SCHOOL_IDS=synthetic-school VERIFYD_SAFETY_STUDENT_EMAIL_ENABLED=1 VERIFYD_SAFETY_STUDENT_EMAIL_SCHOOL_IDS=synthetic-school VERIFYD_SAFETY_STUDENT_REGISTRATION_INVITES_ENABLED=0 python ops/legacy-validation/student_invite_smoke.py; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python -m unittest -v test_safety_optional_guardian_review_note; \
+    env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python ops/initial_school_notice_smoke.py; \
     printf '%s\n' '{"ok":true,"candidate":"eb475e6dfb680a91497d0d267f5f6eb6f12c28de","scope":"isolated synthetic PostgreSQL, ZIP, Twilio and API startup/admin/OTP smoke tests","student_candidate":"7b13902ba577ba8c7f1a7a007164e3d2b68ea61e","student_invite_checks":true,"production_connected":false}' > /checks/result.json
 FROM python:3.11-slim-bookworm
 WORKDIR /app
