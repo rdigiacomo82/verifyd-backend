@@ -192,3 +192,13 @@ class Integration(unittest.TestCase):
         self.rows("UPDATE verifyd_identities SET status='deleted' WHERE id='s'")
         self.denied(403,m.read_for,'a','s')
         self.denied(403,m.read_for,'a','g')
+
+    def test_no_silent_audience_downgrade(self):
+        self.authorise()
+        self.rows("UPDATE verifyd_safety_training_signoffs SET revoked_at=NOW() WHERE actor_id='s'")
+        self.denied(409,self.send,'p','students')
+        self.denied(409,self.send,'p','everyone')
+        self.assertGreater(self.send('p','staff')['recipient_count'],0)
+        self.assertEqual(m.read_for('a','p')['recipient_role_counts'].get('student',0),0)
+        self.rows("UPDATE verifyd_safety_training_signoffs SET revoked_at=NOW() WHERE actor_id='g'")
+        self.denied(409,self.send,'p','guardians')
