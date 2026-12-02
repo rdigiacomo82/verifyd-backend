@@ -171,8 +171,8 @@ def accept_operational(school_id:str,payload:OperationalAcknowledgment,
         readiness=_readiness(cur,school_id)
         if not readiness["automatic_enabled"] or not readiness["approved"] or readiness["suspended"]:
             _fail(409,"school_operational_readiness_required")
-        if not readiness["accepted_backups"] or not readiness["push_configured"]:
-            _fail(409,"school_staff_delivery_setup_required")
+        # School authorization is independent of delivery readiness. The
+        # existing _auto_ready and recipient checks still gate actual sending.
         cur.execute("""INSERT INTO verifyd_safety_staff_operational_ack
             (school_id,principal_id,policy_version) VALUES(%s,%s,%s)
             ON CONFLICT(school_id) DO UPDATE SET principal_id=EXCLUDED.principal_id,

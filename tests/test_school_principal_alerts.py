@@ -84,6 +84,22 @@ class Contract(unittest.TestCase):
     def test_auto_off_by_default(self):
         with patch.object(m,'_readiness') as readiness:
             self.assertFalse(m._auto_ready(self.cur,'school-a'));readiness.assert_not_called()
+    def test_school_authorization_can_be_recorded_before_delivery_ready(self):
+        p=m.OperationalAcknowledgment(policy_version='2026-12-01.staff-operational.v1',district_authorized=True,staff_delivery_verified=True,procedures_and_privacy_reviewed=True)
+        good={'approved':True,'suspended':False,'acknowledged':False,'accepted_backups':0,'push_configured':False,'automatic_enabled':True}
+        with patch.object(m,'_readiness',return_value=good):
+            self.assertTrue(m.accept_operational('school-a',p,'Bearer synthetic')['recorded'])
+        self.assertIn('INSERT INTO verifyd_safety_staff_operational_ack',self.sql())
+        os.environ['VERIFYD_SAFETY_STAFF_AUTO_ACTIVATION_ENABLED']='true'
+        with patch.object(m,'_readiness',return_value={**good,'acknowledged':True}):
+            self.assertFalse(m._auto_ready(self.cur,'school-a'))
+    def test_school_authorization_denied_if_suspended_or_unapproved(self):
+        p=m.OperationalAcknowledgment(policy_version='2026-12-01.staff-operational.v1',district_authorized=True,staff_delivery_verified=True,procedures_and_privacy_reviewed=True)
+        good={'approved':True,'suspended':False,'acknowledged':False,'accepted_backups':0,'push_configured':False,'automatic_enabled':True}
+        for key,value in [('approved',False),('suspended',True),('automatic_enabled',False)]:
+            with patch.object(m,'_readiness',return_value={**good,key:value}):
+                self.err(409,m.accept_operational,'school-a',p,'Bearer synthetic')
+        self.assertNotIn('INSERT INTO verifyd_safety_staff_operational_ack',self.sql())
     def test_backup_cannot_acknowledge_operational_policy(self):
         m._school_response_authorized.return_value='responder'
         p=m.OperationalAcknowledgment(policy_version='2026-12-01.staff-operational.v1',district_authorized=True,staff_delivery_verified=True,procedures_and_privacy_reviewed=True)
