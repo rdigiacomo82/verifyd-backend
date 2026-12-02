@@ -26,6 +26,9 @@ SENDER_ROLES={"admin","staff"}
 def enabled():
     return os.getenv("VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED","false").strip().lower() in {"1","true","yes","on"}
 
+def extensions_enabled():
+    return os.getenv("VERIFYD_SAFETY_BROADCAST_EXTENSIONS_ENABLED","false").strip().lower() in {"1","true","yes","on"}
+
 def fail(status,code):
     raise HTTPException(status,detail={"error":code})
 
@@ -61,6 +64,22 @@ def schema():
                 client_id TEXT NOT NULL, body TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY(alert_id,recipient_id,client_id),
                 FOREIGN KEY(alert_id,recipient_id) REFERENCES verifyd_safety_broadcast_recipients(alert_id,recipient_id))""")
+            # Same roster mapping used by school communications; no new directory.
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_comms_student_groups(
+                school_id TEXT NOT NULL, student_id TEXT NOT NULL,
+                grade_label TEXT NOT NULL DEFAULT '', class_label TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY(school_id,student_id))""")
+            cur.execute("""ALTER TABLE verifyd_safety_broadcasts
+                ADD COLUMN IF NOT EXISTS grade_label TEXT,
+                ADD COLUMN IF NOT EXISTS class_label TEXT,
+                ADD COLUMN IF NOT EXISTS parent_alert_id TEXT REFERENCES verifyd_safety_broadcasts(alert_id),
+                ADD COLUMN IF NOT EXISTS backup_escalated_at TIMESTAMPTZ""")
+            cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS safety_broadcast_one_all_clear
+                ON verifyd_safety_broadcasts(parent_alert_id) WHERE parent_alert_id IS NOT NULL""")
+            cur.execute("""ALTER TABLE verifyd_safety_broadcast_recipients
+                ADD COLUMN IF NOT EXISTS backup_queued_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS backup_claimed_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS backup_provider_accepted_at TIMESTAMPTZ""")
             cur.execute("CREATE INDEX IF NOT EXISTS safety_broadcast_queue_idx ON verifyd_safety_broadcast_recipients(next_attempt_at) WHERE revoked_at IS NULL AND acknowledged_at IS NULL")
             cur.execute("CREATE INDEX IF NOT EXISTS safety_broadcast_school_idx ON verifyd_safety_broadcasts(school_id,created_at DESC)")
         _ready=True
@@ -121,10 +140,20 @@ class Authorization(BaseModel):
     controlled_delivery_verified:Literal[True]
     emergency_procedures_reviewed:Literal[True]
 
+class Classroom(BaseModel):
+    grade_label:str=Field(default="",max_length=30)
+    class_label:str=Field(min_length=1,max_length=50)
+
 class Send(BaseModel):
     client_id:uuid.UUID
     audience:Literal["students","staff","guardians","everyone"]="students"
+    classroom:Optional[Classroom]=None
     category:Literal["lockdown","fire","shelter","medical","assembly","reunification","transport","other"]
+    instructions:str=Field(default="",max_length=400)
+    hold_confirmed:Literal[True]
+
+class AllClear(BaseModel):
+    client_id:uuid.UUID
     instructions:str=Field(default="",max_length=400)
     hold_confirmed:Literal[True]
 
@@ -160,10 +189,48 @@ def withdraw(school_id:str,payload:Confirm,authorization:Optional[str]=Header(de
         _audit(cur,school_id,aid,"school_broadcast_withdrawn",school_id)
     return {"ok":True,"withdrawn":True}
 
-def roster(cur,school_id,actor_id,audience):
+def classroom_values(payload,kind):
+    if payload.classroom is None:return None,None
+    if not extensions_enabled() or kind!="admin" or payload.audience!="students":
+        fail(403,"broadcast_classroom_forbidden")
+    grade=payload.classroom.grade_label.strip();label=payload.classroom.class_label.strip()
+    if not label:fail(422,"broadcast_classroom_required")
+    return grade,label
+
+def roster(cur,school_id,actor_id,audience,grade=None,label=None):
     cur.execute("SELECT identity_id,kind FROM ("+ROLE_SQL+") q WHERE kind=ANY(%s) AND identity_id<>%s ORDER BY identity_id",
         (POLICY_VERSION,POLICY_VERSION,school_id,sorted(AUDIENCES[audience]),actor_id))
+    rows=[dict(x) for x in cur.fetchall()]
+    if label is not None:
+        cur.execute("""SELECT student_id FROM verifyd_safety_comms_student_groups
+            WHERE school_id=%s AND grade_label=%s AND class_label=%s""",(school_id,grade,label))
+        ids={str(x["student_id"]) for x in cur.fetchall()}
+        rows=[x for x in rows if x["kind"]!="student" or str(x["identity_id"]) in ids]
+        if not any(x["kind"]=="student" for x in rows):
+            fail(409,"broadcast_classroom_no_eligible_students")
+    return rows
+
+def classrooms(cur,school_id):
+    cur.execute("""SELECT g.grade_label,g.class_label,count(*) AS student_count
+        FROM ("""+ROLE_SQL+""") q JOIN verifyd_safety_comms_student_groups g
+          ON g.student_id=q.identity_id AND g.school_id=%s
+        WHERE q.kind='student' AND btrim(g.class_label)<>''
+        GROUP BY g.grade_label,g.class_label ORDER BY g.grade_label,g.class_label""",
+        (POLICY_VERSION,POLICY_VERSION,school_id,school_id))
     return [dict(x) for x in cur.fetchall()]
+
+def backup_settings(cur,school_id):
+    cur.execute("""SELECT p.enabled,LEAST(p.delay_seconds,300) AS delay_seconds,
+        count(DISTINCT d.identity_id) FILTER (WHERE d.identity_id IS NOT NULL) AS eligible_backups
+        FROM verifyd_safety_incident_escalation_policies p
+        LEFT JOIN verifyd_safety_school_admin_delegations d ON d.school_id=p.school_id
+            AND d.identity_id=ANY(p.backup_responder_ids) AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL
+            AND EXISTS(SELECT 1 FROM verifyd_safety_school_response_team t
+                WHERE t.school_id=p.school_id AND t.responder_id=d.identity_id)
+            AND EXISTS(SELECT 1 FROM verifyd_safety_training_members m JOIN verifyd_identities i ON i.id=m.identity_id
+                AND i.status='active' AND i.email_verified WHERE m.school_id=p.school_id AND m.identity_id=d.identity_id AND m.role='responder')
+        WHERE p.school_id=%s GROUP BY p.enabled,p.delay_seconds""",(school_id,))
+    return dict(cur.fetchone() or {"enabled":False,"delay_seconds":120,"eligible_backups":0})
 
 def readiness_details(cur,school_id,kind,authorized):
     # No enrollment counts or school setup details for students or guardians.
@@ -194,6 +261,7 @@ def read_for(school_id,aid):
         can_record=bool(principal and staff_ready)
         readiness=readiness_details(cur,school_id,kind,authorized)
         cur.execute("""SELECT a.alert_id,a.category,a.audience,a.instructions,a.created_at,a.closed_at,
+            a.grade_label,a.class_label,a.parent_alert_id,a.backup_escalated_at,
             a.sender_id=%s AS my_alert, CASE WHEN a.sender_id=%s THEN a.client_id ELSE NULL END AS client_id,
             i.handle AS sender_handle,r.acknowledged_at AS my_acknowledged_at,
             (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL AND r.role_kind=%s) AS assigned_to_me,
@@ -211,6 +279,9 @@ def read_for(school_id,aid):
                 cur.execute("""SELECT role_kind,count(*) AS recipients,
                     count(provider_accepted_at) AS provider_accepted,count(acknowledged_at) AS acknowledged,
                     count(revoked_at) AS revoked,
+                    count(backup_queued_at) AS backup_queued,
+                    count(backup_claimed_at) AS backup_attempted,
+                    count(backup_provider_accepted_at) AS backup_provider_accepted,
                     count(*) FILTER(WHERE acknowledged_at IS NULL AND revoked_at IS NULL) AS outstanding
                     FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s GROUP BY role_kind""",(a["alert_id"],))
                 a["counts"]=[dict(x) for x in cur.fetchall()]
@@ -221,6 +292,8 @@ def read_for(school_id,aid):
                     JOIN verifyd_safety_broadcast_recipients r ON r.alert_id=q.alert_id AND r.recipient_id=q.recipient_id
                     WHERE q.alert_id=%s AND r.revoked_at IS NULL ORDER BY q.created_at DESC LIMIT 100""",(a["alert_id"],))
                 a["replies"]=[dict(x) for x in cur.fetchall()]
+        groups=classrooms(cur,school_id) if kind=="admin" and extensions_enabled() else []
+        backup=backup_settings(cur,school_id) if kind in SENDER_ROLES and extensions_enabled() else None
         counts={}
         if ready:
             cur.execute("SELECT kind,count(*) AS n FROM ("+ROLE_SQL+") q WHERE kind IS NOT NULL AND identity_id<>%s GROUP BY kind",
@@ -231,7 +304,8 @@ def read_for(school_id,aid):
     return {"ok":True,"feature_enabled":True,"role":kind,"principal":principal,"authorized":authorized,
             "can_record":can_record,"send_enabled":ready and kind in SENDER_ROLES,
             "audiences":allowed_audiences(kind),"recipient_counts":counts,"alerts":alerts,
-            "readiness":readiness}
+            "readiness":readiness,"extensions_enabled":extensions_enabled(),
+            "classrooms":groups,"backup_policy":backup}
 
 @router.get("/schools/{school_id}/broadcasts")
 def read(school_id:str,authorization:Optional[str]=Header(default=None)):
@@ -248,20 +322,21 @@ def send(school_id:str,payload:Send,background_tasks:BackgroundTasks,authorizati
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("broadcast:"+school_id,))
         kind,_=role(cur,school_id,aid)
         check_audience(kind,payload.audience)
+        grade,label=classroom_values(payload,kind)
         if not gate(cur,school_id):fail(409,"broadcast_school_not_ready")
-        cur.execute("""SELECT alert_id,audience,category,instructions FROM verifyd_safety_broadcasts
+        cur.execute("""SELECT alert_id,audience,category,instructions,grade_label,class_label FROM verifyd_safety_broadcasts
             WHERE school_id=%s AND sender_id=%s AND client_id=%s""",(school_id,aid,str(payload.client_id)))
         old=cur.fetchone()
         if old:
-            if (old["audience"],old["category"],old["instructions"])!=(payload.audience,payload.category,instructions):
+            if (old["audience"],old["category"],old["instructions"],old["grade_label"],old["class_label"])!=(payload.audience,payload.category,instructions,grade,label):
                 fail(409,"broadcast_id_conflict")
             return {"ok":True,"server_recorded":True,"alert_id":old["alert_id"],"duplicate":True}
-        recipients=roster(cur,school_id,aid,payload.audience)
+        recipients=roster(cur,school_id,aid,payload.audience,grade,label)
         if not recipients:fail(409,"broadcast_no_recipients")
         if len(recipients)>5000:fail(409,"broadcast_capacity_exceeded")
         alert="ssbc_"+uuid.uuid4().hex
-        cur.execute("""INSERT INTO verifyd_safety_broadcasts(alert_id,school_id,sender_id,client_id,audience,category,instructions)
-            VALUES(%s,%s,%s,%s,%s,%s,%s)""",(alert,school_id,aid,str(payload.client_id),payload.audience,payload.category,instructions))
+        cur.execute("""INSERT INTO verifyd_safety_broadcasts(alert_id,school_id,sender_id,client_id,audience,category,instructions,grade_label,class_label)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(alert,school_id,aid,str(payload.client_id),payload.audience,payload.category,instructions,grade,label))
         cur.execute("""INSERT INTO verifyd_safety_broadcast_recipients(alert_id,recipient_id,role_kind)
             SELECT %s,q.identity_id,q.kind FROM unnest(%s::text[],%s::text[]) AS q(identity_id,kind)""",
             (alert,[x["identity_id"] for x in recipients],[x["kind"] for x in recipients]))
@@ -322,6 +397,50 @@ def close(school_id:str,alert:str,payload:Confirm,authorization:Optional[str]=He
             _audit(cur,school_id,aid,"school_broadcast_closed_not_all_clear",alert)
     return {"ok":True,"closed":True,"all_clear_broadcast":False}
 
+@router.post("/schools/{school_id}/broadcasts/{alert}/all-clear")
+def all_clear(school_id:str,alert:str,payload:AllClear,background_tasks:BackgroundTasks,
+              authorization:Optional[str]=Header(default=None)):
+    aid=str(_actor(authorization)["id"]);schema()
+    if not extensions_enabled():fail(503,"broadcast_extensions_disabled")
+    instructions=payload.instructions.strip()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("broadcast:"+school_id,))
+        kind,_=role(cur,school_id,aid)
+        if kind!="admin":fail(403,"broadcast_admin_required")
+        if not gate(cur,school_id):fail(409,"broadcast_school_not_ready")
+        cur.execute("SELECT * FROM verifyd_safety_broadcasts WHERE school_id=%s AND alert_id=%s FOR UPDATE",(school_id,alert))
+        original=cur.fetchone()
+        if not original or original["category"]=="all_clear":fail(404,"broadcast_not_found")
+        cur.execute("SELECT alert_id,sender_id,client_id,instructions FROM verifyd_safety_broadcasts WHERE parent_alert_id=%s",(alert,))
+        old=cur.fetchone()
+        if old:
+            if old["sender_id"]==aid and old["client_id"]==str(payload.client_id) and old["instructions"]==instructions:
+                return {"ok":True,"server_recorded":True,"alert_id":old["alert_id"],"duplicate":True}
+            fail(409,"broadcast_all_clear_already_recorded")
+        if original["closed_at"]:fail(409,"broadcast_closed")
+        # Intersect the original snapshot with current authorized members. Include
+        # the original sender (e.g. a teacher) if still authorized. Never expand to a new class.
+        current={str(x["identity_id"]):x["kind"] for x in roster(cur,school_id,aid,original["audience"])}
+        cur.execute("""SELECT recipient_id,role_kind FROM verifyd_safety_broadcast_recipients
+            WHERE alert_id=%s AND revoked_at IS NULL""",(alert,))
+        ids={str(x["recipient_id"]):x["role_kind"] for x in cur.fetchall()
+             if current.get(str(x["recipient_id"]))==x["role_kind"]}
+        sender=str(original["sender_id"])
+        if current.get(sender) in SENDER_ROLES:ids[sender]=current[sender]
+        if not ids:fail(409,"broadcast_no_recipients")
+        new="ssbc_"+uuid.uuid4().hex
+        cur.execute("""INSERT INTO verifyd_safety_broadcasts(alert_id,school_id,sender_id,client_id,audience,category,instructions,grade_label,class_label,parent_alert_id)
+            VALUES(%s,%s,%s,%s,%s,'all_clear',%s,%s,%s,%s)""",
+            (new,school_id,aid,str(payload.client_id),original["audience"],instructions,original["grade_label"],original["class_label"],alert))
+        cur.execute("""INSERT INTO verifyd_safety_broadcast_recipients(alert_id,recipient_id,role_kind)
+            SELECT %s,q.identity_id,q.kind FROM unnest(%s::text[],%s::text[]) AS q(identity_id,kind)""",
+            (new,list(ids),list(ids.values())))
+        cur.execute("UPDATE verifyd_safety_broadcasts SET closed_at=NOW(),closed_by=%s WHERE alert_id=%s",(aid,alert))
+        _audit(cur,school_id,aid,"school_broadcast_all_clear_created",new)
+    background_tasks.add_task(dispatch_pending,new)
+    return {"ok":True,"server_recorded":True,"alert_id":new,"recipient_count":len(ids),"device_delivery_confirmed":False}
+
 # Supervised student credentials never grant sender or school-admin rights.
 @router.get("/student-devices/broadcasts")
 def student_read(session:Optional[str]=Header(default=None,alias="X-VeriFYD-Safety-Session")):
@@ -352,6 +471,15 @@ def _deliver(job):
                 recipient,_=role(cur,job["school_id"],job["recipient_id"])
                 if recipient!=job["role_kind"] or recipient not in AUDIENCES[job["audience"]]:
                     fail(403,"broadcast_recipient_changed")
+                if job["category"]=="all_clear" and (not extensions_enabled() or sender!="admin"):
+                    fail(403,"broadcast_all_clear_forbidden")
+                if job["class_label"] is not None and job["category"]!="all_clear":
+                    if not extensions_enabled() or sender!="admin":fail(403,"broadcast_classroom_forbidden")
+                    if recipient=="student":
+                        cur.execute("""SELECT 1 FROM verifyd_safety_comms_student_groups
+                            WHERE school_id=%s AND student_id=%s AND grade_label=%s AND class_label=%s""",
+                            (job["school_id"],job["recipient_id"],job["grade_label"],job["class_label"]))
+                        if not cur.fetchone():fail(403,"broadcast_classroom_membership_changed")
             except HTTPException:
                 cur.execute("UPDATE verifyd_safety_broadcast_recipients SET revoked_at=NOW() WHERE alert_id=%s AND recipient_id=%s",
                     (job["alert_id"],job["recipient_id"]))
@@ -361,26 +489,88 @@ def _deliver(job):
                 AND a.created_at>NOW()-INTERVAL '10 minutes' AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL""",
                 (job["alert_id"],job["recipient_id"]))
             if not cur.fetchone():return 0
+            if job.get("backup"):
+                if not extensions_enabled():return 0
+                cur.execute("""SELECT 1 FROM verifyd_safety_incident_escalation_policies p
+                    JOIN verifyd_safety_school_response_team t ON t.school_id=p.school_id AND t.responder_id=%s
+                    WHERE p.school_id=%s AND p.enabled AND t.responder_id=ANY(p.backup_responder_ids)
+                    AND NOT EXISTS(SELECT 1 FROM verifyd_safety_broadcast_recipients r
+                        WHERE r.alert_id=%s AND r.role_kind IN ('admin','staff') AND r.revoked_at IS NULL AND r.acknowledged_at IS NOT NULL)""",
+                    (job["recipient_id"],job["school_id"],job["alert_id"]))
+                if not cur.fetchone() or recipient!="admin":return 0
         # Existing high-urgency notification type; details fetched only after authentication.
         result=notify_identity_push(job["recipient_id"],notification_type="school_safety_principal_alert",
-            title="VeriFYD Safety — school emergency broadcast",body="Open VeriFYD Safety for school emergency instructions and acknowledge.",
-            url="/Safety",tag="verifyd-broadcast-"+job["alert_id"],ttl=120)
+            title=("VeriFYD Safety — ALL-CLEAR" if job["category"]=="all_clear" else
+                "VeriFYD Safety — designated backup response required" if job.get("backup") else
+                "VeriFYD Safety — school emergency broadcast"),
+            body=("Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
+                "No staff acknowledgment recorded. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
+                "Open VeriFYD Safety for school emergency instructions and acknowledge."),
+            url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),ttl=120)
         if int(result.get("sent") or 0)>0:
             with get_db() as conn:
                 conn.cursor().execute("""UPDATE verifyd_safety_broadcast_recipients
-                    SET provider_accepted_at=COALESCE(provider_accepted_at,NOW()) WHERE alert_id=%s AND recipient_id=%s""",
-                    (job["alert_id"],job["recipient_id"]))
+                    SET provider_accepted_at=COALESCE(provider_accepted_at,NOW()),
+                    backup_provider_accepted_at=CASE WHEN %s THEN COALESCE(backup_provider_accepted_at,NOW()) ELSE backup_provider_accepted_at END
+                    WHERE alert_id=%s AND recipient_id=%s""",
+                    (bool(job.get("backup")),job["alert_id"],job["recipient_id"]))
             return 1
     except Exception:
         # Claimed retry remains durable; no private content logged.
         return 0
     return 0
 
+def queue_backups(cur,alert_id=None):
+    # Reuse the district's configured accepted backup team; broadcast deadline
+    # capped at five minutes so it remains within the ten-minute delivery window.
+    cur.execute("""SELECT a.alert_id,a.school_id FROM verifyd_safety_broadcasts a
+        JOIN verifyd_safety_incident_escalation_policies p ON p.school_id=a.school_id
+        WHERE a.closed_at IS NULL AND a.category<>'all_clear' AND a.backup_escalated_at IS NULL
+          AND p.enabled AND cardinality(p.backup_responder_ids)>0
+          AND a.created_at>NOW()-INTERVAL '10 minutes'
+          AND a.created_at<=NOW()-LEAST(p.delay_seconds,300)*INTERVAL '1 second'
+          AND (%s::text IS NULL OR a.alert_id=%s)
+          AND NOT EXISTS(SELECT 1 FROM verifyd_safety_broadcast_recipients r
+            WHERE r.alert_id=a.alert_id AND r.role_kind IN ('admin','staff')
+            AND r.revoked_at IS NULL AND r.acknowledged_at IS NOT NULL)
+        ORDER BY a.created_at LIMIT 20 FOR UPDATE OF a SKIP LOCKED""",(alert_id,alert_id))
+    for item in cur.fetchall():
+        if not gate(cur,item["school_id"]):continue
+        cur.execute("""UPDATE verifyd_safety_broadcast_recipients r SET backup_queued_at=NOW()
+            FROM verifyd_safety_incident_escalation_policies p
+            JOIN verifyd_safety_school_response_team t ON t.school_id=p.school_id AND t.responder_id=ANY(p.backup_responder_ids)
+            JOIN verifyd_safety_school_admin_delegations d ON d.school_id=t.school_id AND d.identity_id=t.responder_id
+                AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL
+            JOIN verifyd_safety_training_members m ON m.school_id=t.school_id AND m.identity_id=t.responder_id AND m.role='responder'
+            JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active' AND i.email_verified
+            WHERE p.school_id=%s AND p.enabled AND r.alert_id=%s AND r.recipient_id=t.responder_id
+                AND r.role_kind='admin' AND r.revoked_at IS NULL AND r.acknowledged_at IS NULL AND r.backup_queued_at IS NULL""",
+            (item["school_id"],item["alert_id"]))
+        if cur.rowcount:
+            cur.execute("UPDATE verifyd_safety_broadcasts SET backup_escalated_at=NOW() WHERE alert_id=%s",(item["alert_id"],))
+
 def dispatch_pending(alert_id=None,limit=100):
     if not enabled():return {"jobs":0,"provider_accepted":0}
     schema()
     with get_db() as conn:
         cur=conn.cursor()
+        backups=[]
+        if extensions_enabled():
+            queue_backups(cur,alert_id)
+            cur.execute("""WITH picked AS (
+                SELECT r.alert_id,r.recipient_id FROM verifyd_safety_broadcast_recipients r
+                JOIN verifyd_safety_broadcasts a ON a.alert_id=r.alert_id
+                WHERE a.closed_at IS NULL AND a.created_at>NOW()-INTERVAL '10 minutes'
+                  AND r.backup_queued_at IS NOT NULL AND r.backup_claimed_at IS NULL
+                  AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL
+                  AND (%s::text IS NULL OR a.alert_id=%s)
+                ORDER BY r.backup_queued_at LIMIT 20 FOR UPDATE OF r SKIP LOCKED
+            ) UPDATE verifyd_safety_broadcast_recipients r SET backup_claimed_at=NOW(),
+                next_attempt_at=GREATEST(r.next_attempt_at,NOW()+INTERVAL '60 seconds')
+                FROM picked p,verifyd_safety_broadcasts a WHERE r.alert_id=p.alert_id AND r.recipient_id=p.recipient_id
+                AND a.alert_id=r.alert_id RETURNING r.alert_id,r.recipient_id,r.role_kind,a.school_id,a.sender_id,a.audience,
+                a.category,a.grade_label,a.class_label,a.parent_alert_id,TRUE AS backup""",(alert_id,alert_id))
+            backups=[dict(x) for x in cur.fetchall()]
         # First delivery prioritized. Unacknowledged staff get bounded repeat
         # attempts at about 60,120,300 seconds (worker scheduling dependent).
         cur.execute("""WITH picked AS (
@@ -388,15 +578,16 @@ def dispatch_pending(alert_id=None,limit=100):
             JOIN verifyd_safety_broadcasts a ON a.alert_id=r.alert_id
             WHERE a.closed_at IS NULL AND a.created_at>NOW()-INTERVAL '10 minutes'
               AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL AND r.attempts<4
-              AND r.next_attempt_at<=NOW() AND (r.provider_accepted_at IS NULL OR r.role_kind IN ('admin','staff'))
+              AND r.next_attempt_at<=NOW() AND (r.provider_accepted_at IS NULL OR (r.role_kind IN ('admin','staff') AND a.category<>'all_clear'))
               AND (%s::text IS NULL OR a.alert_id=%s)
             ORDER BY (r.attempts<>0),r.next_attempt_at LIMIT %s FOR UPDATE OF r SKIP LOCKED
         ) UPDATE verifyd_safety_broadcast_recipients r SET attempts=r.attempts+1,
             next_attempt_at=NOW()+CASE WHEN r.attempts=2 THEN INTERVAL '180 seconds' ELSE INTERVAL '60 seconds' END
             FROM picked p,verifyd_safety_broadcasts a WHERE r.alert_id=p.alert_id AND r.recipient_id=p.recipient_id
-              AND a.alert_id=r.alert_id RETURNING r.alert_id,r.recipient_id,r.role_kind,a.school_id,a.sender_id,a.audience""",
+              AND a.alert_id=r.alert_id RETURNING r.alert_id,r.recipient_id,r.role_kind,a.school_id,a.sender_id,a.audience,
+            a.category,a.grade_label,a.class_label,a.parent_alert_id""",
             (alert_id,alert_id,max(1,min(100,int(limit)))))
-        jobs=[dict(x) for x in cur.fetchall()]
+        jobs=backups+[dict(x) for x in cur.fetchall()]
     with ThreadPoolExecutor(max_workers=8) as pool:
         delivered=sum(pool.map(_deliver,jobs))
     return {"jobs":len(jobs),"provider_accepted":delivered}

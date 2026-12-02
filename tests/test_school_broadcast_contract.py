@@ -49,3 +49,12 @@ class Contract(unittest.TestCase):
             self.assertIsNone(m.readiness_details(Mock(),'school-a','student',False))
             readiness.assert_not_called()
             self.assertEqual(m.readiness_details(Mock(),'school-a','admin',False)['blockers'],['staff_authorization_required','accepted_administrator_required','schoolwide_authorization_required'])
+
+    def test_classroom_requires_admin_and_feature(self):
+        import uuid
+        payload=m.Send(client_id=uuid.uuid4(),category='fire',hold_confirmed=True,classroom=m.Classroom(grade_label='6',class_label='A'))
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_BROADCAST_EXTENSIONS_ENABLED":"true"}):
+            self.assertEqual(m.classroom_values(payload,'admin'),('6','A'))
+            with self.assertRaises(HTTPException):m.classroom_values(payload,'staff')
+        with patch.dict(os.environ,{},clear=True):
+            with self.assertRaises(HTTPException):m.classroom_values(payload,'admin')
