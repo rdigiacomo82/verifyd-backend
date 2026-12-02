@@ -11,7 +11,7 @@ import os
 import secrets
 import threading
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Optional, Literal
 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -413,14 +413,14 @@ def device_conversation_reply(report_id: str, payload: Reply,
     # Reply schema is loaded at module import below to preserve FastAPI validation.
     ctx = _session(x_safety_device_session)
     from trust_voice_school_incident_chat import (
-        _schema as _chat_schema, _family_chat_authorize,
+        _schema as _chat_schema, _family_chat_authorize, _lock_family_report,
         _notifications_allowed, _dispatch,
     )
     _chat_schema()
     message_id = "ssmsg_" + secrets.token_hex(16)
     with get_db() as conn:
         cur = conn.cursor()
-        report = _family_chat_authorize(cur, report_id, ctx["student_id"])
+        report = _lock_family_report(cur, report_id, ctx["student_id"])
         if str(report["school_id"]) != ctx["school_id"]:
             raise HTTPException(403, detail={"error": "restricted_student_school_mismatch"})
         if report["closed_at"] or report["incident_status"] != "active":
@@ -455,6 +455,19 @@ def device_conversation_reply(report_id: str, payload: Reply,
             pass
     return {"ok": True, "test_only": report.get("report_mode","test")=="test", "saved": True, "duplicate": not bool(saved),
             "notification": notification, "emergency_dispatch": False}
+
+
+class StudentCloseInput(BaseModel):
+    student_reports_safe: Literal[True]
+    note: str = Field(default="",max_length=500)
+
+
+@router.post("/student-devices/reports/{report_id}/close")
+def device_close_family_report(report_id:str,payload:StudentCloseInput,
+        x_safety_device_session: Optional[str] = Header(default=None, alias="X-VeriFYD-Safety-Session")):
+    ctx=_session(x_safety_device_session)
+    from trust_voice_school_incident_chat import close_student_family_report
+    return close_student_family_report(report_id,ctx["student_id"],ctx["school_id"],payload.note)
 
 
 @router.get("/student-devices/reports/{report_id}/school-response")
