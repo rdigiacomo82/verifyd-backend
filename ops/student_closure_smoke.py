@@ -14,19 +14,19 @@ url=urlparse(database.DATABASE_URL)
 assert url.hostname=="127.0.0.1" and url.path=="/verifyd_legacy_ci"
 assert not os.environ.get("RESEND_API_KEY")
 os.environ["VERIFYD_SAFETY_TEST_NOTIFICATIONS_ENABLED"]="1"
-os.environ["VERIFYD_SAFETY_TEST_NOTIFICATION_SCHOOL_IDS"]="notice-school"
+os.environ["VERIFYD_SAFETY_TEST_NOTIFICATION_SCHOOL_IDS"]="closure-school"
 _ensure_identity_schema()
 _application_schema()
 chat._schema()
 chat._schema()
 
-school="notice-school"
-student="notice-student"
-guardian="notice-guardian"
-principal="notice-principal"
-admin="notice-admin"
-other="notice-outsider"
-report="notice-report"
+school="closure-school"
+student="closure-student"
+guardian="closure-guardian"
+principal="closure-principal"
+admin="closure-admin"
+other="closure-outsider"
+report="closure-report"
 with database.get_db() as conn:
     cur=conn.cursor()
     for ident,status in ((student,"supervised_child"),(guardian,"active"),(principal,"active"),(admin,"active"),(other,"active")):
@@ -40,11 +40,11 @@ with database.get_db() as conn:
     cur.execute("INSERT INTO verifyd_safety_school_admin_delegations(school_id,identity_id,approved_by,accepted_at) VALUES(%s,%s,%s,NOW())",(school,admin,principal))
     cur.execute("INSERT INTO verifyd_safety_training_guardians(school_id,child_id,guardian_id,verified_by) VALUES(%s,%s,%s,%s)",(school,student,guardian,principal))
     for ident,kind,subject in ((principal,"school",""),(guardian,"guardian",student),(student,"student",student)):
-        cur.execute("INSERT INTO verifyd_safety_training_signoffs(signoff_id,school_id,actor_id,kind,subject_id,policy_version) VALUES(%s,%s,%s,%s,%s,%s)",("notice-signoff-"+kind,school,ident,kind,subject,POLICY_VERSION))
-    cur.execute("INSERT INTO verifyd_safety_training_incidents(incident_id,school_id,category,guardian_only) VALUES('notice-incident',%s,'other',TRUE)",(school,))
+        cur.execute("INSERT INTO verifyd_safety_training_signoffs(signoff_id,school_id,actor_id,kind,subject_id,policy_version) VALUES(%s,%s,%s,%s,%s,%s)",("closure-signoff-"+kind,school,ident,kind,subject,POLICY_VERSION))
+    cur.execute("INSERT INTO verifyd_safety_training_incidents(incident_id,school_id,category,guardian_only) VALUES('closure-incident',%s,'other',TRUE)",(school,))
     cur.execute("""INSERT INTO verifyd_safety_training_reports
         (report_id,incident_id,school_id,student_id,client_key,category,description,report_mode)
-        VALUES(%s,'notice-incident',%s,%s,'notice-client','other','Initial synthetic notice','test')""",(report,school,student))
+        VALUES(%s,'closure-incident',%s,%s,'closure-client','other','Initial synthetic notice','test')""",(report,school,student))
     cur.execute("INSERT INTO verifyd_safety_training_recipients(report_id,recipient_id,reason) VALUES(%s,%s,'TRAINING_ONLY_NEVER_SENT')",(report,guardian))
     assert chat.queue_report(cur,report,school,student,{guardian})==3
     assert chat.queue_report(cur,report,school,student,{guardian})==0
@@ -52,7 +52,7 @@ with database.get_db() as conn:
     assert {(r["recipient_id"],r["event_key"]) for r in cur.fetchall()}=={(guardian,"created"),(principal,"schoolnotice:created"),(admin,"schoolnotice:created")}
     cur.execute("SELECT recipient_id FROM verifyd_safety_training_recipients WHERE report_id=%s",(report,))
     assert {r["recipient_id"] for r in cur.fetchall()}=={guardian}
-    cur.execute("INSERT INTO verifyd_safety_incident_messages(message_id,report_id,sender_id,client_id,body) VALUES('notice-msg',%s,%s,'private-client','SECRET PRIVATE REPLY')",(report,guardian))
+    cur.execute("INSERT INTO verifyd_safety_incident_messages(message_id,report_id,sender_id,client_id,body) VALUES('closure-msg',%s,%s,'private-client','SECRET PRIVATE REPLY')",(report,guardian))
     assert chat._queue_initial_notices(cur,report,school,"live")==0
     assert chat._queue_initial_notices(cur,report,"other-school","test")==0
 
@@ -114,7 +114,7 @@ with TestClient(app) as client, patch.object(chat,"_actor",side_effect=actor):
     assert client.get(root+"/alerts/inbox",headers={"Authorization":guardian}).json()["reports"][0]["closed_at"]
 with database.get_db() as conn:
     cur=conn.cursor()
-    cur.execute("SELECT status FROM verifyd_safety_training_incidents WHERE incident_id='notice-incident'")
+    cur.execute("SELECT status FROM verifyd_safety_training_incidents WHERE incident_id='closure-incident'")
     assert cur.fetchone()["status"]=="active"  # no global incident/all-clear mutation
     cur.execute("SELECT count(*) AS n FROM verifyd_safety_student_closure_notices WHERE report_id=%s",(report,))
     assert cur.fetchone()["n"]==2
