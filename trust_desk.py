@@ -66,28 +66,66 @@ def classify_file(filename: str) -> str:
     return "unsupported"
 
 
+# Bound expansion independently of compressed upload limits.
+# Default maximums are intentionally generous for existing evidence packages.
+ZIP_MAX_FILES=10_000
+ZIP_MAX_EXPANDED_BYTES=4*1024**3
+ZIP_MAX_MEMBER_BYTES=2*1024**3
+ZIP_FREE_DISK_RESERVE=256*1024**2
+
 def safe_extract_zip(zip_path: str, dest_dir: str) -> List[str]:
-    """
-    Safely extract a ZIP file while preventing zip-slip path traversal.
-    Returns the list of extracted file paths.
-    """
+    """Preflight archive paths, entry count and expanded bytes; stream with limits."""
     extracted: List[str] = []
-    dest_root = Path(dest_dir).resolve()
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
-            if member.is_dir():
-                continue
-            member_name = member.filename.replace("\\", "/")
-            if not member_name or member_name.startswith("/"):
-                continue
-            target = (dest_root / member_name).resolve()
-            if not str(target).startswith(str(dest_root) + os.sep):
-                raise ValueError(f"Unsafe ZIP path rejected: {member.filename}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(member, "r") as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-            extracted.append(str(target))
-    return extracted
+    dest_root=Path(dest_dir).resolve()
+    dest_root.mkdir(parents=True,exist_ok=True)
+    created=[]
+    try:
+        with zipfile.ZipFile(zip_path,"r") as zf:
+            members=zf.infolist()
+            if len(members)>ZIP_MAX_FILES:
+                raise ValueError("ZIP contains too many entries.")
+            targets=[];seen=set();total=0
+            for member in members:
+                if member.is_dir():continue
+                name=member.filename.replace("\\","/")
+                if not name or name.startswith("/") or "\x00" in name:
+                    raise ValueError("Invalid ZIP member path.")
+                target=(dest_root/name).resolve()
+                if target==dest_root or dest_root not in target.parents:
+                    raise ValueError("Unsafe ZIP member path.")
+                if target in seen or target.exists():
+                    raise ValueError("Duplicate or existing ZIP member path.")
+                if member.file_size>ZIP_MAX_MEMBER_BYTES:
+                    raise ValueError("ZIP member exceeds expanded size limit.")
+                total+=member.file_size
+                if total>ZIP_MAX_EXPANDED_BYTES:
+                    raise ValueError("ZIP exceeds expanded size limit.")
+                seen.add(target);targets.append((member,target))
+            if total>max(0,shutil.disk_usage(dest_root).free-ZIP_FREE_DISK_RESERVE):
+                raise ValueError("Insufficient space to extract ZIP safely.")
+            written=0
+            for member,target in targets:
+                target.parent.mkdir(parents=True,exist_ok=True)
+                with zf.open(member,"r") as src,open(target,"xb") as dst:
+                    created.append(target);member_written=0
+                    while True:
+                        chunk=src.read(1024*1024)
+                        if not chunk:break
+                        member_written+=len(chunk);written+=len(chunk)
+                        if (member_written>ZIP_MAX_MEMBER_BYTES or member_written>member.file_size
+                                or written>ZIP_MAX_EXPANDED_BYTES or written>total):
+                            raise ValueError("ZIP expansion exceeded safe limits.")
+                        dst.write(chunk)
+                    if member_written!=member.file_size:
+                        raise ValueError("ZIP member size mismatch.")
+                extracted.append(str(target))
+        return extracted
+    except Exception:
+        # Never delete pre-existing files. Only remove files made by this call.
+        for target in reversed(created):
+            try:target.unlink()
+            except OSError:pass
+        raise
 
 
 def build_inventory(extract_dir: str) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:

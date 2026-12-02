@@ -1,0 +1,24 @@
+name: Legacy security hardening contracts
+on:
+  pull_request:
+    paths:
+      - 'main.py'
+      - 'database.py'
+      - 'trust_desk.py'
+      - 'trust_message.py'
+      - 'legacy_security.py'
+      - 'tests/test_legacy_security_hardening.py'
+      - '.github/workflows/legacy-security-hardening.yml'
+  workflow_dispatch:
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile main.py database.py trust_desk.py trust_message.py legacy_security.py
+      - run: python -m unittest discover -s tests -p 'test_legacy_security_hardening.py' -v

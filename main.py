@@ -12,7 +12,7 @@
 #              → certify / respond
 # ============================================================
 
-from fastapi import FastAPI, UploadFile, File, Form, Request
+from fastapi import FastAPI, UploadFile, File, Form, Request, Depends, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -144,10 +144,15 @@ def _cleanup_old_files(max_age_hours: float = 2.0) -> None:
                 pass
 
 
+def _legacy_admin_credential(key: str = Query(default=""),
+                             admin_header: str = Header(default="",alias="X-VeriFYD-Admin-Key")):
+    # Transition only: preserve older admin clients until coordinated cutover.
+    return admin_header or key
+
 def _is_admin(key: str) -> bool:
     """Fail closed unless ADMIN_KEY is explicitly configured."""
     configured = (_ADMIN_KEY or "").strip()
-    supplied = (key or "").strip()
+    supplied = key.strip() if isinstance(key,str) else ""
     if not configured or not supplied:
         return False
     return (
@@ -5001,7 +5006,7 @@ def admin_set_brand(
 
 
 @app.get("/admin-data/")
-def admin_data(key: str = ""):
+def admin_data(key: str = Depends(_legacy_admin_credential)):
     """
     Returns all user data for the admin dashboard.
     Protected by a simple API key.
@@ -5047,7 +5052,7 @@ def admin_data(key: str = ""):
 
 
 @app.get("/admin-user-certs/")
-def admin_user_certs(key: str = "", email: str = ""):
+def admin_user_certs(key: str = Depends(_legacy_admin_credential), email: str = ""):
     """
     Returns all certificates scanned by a specific user.
     Usage: /admin-user-certs/?key=ADMIN_KEY&email=user@example.com
@@ -5103,7 +5108,7 @@ def debug_db(request: Request):
 
 
 @app.get("/admin-list-apikeys/")
-def admin_list_apikeys(key: str = ""):
+def admin_list_apikeys(key: str = Depends(_legacy_admin_credential)):
     """List all API keys and ensure branding columns exist."""
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5181,7 +5186,7 @@ def admin_update_apikey(
 
 
 @app.get("/admin-delete-user/")
-def admin_delete_user(email: str = "", key: str = ""):
+def admin_delete_user(email: str = "", key: str = Depends(_legacy_admin_credential)):
     """
     Permanently delete a user from the database.
     Used for testing — removes all traces of the user so they can re-register fresh.
@@ -5211,7 +5216,7 @@ def admin_delete_user(email: str = "", key: str = ""):
 
 
 @app.get("/admin-clear-cache/")
-def admin_clear_cache(url: str = "", key: str = ""):
+def admin_clear_cache(url: str = "", key: str = Depends(_legacy_admin_credential)):
     """
     Clear the URL result cache for a specific video URL.
     Use when a video was incorrectly cached and needs to be re-analyzed.
@@ -5257,7 +5262,7 @@ def admin_clear_cache(url: str = "", key: str = ""):
 
 
 @app.get("/admin-disk-cleanup/")
-def admin_disk_cleanup(key: str = "", dry_run: bool = False):
+def admin_disk_cleanup(key: str = Depends(_legacy_admin_credential), dry_run: bool = False):
     """
     Clean up disk space by removing:
     1. Orphaned certified files on disk with no matching Redis TTL
@@ -5266,8 +5271,8 @@ def admin_disk_cleanup(key: str = "", dry_run: bool = False):
     3. Old raw upload files in /var/data/videos/
 
     Pass dry_run=true to see what would be deleted without deleting.
-    Example: /admin-disk-cleanup/?key=Honda%236915
-    Example: /admin-disk-cleanup/?key=Honda%236915&dry_run=true
+    Example: /admin-disk-cleanup/?key=[redacted]
+    Example: /admin-disk-cleanup/?key=[redacted]&dry_run=true
     """
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5379,10 +5384,10 @@ def admin_disk_cleanup(key: str = "", dry_run: bool = False):
 
 
 @app.get("/admin-disk-usage/")
-def admin_disk_usage(key: str = ""):
+def admin_disk_usage(key: str = Depends(_legacy_admin_credential)):
     """
     Show current disk usage breakdown.
-    Example: /admin-disk-usage/?key=Honda%236915
+    Example: /admin-disk-usage/?key=[redacted]
     """
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5426,12 +5431,12 @@ def admin_disk_usage(key: str = ""):
         },
         "hf_home": os.environ.get("HF_HOME", "not set"),
         "persistent_disk": "/var/data" if os.path.isdir("/var/data") else "not mounted",
-        "tip": "Run /admin-disk-cleanup/?key=... to free space from orphaned files"
+        "tip": "Run /admin-disk-cleanup/?key=[redacted] to free space from orphaned files"
     })
 
 
 @app.get("/admin-reset-user/")
-def admin_reset_user(email: str = "", key: str = ""):
+def admin_reset_user(email: str = "", key: str = Depends(_legacy_admin_credential)):
     """Reset a user's period_uses to 0 for testing."""
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5445,7 +5450,7 @@ def admin_reset_user(email: str = "", key: str = ""):
 
 
 @app.get("/admin-upgrade-user/")
-def admin_upgrade_user(email: str = "", plan: str = "enterprise", key: str = ""):
+def admin_upgrade_user(email: str = "", plan: str = "enterprise", key: str = Depends(_legacy_admin_credential)):
     """Upgrade a user to a paid plan. Admin only."""
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5462,104 +5467,8 @@ def admin_upgrade_user(email: str = "", plan: str = "enterprise", key: str = "")
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@app.get("/admin-disk-cleanup/")
-def admin_disk_cleanup(key: str = ""):
-    """
-    Emergency disk cleanup — removes old temp files, uploaded videos,
-    and certified videos older than 2 hours from the persistent disk.
-    Call when disk is full: /admin-disk-cleanup/?key=Honda%236915
-    """
-    if not _is_admin(key):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-    import glob, time
-    removed = []
-    freed_bytes = 0
-    now = time.time()
-    errors = []
-
-    # Directories to clean
-    dirs_to_clean = [
-        (UPLOAD_DIR,  2 * 3600,  "uploaded videos"),
-        (CERT_DIR,    2 * 3600,  "certified videos"),
-        (TMP_DIR,     1 * 3600,  "temp files"),
-        ("/tmp",      1 * 3600,  "system temp"),
-    ]
-
-    for directory, max_age, label in dirs_to_clean:
-        if not os.path.isdir(directory):
-            continue
-        try:
-            for f in glob.glob(os.path.join(directory, "*")):
-                try:
-                    age = now - os.path.getmtime(f)
-                    if age > max_age and os.path.isfile(f):
-                        size = os.path.getsize(f)
-                        os.remove(f)
-                        freed_bytes += size
-                        removed.append(f"{label}: {os.path.basename(f)} ({size//1024}KB, {age/3600:.1f}h old)")
-                except Exception as fe:
-                    errors.append(str(fe))
-        except Exception as de:
-            errors.append(f"{label}: {de}")
-
-    # Also check disk usage after cleanup
-    try:
-        import shutil
-        total, used, free = shutil.disk_usage("/data" if os.path.isdir("/data") else "/")
-        disk_info = {
-            "total_gb": round(total / 1e9, 2),
-            "used_gb":  round(used  / 1e9, 2),
-            "free_gb":  round(free  / 1e9, 2),
-            "used_pct": round(used / total * 100, 1),
-        }
-    except Exception as e:
-        disk_info = {"error": str(e)}
-
-    log.info("Disk cleanup: removed %d files, freed %d MB", len(removed), freed_bytes // 1_000_000)
-    return {
-        "status":       "complete",
-        "files_removed": len(removed),
-        "freed_mb":     round(freed_bytes / 1_000_000, 2),
-        "disk":         disk_info,
-        "removed":      removed[:50],  # cap list
-        "errors":       errors[:10],
-    }
-
-
-@app.get("/admin-disk-usage/")
-def admin_disk_usage(key: str = ""):
-    """Check disk usage and file counts."""
-    if not _is_admin(key):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-    import glob, shutil
-    result = {}
-
-    for name, directory in [("upload", UPLOAD_DIR), ("cert", CERT_DIR), ("tmp", TMP_DIR)]:
-        if os.path.isdir(directory):
-            files = glob.glob(os.path.join(directory, "*"))
-            total_size = sum(os.path.getsize(f) for f in files if os.path.isfile(f))
-            result[name] = {"count": len(files), "size_mb": round(total_size/1e6, 2)}
-        else:
-            result[name] = {"count": 0, "size_mb": 0}
-
-    try:
-        total, used, free = shutil.disk_usage("/data" if os.path.isdir("/data") else "/")
-        result["disk"] = {
-            "total_gb": round(total/1e9, 2),
-            "used_gb":  round(used/1e9, 2),
-            "free_gb":  round(free/1e9, 2),
-            "used_pct": round(used/total*100, 1),
-        }
-    except Exception as e:
-        result["disk"] = {"error": str(e)}
-
-    return result
-
-
 @app.get("/test-email/")
-def test_email(email: str = "", key: str = ""):
+def test_email(email: str = "", key: str = Depends(_legacy_admin_credential)):
     """Test email validation. Admin only."""
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5639,7 +5548,7 @@ async def verify_otp_route(email: str = Form(...), code: str = Form(...)):
 
 
 @app.get("/test-resend/")
-def test_resend(key: str = ""):
+def test_resend(key: str = Depends(_legacy_admin_credential)):
     """Test Resend API key directly."""
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)

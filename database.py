@@ -15,6 +15,7 @@ import logging
 import re
 import random
 import string
+from legacy_security import generate_otp, encode_otp, matches_otp
 import atexit
 import threading
 from datetime import datetime, timezone, timedelta
@@ -1283,20 +1284,22 @@ def is_email_verified(email: str) -> bool:
 
 def create_otp(email: str) -> str:
     email_lower = email.lower().strip()
-    code        = "".join(random.choices(string.digits, k=6))
+    code        = generate_otp()
+    stored_code = encode_otp(code)
     now         = datetime.now(timezone.utc)
     expires     = now + timedelta(minutes=OTP_EXPIRY_MINUTES)
 
     with get_db() as conn:
         cur = conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("legacy-otp:"+email_lower,))
         cur.execute("DELETE FROM email_otp WHERE email_lower = %s", (email_lower,))
         cur.execute(
             """INSERT INTO email_otp (email_lower, code, created_at, expires_at, verified, attempts)
                VALUES (%s, %s, %s, %s, 0, 0)""",
-            (email_lower, code, now.isoformat(), expires.isoformat())
+            (email_lower, stored_code, now.isoformat(), expires.isoformat())
         )
 
-    log.info("OTP created for %s (expires %s)", email_lower, expires.isoformat())
+    log.info("Legacy OTP challenge created")
     return code
 
 
@@ -1306,8 +1309,9 @@ def verify_otp(email: str, code: str) -> tuple:
 
     with get_db() as conn:
         cur = conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("legacy-otp:"+email_lower,))
         cur.execute(
-            "SELECT * FROM email_otp WHERE email_lower = %s ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM email_otp WHERE email_lower = %s ORDER BY id DESC LIMIT 1 FOR UPDATE",
             (email_lower,)
         )
         row = cur.fetchone()
@@ -1331,7 +1335,7 @@ def verify_otp(email: str, code: str) -> tuple:
             (email_lower,)
         )
 
-        if row["code"] != code.strip():
+        if not matches_otp(row["code"],code):
             remaining = MAX_OTP_ATTEMPTS - row["attempts"] - 1
             return False, f"Incorrect code. {remaining} attempts remaining."
 
@@ -1351,7 +1355,7 @@ def verify_otp(email: str, code: str) -> tuple:
             (email, email_lower, now.isoformat(), now.isoformat(), now.isoformat())
         )
 
-    log.info("Email verified successfully: %s", email_lower)
+    log.info("Legacy OTP verified")
 
     status = get_user_status(email)
     if status["over_limit"]:
