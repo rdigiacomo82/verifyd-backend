@@ -155,6 +155,65 @@ class SchoolEmailAuthTests(unittest.TestCase):
         self.assertFalse(any("UPDATE verifyd_safety_student_email_bindings" in str(c)
                              for c in cursor.execute.call_args_list))
 
+    def test_registration_invite_disabled_by_default(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(email_auth._registration_invites_enabled())
+
+    def test_registration_email_must_match_school_student(self):
+        cursor=MagicMock()
+        cursor.fetchall.return_value=[{"student_email":"child@example.edu"}]
+        with patch.object(email_auth,"_candidate",return_value={"school_id":"other","student_id":"child123"}):
+            self.assertIsNone(email_auth._registration_email(cursor,"school","child123"))
+        with patch.object(email_auth,"_candidate",return_value={"school_id":"school","student_id":"child123"}):
+            self.assertEqual(email_auth._registration_email(cursor,"school","child123"),"child@example.edu")
+
+    def test_registration_invite_denies_unauthorized_admin(self):
+        cursor=MagicMock()
+        with patch.object(email_auth,"_enabled"),patch.object(email_auth,"_allow_email_school"),patch.object(email_auth,"_registration_invites_enabled",return_value=True),patch.object(email_auth,"_actor",return_value={"id":"stranger"}),patch.object(email_auth,"_schema"),patch.object(email_auth,"get_db",return_value=_db(cursor)),patch.object(email_auth,"_school_admin",side_effect=HTTPException(403)),patch.object(email_auth,"_send_registration_invitation") as send:
+            with self.assertRaises(HTTPException):
+                email_auth.invite_student("school",email_auth.StudentRegistrationInvite(student_id="child123",school_verified_student_email=True))
+            send.assert_not_called()
+
+    def test_registration_invite_provider_failure_is_not_success(self):
+        cursor=MagicMock()
+        cursor.fetchone.return_value={"global_count":0,"school_count":0,"student_count":0,"recent":0}
+        with patch.object(email_auth,"_enabled"),patch.object(email_auth,"_allow_email_school"),patch.object(email_auth,"_registration_invites_enabled",return_value=True),patch.object(email_auth,"_actor",return_value={"id":"principal"}),patch.object(email_auth,"_schema"),patch.object(email_auth,"get_db",return_value=_db(cursor)),patch.object(email_auth,"_school_admin"),patch.object(email_auth,"_registration_email",return_value="child@example.edu"),patch.object(email_auth,"_audit"),patch.object(email_auth,"_send_registration_invitation",return_value=False):
+            result=email_auth.invite_student("school",email_auth.StudentRegistrationInvite(student_id="child123",school_verified_student_email=True))
+        self.assertFalse(result["provider_accepted"])
+        self.assertFalse(result["access_granted"])
+        self.assertEqual(result["invitation_status"],"failed")
+
+
+    def test_registration_invite_disabled_never_sends(self):
+        with patch.object(email_auth,"_enabled"),patch.object(email_auth,"_allow_email_school"),patch.object(email_auth,"_registration_invites_enabled",return_value=False),patch.object(email_auth,"_send_registration_invitation") as send:
+            with self.assertRaises(HTTPException) as err:
+                email_auth.invite_student("school",email_auth.StudentRegistrationInvite(student_id="child123",school_verified_student_email=True))
+            self.assertEqual(err.exception.status_code,503)
+            send.assert_not_called()
+
+    def test_registration_invite_quota_blocks_send(self):
+        for quota in ("global_count","school_count","student_count","recent"):
+            with self.subTest(quota=quota):
+                cursor=MagicMock()
+                counts={"global_count":0,"school_count":0,"student_count":0,"recent":0}
+                counts[quota]={"global_count":55,"school_count":40,"student_count":3,"recent":1}[quota]
+                cursor.fetchone.return_value=counts
+                with patch.object(email_auth,"_enabled"),patch.object(email_auth,"_allow_email_school"),patch.object(email_auth,"_registration_invites_enabled",return_value=True),patch.object(email_auth,"_actor",return_value={"id":"principal"}),patch.object(email_auth,"_schema"),patch.object(email_auth,"get_db",return_value=_db(cursor)),patch.object(email_auth,"_school_admin"),patch.object(email_auth,"_registration_email",return_value="child@example.edu"),patch.object(email_auth,"_send_registration_invitation") as send:
+                    with self.assertRaises(HTTPException) as err:
+                        email_auth.invite_student("school",email_auth.StudentRegistrationInvite(student_id="child123",school_verified_student_email=True))
+                    self.assertEqual(err.exception.status_code,429)
+                    send.assert_not_called()
+
+    def test_registration_invite_changed_roster_never_sends(self):
+        cursor=MagicMock()
+        cursor.fetchone.return_value={"global_count":0,"school_count":0,"student_count":0,"recent":0}
+        with patch.object(email_auth,"_enabled"),patch.object(email_auth,"_allow_email_school"),patch.object(email_auth,"_registration_invites_enabled",return_value=True),patch.object(email_auth,"_actor",return_value={"id":"principal"}),patch.object(email_auth,"_schema"),patch.object(email_auth,"get_db",return_value=_db(cursor)),patch.object(email_auth,"_school_admin"),patch.object(email_auth,"_registration_email",side_effect=["old@example.edu","new@example.edu"]),patch.object(email_auth,"_audit"),patch.object(email_auth,"_send_registration_invitation") as send:
+            result=email_auth.invite_student("school",email_auth.StudentRegistrationInvite(student_id="child123",school_verified_student_email=True))
+            self.assertEqual(result["invitation_status"],"failed")
+            self.assertFalse(result["provider_accepted"])
+            self.assertFalse(result["access_granted"])
+            send.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
