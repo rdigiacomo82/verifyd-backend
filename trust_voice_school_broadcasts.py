@@ -170,9 +170,10 @@ def read_for(school_id,aid):
     schema()
     with get_db() as conn:
         cur=conn.cursor();kind,principal=role(cur,school_id,aid)
-        ready=gate(cur,school_id)
-        can_record=principal and _auto_ready(cur,school_id)
         authorized=acknowledged(cur,school_id)
+        staff_ready=kind in SENDER_ROLES and _auto_ready(cur,school_id)
+        ready=bool(staff_ready and authorized)
+        can_record=bool(principal and staff_ready)
         cur.execute("""SELECT a.alert_id,a.category,a.audience,a.instructions,a.created_at,a.closed_at,
             a.sender_id=%s AS my_alert, CASE WHEN a.sender_id=%s THEN a.client_id ELSE NULL END AS client_id,
             i.handle AS sender_handle,r.acknowledged_at AS my_acknowledged_at,
@@ -203,7 +204,11 @@ def read_for(school_id,aid):
                 a["replies"]=[dict(x) for x in cur.fetchall()]
         counts={}
         if ready:
-            for audience in allowed_audiences(kind):counts[audience]=len(roster(cur,school_id,aid,audience))
+            cur.execute("SELECT kind,count(*) AS n FROM ("+ROLE_SQL+") q WHERE kind IS NOT NULL AND identity_id<>%s GROUP BY kind",
+                (POLICY_VERSION,POLICY_VERSION,school_id,aid))
+            role_counts={x["kind"]:int(x["n"]) for x in cur.fetchall()}
+            for audience in allowed_audiences(kind):
+                counts[audience]=sum(role_counts.get(k,0) for k in AUDIENCES[audience])
     return {"ok":True,"feature_enabled":True,"role":kind,"principal":principal,"authorized":authorized,
             "can_record":can_record,"send_enabled":ready and kind in SENDER_ROLES,
             "audiences":allowed_audiences(kind),"recipient_counts":counts,"alerts":alerts}
@@ -254,6 +259,7 @@ def assigned(cur,school_id,aid,alert):
     return row
 
 def ack_for(school_id,aid,alert):
+    if not enabled():fail(503,"broadcast_disabled")
     schema()
     with get_db() as conn:
         cur=conn.cursor();assigned(cur,school_id,aid,alert)
@@ -267,6 +273,7 @@ def ack(school_id:str,alert:str,authorization:Optional[str]=Header(default=None)
     return ack_for(school_id,str(_actor(authorization)["id"]),alert)
 
 def reply_for(school_id,aid,alert,payload):
+    if not enabled():fail(503,"broadcast_disabled")
     schema()
     with get_db() as conn:
         cur=conn.cursor();row=assigned(cur,school_id,aid,alert)
@@ -287,9 +294,12 @@ def close(school_id:str,alert:str,payload:Confirm,authorization:Optional[str]=He
     with get_db() as conn:
         cur=conn.cursor();kind,_=role(cur,school_id,aid)
         if kind!="admin":fail(403,"broadcast_admin_required")
-        cur.execute("""UPDATE verifyd_safety_broadcasts SET closed_at=COALESCE(closed_at,NOW()),closed_by=%s
-            WHERE school_id=%s AND alert_id=%s AND closed_at IS NULL""",(aid,school_id,alert))
-        if cur.rowcount:_audit(cur,school_id,aid,"school_broadcast_closed_not_all_clear",alert)
+        cur.execute("SELECT closed_at FROM verifyd_safety_broadcasts WHERE school_id=%s AND alert_id=%s FOR UPDATE",(school_id,alert))
+        row=cur.fetchone()
+        if not row:fail(404,"broadcast_not_found")
+        if not row["closed_at"]:
+            cur.execute("UPDATE verifyd_safety_broadcasts SET closed_at=NOW(),closed_by=%s WHERE alert_id=%s",(aid,alert))
+            _audit(cur,school_id,aid,"school_broadcast_closed_not_all_clear",alert)
     return {"ok":True,"closed":True,"all_clear_broadcast":False}
 
 # Supervised student credentials never grant sender or school-admin rights.
@@ -346,7 +356,7 @@ def _deliver(job):
         return 0
     return 0
 
-def dispatch_pending(alert_id=None,limit=40):
+def dispatch_pending(alert_id=None,limit=100):
     if not enabled():return {"jobs":0,"provider_accepted":0}
     schema()
     with get_db() as conn:

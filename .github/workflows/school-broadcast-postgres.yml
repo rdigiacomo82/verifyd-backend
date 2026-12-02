@@ -1,0 +1,40 @@
+name: School broadcast synthetic PostgreSQL integration
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_school_broadcasts.py'
+      - 'trust_voice_school_safety_training.py'
+      - 'trust_voice_school_staff_invites.py'
+      - 'trust_voice_school_principal_alerts.py'
+      - 'tests/test_school_broadcast_postgres.py'
+      - '.github/workflows/school-broadcast-postgres.yml'
+  workflow_dispatch:
+jobs:
+  synthetic-postgres:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: broadcast_ci
+          POSTGRES_USER: broadcast_ci
+          POSTGRES_PASSWORD: broadcast_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install 'fastapi>=0.109,<1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9,<3'
+      - run: python -m py_compile trust_voice_school_broadcasts.py main.py
+      - run: python -m unittest discover -s tests -p 'test_school_broadcast_postgres.py' -v
+        env:
+          VERIFYD_BROADCAST_SYNTHETIC_PG_TEST: '1'

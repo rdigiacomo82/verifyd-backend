@@ -361,12 +361,6 @@ async def lifespan(app: FastAPI):
                     dispatch_principal_pending_once()
                 except Exception as _principal_alert_exc:
                     log.warning("Principal school alert delivery unavailable (%s)",type(_principal_alert_exc).__name__)
-            if os.getenv("VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED", "0").lower() in ("1", "true", "yes", "on"):
-                try:
-                    from trust_voice_school_broadcasts import dispatch_pending as dispatch_school_broadcasts
-                    dispatch_school_broadcasts()
-                except Exception as _broadcast_exc:
-                    log.warning("School broadcast delivery unavailable (%s)",type(_broadcast_exc).__name__)
             _time.sleep(30)
 
     _safety_delivery_thread=_threading.Thread(
@@ -374,8 +368,27 @@ async def lifespan(app: FastAPI):
     _safety_delivery_thread.start()
     log.info("School Safety delivery scheduler started (incident delivery gated separately)")
 
-    yield
-    # Shutdown (add cleanup here if needed)
+    # Independent bounded queue drainer: large broadcasts must not block
+    # family replies, school mail or the existing principal-alert worker.
+    _broadcast_stop=_threading.Event()
+    def _school_broadcast_scheduler():
+        while not _broadcast_stop.is_set():
+            delay=5
+            if os.getenv("VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED", "0").lower() in ("1", "true", "yes", "on"):
+                try:
+                    from trust_voice_school_broadcasts import dispatch_pending as dispatch_school_broadcasts
+                    result=dispatch_school_broadcasts(limit=100)
+                    if result.get("jobs"):
+                        delay=1
+                        log.info("School broadcast queue: jobs=%d provider_accepted=%d",result.get("jobs",0),result.get("provider_accepted",0))
+                except Exception as _broadcast_exc:
+                    log.warning("School broadcast delivery unavailable (%s)",type(_broadcast_exc).__name__)
+            _broadcast_stop.wait(delay)
+    _threading.Thread(target=_school_broadcast_scheduler,daemon=True,name="school-broadcast-delivery").start()
+    try:
+        yield
+    finally:
+        _broadcast_stop.set()
 
 app = FastAPI(title="VeriFYD", lifespan=lifespan)
 
