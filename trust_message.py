@@ -923,9 +923,33 @@ def update_twilio_message_status(
 
 
 async def parse_twilio_form(request: Request) -> Dict[str, str]:
-    body = await request.body()
-    parsed = urllib.parse.parse_qs(body.decode("utf-8", errors="replace"))
-    return {key: values[0] if values else "" for key, values in parsed.items()}
+    """Verify the provider signature before any opt-out/status state mutation."""
+    from starlette.datastructures import FormData
+    from twilio.request_validator import RequestValidator
+    token=(os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
+    signature=request.headers.get("X-Twilio-Signature","")
+    if not token or not signature:
+        raise HTTPException(403,detail="Invalid provider signature")
+    if request.headers.get("content-type","").split(";",1)[0].strip().lower()!="application/x-www-form-urlencoded":
+        raise HTTPException(415,detail="Unsupported callback format")
+    body=await request.body()
+    if len(body)>65536:
+        raise HTTPException(413,detail="Callback too large")
+    try:
+        pairs=urllib.parse.parse_qsl(body.decode("utf-8"),keep_blank_values=True,max_num_fields=250)
+        params=FormData(pairs)
+        # Do not trust a request-supplied Host or forwarded header.
+        # Set this to the exact external origin registered with Twilio.
+        origin=os.getenv("VERIFYD_TWILIO_WEBHOOK_ORIGIN","https://verifyd-backend.onrender.com").rstrip("/")
+        raw_path=request.scope.get("raw_path") or request.url.path.encode("ascii")
+        raw_query=request.scope.get("query_string",b"")
+        url=origin+raw_path.decode("ascii")+("?" + raw_query.decode("ascii") if raw_query else "")
+        valid=RequestValidator(token).validate(url,params,signature)
+    except (ValueError,UnicodeError):
+        valid=False
+    if not valid:
+        raise HTTPException(403,detail="Invalid provider signature")
+    return {key:params.getlist(key)[0] for key in params}
 
 
 @router.post("/twilio/sms-webhook/")
@@ -947,7 +971,7 @@ async def twilio_sms_webhook(request: Request):
     stop_words = {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"}
     help_words = {"HELP", "INFO"}
 
-    print(f"[trust-message] inbound SMS from={mask_phone(from_phone)} body={normalized_body}")
+    print("[trust-message] authenticated inbound SMS callback")
 
     try:
         normalized_phone = normalize_phone(from_phone)
