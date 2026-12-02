@@ -11,7 +11,7 @@ from typing import Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from database import get_db
-from trust_voice_school_safety_training import _actor,_schema as _school_schema,_audit,_membership,_school_response_authorized,_staff_at_notification_cap
+from trust_voice_school_safety_training import _actor,_schema as _school_schema,_audit,_membership,_school_response_authorized,_staff_at_notification_cap,_school_response_recipients
 from trust_voice_school_safety_registration import _school_admin
 from trust_voice_school_safety_consents import POLICY_VERSION
 from trust_voice_push import notify_identity_push, _enabled as _web_push_enabled, _configured as _web_push_configured, _active_subscriptions
@@ -93,6 +93,14 @@ def _schema():
             ON verifyd_safety_incident_lifecycle_events(report_id,created_at,event_type)""")
         cur.execute("""ALTER TABLE verifyd_safety_incident_outbox
             ADD COLUMN IF NOT EXISTS escalation_level INTEGER NOT NULL DEFAULT 0""")
+        # Observer assignments are separate from incident recipients and never grant chat access.
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_school_initial_notices (
+            report_id TEXT NOT NULL REFERENCES verifyd_safety_training_reports(report_id),
+            recipient_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY(report_id,recipient_id))""")
+        cur.execute("""CREATE INDEX IF NOT EXISTS safety_school_notice_recipient
+            ON verifyd_safety_school_initial_notices(recipient_id,created_at DESC)""")
         cur.execute("""CREATE INDEX IF NOT EXISTS safety_alert_inbox_idx
             ON verifyd_safety_incident_outbox(recipient_id,created_at DESC)""")
 
@@ -141,6 +149,71 @@ def _family_chat_authorize(cur, report_id: str, actor_id: str):
     return report
 
 
+def _initial_notice_authorize(cur,report_id,actor_id):
+    cur.execute("""SELECT r.school_id,r.report_mode
+        FROM verifyd_safety_school_initial_notices n
+        JOIN verifyd_safety_training_reports r ON r.report_id=n.report_id
+        JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
+        WHERE n.report_id=%s AND n.recipient_id=%s AND i.guardian_only=TRUE
+          AND r.report_mode='test'""",(report_id,actor_id))
+    row=cur.fetchone()
+    if not row or not _allowed(str(row["school_id"])):
+        raise HTTPException(403,detail={"error":"not_authorized_for_initial_notice"})
+    _school_response_authorized(cur,row["school_id"],actor_id)
+    return row
+
+
+def _queue_initial_notices(cur,report_id,school_id,report_mode):
+    """New approved test-school reports only. Never add staff to family recipients."""
+    if report_mode!="test" or not _allowed(school_id):
+        return 0
+    cur.execute("""SELECT i.guardian_only FROM verifyd_safety_training_reports r
+        JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
+        WHERE r.report_id=%s AND r.school_id=%s""",(report_id,school_id))
+    row=cur.fetchone()
+    if not row or not row["guardian_only"]:
+        return 0
+    try:
+        staff=_school_response_recipients(cur,school_id)
+    except HTTPException:
+        return 0
+    count=0
+    for recipient in staff:
+        try:
+            _school_response_authorized(cur,school_id,recipient)
+        except HTTPException:
+            continue
+        cur.execute("""INSERT INTO verifyd_safety_school_initial_notices(report_id,recipient_id)
+            VALUES(%s,%s) ON CONFLICT DO NOTHING""",(report_id,recipient))
+        cur.execute("""INSERT INTO verifyd_safety_incident_outbox(report_id,recipient_id,event_key)
+            VALUES(%s,%s,'schoolnotice:created') ON CONFLICT DO NOTHING""",(report_id,recipient))
+        count+=int(cur.rowcount>0)
+    return count
+
+
+@router.get("/alerts/initial-school-notices")
+def initial_school_notices(authorization:Optional[str]=Header(default=None)):
+    actor=_actor(authorization);aid=str(actor["id"]);_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT n.report_id,r.school_id,r.category,r.description,r.created_at,
+            r.report_mode,r.closed_at,i.status AS incident_status,v.handle AS student_handle
+            FROM verifyd_safety_school_initial_notices n
+            JOIN verifyd_safety_training_reports r ON r.report_id=n.report_id
+            JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
+            JOIN verifyd_identities v ON v.id=r.student_id
+            WHERE n.recipient_id=%s AND i.guardian_only=TRUE AND r.report_mode='test'
+            ORDER BY r.created_at DESC LIMIT 80""",(aid,))
+        rows=[]
+        for item in cur.fetchall():
+            try:
+                _initial_notice_authorize(cur,item["report_id"],aid)
+            except HTTPException:
+                continue
+            rows.append(dict(item))
+    return {"ok":True,"notices":rows,"private_conversation_visible":False}
+
+
 def queue_report(cur,report_id,school_id,student_id,recipients):
     """Called inside report creation transaction; never bypasses a mode gate."""
     cur.execute("SELECT report_mode FROM verifyd_safety_training_reports WHERE report_id=%s",(report_id,))
@@ -158,6 +231,7 @@ def queue_report(cur,report_id,school_id,student_id,recipients):
             report_id,recipient_id,event_key) VALUES(%s,%s,'created')
             ON CONFLICT DO NOTHING""",(report_id,str(ident)))
         queued+=int(cur.rowcount>0)
+    queued+=_queue_initial_notices(cur,report_id,school_id,report_mode)
     _record_event(cur,report_id,school_id,"authorized_recipients_queued",
         details={"recipient_count":queued})
     return queued
@@ -177,7 +251,9 @@ def _dispatch(report_id, event_key):
         if not _notifications_allowed(str(job["school_id"]),str(job["report_mode"] or "test")):continue
         with get_db() as conn:
             try:
-                if str(event_key).startswith("reply:"):
+                if event_key=="schoolnotice:created":
+                    _initial_notice_authorize(conn.cursor(),report_id,str(job["recipient_id"]))
+                elif str(event_key).startswith("reply:"):
                     _family_chat_authorize(conn.cursor(),report_id,str(job["recipient_id"]))
                 elif str(event_key).startswith("schoolreply:"):
                     from trust_voice_school_staff_responses import _school_chat_authorize
@@ -345,7 +421,11 @@ def dispatch_escalations_once(limit=30):
     return {"reports_checked":len(reports),"escalation_jobs_queued":queued}
 
 def dispatch_report(report_id):
-    return _dispatch(report_id,"created")
+    family=_dispatch(report_id,"created")
+    school=_dispatch(report_id,"schoolnotice:created")
+    return {"attempted_recipients":family["attempted_recipients"]+school["attempted_recipients"],
+            "push_provider_accepted":family["push_provider_accepted"]+school["push_provider_accepted"],
+            "device_delivery_confirmed":False}
 
 class Reply(BaseModel):
     client_id: str=Field(min_length=12,max_length=100)
