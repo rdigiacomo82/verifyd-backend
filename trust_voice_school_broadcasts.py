@@ -101,14 +101,14 @@ ROLE_SQL="""SELECT m.identity_id,
             SELECT 1 FROM verifyd_safety_training_guardians g
             JOIN verifyd_safety_training_members child ON child.school_id=g.school_id
               AND child.identity_id=g.child_id AND child.role='student'
-            JOIN verifyd_identities ci ON ci.id=child.identity_id AND ci.status='active'
+            JOIN verifyd_identities ci ON ci.id=child.identity_id AND ci.status IN ('active','supervised_child')
             JOIN verifyd_safety_training_signoffs x ON x.school_id=g.school_id
               AND x.actor_id=g.guardian_id AND x.subject_id=g.child_id AND x.kind='guardian'
               AND x.policy_version=%s AND x.revoked_at IS NULL
             WHERE g.school_id=m.school_id AND g.guardian_id=m.identity_id) THEN 'guardian'
          ELSE NULL END AS kind,m.role
     FROM verifyd_safety_training_members m JOIN verifyd_identities i ON i.id=m.identity_id
-      AND i.status='active' WHERE m.school_id=%s"""
+      AND (i.status='active' OR (m.role='student' AND i.status='supervised_child')) WHERE m.school_id=%s"""
 
 def role(cur,school_id,actor_id):
     cur.execute(ROLE_SQL+" AND m.identity_id=%s",(POLICY_VERSION,POLICY_VERSION,school_id,actor_id))
@@ -278,6 +278,8 @@ def read_for(school_id,aid):
             if kind=="admin" or (kind=="staff" and a["my_alert"]):
                 cur.execute("""SELECT role_kind,count(*) AS recipients,
                     count(provider_accepted_at) AS provider_accepted,count(acknowledged_at) AS acknowledged,
+                    count(*) FILTER(WHERE attempts>0 OR backup_claimed_at IS NOT NULL) AS attempted,
+                    count(*) FILTER(WHERE provider_accepted_at IS NULL AND acknowledged_at IS NULL AND revoked_at IS NULL AND attempts>=4) AS retry_limit_reached,
                     count(revoked_at) AS revoked,
                     count(backup_queued_at) AS backup_queued,
                     count(backup_claimed_at) AS backup_attempted,
@@ -294,7 +296,7 @@ def read_for(school_id,aid):
                 a["replies"]=[dict(x) for x in cur.fetchall()]
         groups=classrooms(cur,school_id) if kind=="admin" and extensions_enabled() else []
         backup=backup_settings(cur,school_id) if kind in SENDER_ROLES and extensions_enabled() else None
-        counts={}
+        counts={};role_counts={}
         if ready:
             cur.execute("SELECT kind,count(*) AS n FROM ("+ROLE_SQL+") q WHERE kind IS NOT NULL AND identity_id<>%s GROUP BY kind",
                 (POLICY_VERSION,POLICY_VERSION,school_id,aid))
@@ -303,7 +305,8 @@ def read_for(school_id,aid):
                 counts[audience]=sum(role_counts.get(k,0) for k in AUDIENCES[audience])
     return {"ok":True,"feature_enabled":True,"role":kind,"principal":principal,"authorized":authorized,
             "can_record":can_record,"send_enabled":ready and kind in SENDER_ROLES,
-            "audiences":allowed_audiences(kind),"recipient_counts":counts,"alerts":alerts,
+            "audiences":allowed_audiences(kind),"recipient_counts":counts,
+            "recipient_role_counts":({k:v for k,v in role_counts.items() if kind=="admin" or k!="guardian"} if ready else {}),"alerts":alerts,
             "readiness":readiness,"extensions_enabled":extensions_enabled(),
             "classrooms":groups,"backup_policy":backup}
 
@@ -333,6 +336,13 @@ def send(school_id:str,payload:Send,background_tasks:BackgroundTasks,authorizati
             return {"ok":True,"server_recorded":True,"alert_id":old["alert_id"],"duplicate":True}
         recipients=roster(cur,school_id,aid,payload.audience,grade,label)
         if not recipients:fail(409,"broadcast_no_recipients")
+        # Do not silently narrow an explicitly requested audience to staff only.
+        if payload.audience=="students" and not any(x["kind"]=="student" for x in recipients):
+            fail(409,"broadcast_no_eligible_students_choose_staff_only")
+        if payload.audience=="guardians" and not any(x["kind"]=="guardian" for x in recipients):
+            fail(409,"broadcast_no_eligible_guardians_choose_staff_only")
+        if payload.audience=="everyone" and not all(any(x["kind"]==k for x in recipients) for k in ("student","guardian")):
+            fail(409,"broadcast_entire_school_missing_eligible_student_or_guardian_choose_scope")
         if len(recipients)>5000:fail(409,"broadcast_capacity_exceeded")
         alert="ssbc_"+uuid.uuid4().hex
         cur.execute("""INSERT INTO verifyd_safety_broadcasts(alert_id,school_id,sender_id,client_id,audience,category,instructions,grade_label,class_label)
@@ -506,7 +516,8 @@ def _deliver(job):
             body=("Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
                 "No staff acknowledgment recorded. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
                 "Open VeriFYD Safety for school emergency instructions and acknowledge."),
-            url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),ttl=120)
+            url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
+            data={"safety_notice":"all_clear" if job["category"]=="all_clear" else "backup" if job.get("backup") else "broadcast"},ttl=120)
         if int(result.get("sent") or 0)>0:
             with get_db() as conn:
                 conn.cursor().execute("""UPDATE verifyd_safety_broadcast_recipients

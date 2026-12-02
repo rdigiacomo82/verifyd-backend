@@ -414,7 +414,7 @@ def device_conversation_reply(report_id: str, payload: Reply,
     ctx = _session(x_safety_device_session)
     from trust_voice_school_incident_chat import (
         _schema as _chat_schema, _family_chat_authorize,
-        _allowed, _dispatch,
+        _notifications_allowed, _dispatch,
     )
     _chat_schema()
     message_id = "ssmsg_" + secrets.token_hex(16)
@@ -430,7 +430,7 @@ def device_conversation_reply(report_id: str, payload: Reply,
              ON CONFLICT(report_id,sender_id,client_id) DO NOTHING RETURNING message_id""",
             (message_id,report_id,ctx["student_id"],payload.client_id,payload.body.strip()))
         saved = cur.fetchone()
-        if saved and _allowed(ctx["school_id"]):
+        if saved and _notifications_allowed(ctx["school_id"],str(report.get("report_mode") or "test")):
             cur.execute("""SELECT recipient_id FROM verifyd_safety_training_recipients
                 WHERE report_id=%s UNION SELECT student_id FROM verifyd_safety_training_reports WHERE report_id=%s""",
                 (report_id,report_id))
@@ -448,12 +448,12 @@ def device_conversation_reply(report_id: str, payload: Reply,
         if saved:
             _audit(cur, ctx["school_id"], ctx["student_id"], "supervised_device_family_reply_saved", report_id)
     notification = {"attempted_recipients":0,"push_provider_accepted":0}
-    if saved and _allowed(ctx["school_id"]):
+    if saved and _notifications_allowed(ctx["school_id"],str(report.get("report_mode") or "test")):
         try:
             notification = _dispatch(report_id, "reply:"+message_id)
         except Exception:
             pass
-    return {"ok": True, "test_only": True, "saved": True, "duplicate": not bool(saved),
+    return {"ok": True, "test_only": report.get("report_mode","test")=="test", "saved": True, "duplicate": not bool(saved),
             "notification": notification, "emergency_dispatch": False}
 
 
