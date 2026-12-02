@@ -63,7 +63,7 @@ class Integration(unittest.TestCase):
                 CREATE TABLE verifyd_safety_incident_escalation_policies(school_id TEXT PRIMARY KEY,enabled BOOLEAN,delay_seconds INTEGER,backup_responder_ids TEXT[]);
                 CREATE TABLE verifyd_safety_school_response_team(school_id TEXT,responder_id TEXT);
                 INSERT INTO verifyd_safety_training_schools VALUES('a'),('b');""")
-            for ident,school,role,staff,status in [('p','a','principal',False,'active'),('a1','a','responder',False,'active'),('t','a','responder',True,'active'),('t2','a','responder',True,'active'),('pending','a','responder',False,'active'),('inactive','a','responder',True,'inactive'),('s','a','student',False,'active'),('su','a','student',False,'active'),('g','a','guardian',False,'active'),('gu','a','guardian',False,'active'),('pb','b','principal',False,'active'),('sb','b','student',False,'active')]:
+            for ident,school,role,staff,status in [('p','a','principal',False,'active'),('a1','a','responder',False,'active'),('t','a','responder',True,'active'),('t2','a','responder',True,'active'),('pending','a','responder',False,'active'),('inactive','a','responder',True,'inactive'),('s','a','student',False,'supervised_child'),('su','a','student',False,'supervised_child'),('g','a','guardian',False,'active'),('gu','a','guardian',False,'active'),('pb','b','principal',False,'active'),('sb','b','student',False,'active')]:
                 c.execute("INSERT INTO verifyd_identities VALUES(%s,%s,TRUE,%s)",(ident,status,ident))
                 c.execute("INSERT INTO verifyd_safety_training_members VALUES(%s,%s,%s,CASE WHEN %s THEN NOW() ELSE NULL END)",(school,ident,role,staff))
             c.execute("""INSERT INTO verifyd_safety_school_admin_delegations VALUES('a','a1',NOW(),NULL),('a','pending',NULL,NULL);
@@ -177,3 +177,18 @@ class Integration(unittest.TestCase):
             self.rows("UPDATE verifyd_safety_broadcasts SET created_at=NOW()-INTERVAL '130 seconds'")
             m.dispatch_pending(alert)
             self.assertEqual(self.rows("SELECT count(*) AS n FROM verifyd_safety_broadcast_recipients WHERE backup_queued_at IS NOT NULL")[0]['n'],0)
+
+    def test_supervised_student_and_guardian_receive_without_adult_privileges(self):
+        self.authorise()
+        self.assertEqual(m.read_for('a','s')['role'],'student')
+        self.assertEqual(m.read_for('a','g')['role'],'guardian')
+        self.denied(403,m.read_for,'a','su')
+        alert=self.send('p','everyone')['alert_id']
+        targets={x['recipient_id'] for x in self.rows("SELECT recipient_id FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s",(alert,))}
+        self.assertIn('s',targets);self.assertIn('g',targets);self.assertNotIn('su',targets)
+        self.denied(403,self.send,'s','students')
+        self.denied(403,self.send,'g','everyone')
+        self.assertTrue(m.ack_for('a','s',alert)['acknowledged'])
+        self.rows("UPDATE verifyd_identities SET status='deleted' WHERE id='s'")
+        self.denied(403,m.read_for,'a','s')
+        self.denied(403,m.read_for,'a','g')

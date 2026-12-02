@@ -101,14 +101,14 @@ ROLE_SQL="""SELECT m.identity_id,
             SELECT 1 FROM verifyd_safety_training_guardians g
             JOIN verifyd_safety_training_members child ON child.school_id=g.school_id
               AND child.identity_id=g.child_id AND child.role='student'
-            JOIN verifyd_identities ci ON ci.id=child.identity_id AND ci.status='active'
+            JOIN verifyd_identities ci ON ci.id=child.identity_id AND ci.status IN ('active','supervised_child')
             JOIN verifyd_safety_training_signoffs x ON x.school_id=g.school_id
               AND x.actor_id=g.guardian_id AND x.subject_id=g.child_id AND x.kind='guardian'
               AND x.policy_version=%s AND x.revoked_at IS NULL
             WHERE g.school_id=m.school_id AND g.guardian_id=m.identity_id) THEN 'guardian'
          ELSE NULL END AS kind,m.role
     FROM verifyd_safety_training_members m JOIN verifyd_identities i ON i.id=m.identity_id
-      AND i.status='active' WHERE m.school_id=%s"""
+      AND (i.status='active' OR (m.role='student' AND i.status='supervised_child')) WHERE m.school_id=%s"""
 
 def role(cur,school_id,actor_id):
     cur.execute(ROLE_SQL+" AND m.identity_id=%s",(POLICY_VERSION,POLICY_VERSION,school_id,actor_id))
