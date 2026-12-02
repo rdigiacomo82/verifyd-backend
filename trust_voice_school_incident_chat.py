@@ -197,7 +197,9 @@ def initial_school_notices(authorization:Optional[str]=Header(default=None)):
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT n.report_id,r.school_id,r.category,r.description,r.created_at,
-            r.report_mode,r.closed_at,i.status AS incident_status,v.handle AS student_handle
+            r.report_mode,r.closed_at,i.status AS incident_status,v.handle AS student_handle,
+            EXISTS(SELECT 1 FROM verifyd_safety_incident_acknowledgments a
+              WHERE a.report_id=n.report_id AND a.recipient_id=n.recipient_id) AS acknowledged
             FROM verifyd_safety_school_initial_notices n
             JOIN verifyd_safety_training_reports r ON r.report_id=n.report_id
             JOIN verifyd_safety_training_incidents i ON i.incident_id=r.incident_id
@@ -212,6 +214,19 @@ def initial_school_notices(authorization:Optional[str]=Header(default=None)):
                 continue
             rows.append(dict(item))
     return {"ok":True,"notices":rows,"private_conversation_visible":False}
+
+
+@router.post("/alerts/initial-school-notices/{report_id}/acknowledge")
+def acknowledge_initial_school_notice(report_id:str,authorization:Optional[str]=Header(default=None)):
+    actor=_actor(authorization);aid=str(actor["id"]);_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        row=_initial_notice_authorize(cur,report_id,aid)
+        cur.execute("""INSERT INTO verifyd_safety_incident_acknowledgments(report_id,recipient_id)
+            VALUES(%s,%s) ON CONFLICT DO NOTHING""",(report_id,aid))
+        if cur.rowcount:
+            _audit(cur,row["school_id"],aid,"initial_school_notice_acknowledged",report_id)
+    return {"ok":True,"acknowledged":True,"private_conversation_visible":False}
 
 
 def queue_report(cur,report_id,school_id,student_id,recipients):
