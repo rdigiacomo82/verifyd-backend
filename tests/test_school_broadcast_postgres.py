@@ -60,6 +60,8 @@ class Integration(unittest.TestCase):
                 CREATE TABLE verifyd_safety_school_admin_delegations(school_id TEXT,identity_id TEXT,accepted_at TIMESTAMPTZ,revoked_at TIMESTAMPTZ);
                 CREATE TABLE verifyd_safety_training_signoffs(school_id TEXT,actor_id TEXT,subject_id TEXT,kind TEXT,policy_version TEXT,revoked_at TIMESTAMPTZ);
                 CREATE TABLE verifyd_safety_training_guardians(school_id TEXT,child_id TEXT,guardian_id TEXT);
+                CREATE TABLE verifyd_safety_incident_escalation_policies(school_id TEXT PRIMARY KEY,enabled BOOLEAN,delay_seconds INTEGER,backup_responder_ids TEXT[]);
+                CREATE TABLE verifyd_safety_school_response_team(school_id TEXT,responder_id TEXT);
                 INSERT INTO verifyd_safety_training_schools VALUES('a'),('b');""")
             for ident,school,role,staff,status in [('p','a','principal',False,'active'),('a1','a','responder',False,'active'),('t','a','responder',True,'active'),('t2','a','responder',True,'active'),('pending','a','responder',False,'active'),('inactive','a','responder',True,'inactive'),('s','a','student',False,'active'),('su','a','student',False,'active'),('g','a','guardian',False,'active'),('gu','a','guardian',False,'active'),('pb','b','principal',False,'active'),('sb','b','student',False,'active')]:
                 c.execute("INSERT INTO verifyd_identities VALUES(%s,%s,TRUE,%s)",(ident,status,ident))
@@ -137,3 +139,41 @@ class Integration(unittest.TestCase):
         self.assertEqual(sent['recipient_count'],1004)
         self.assertEqual(self.rows("SELECT count(*) AS n FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s",(sent['alert_id'],))[0]['n'],1004)
         self.assertEqual(m.read_for('a','t')['recipient_counts']['students'],1004)
+
+    def test_classroom_all_clear_and_backup(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_BROADCAST_EXTENSIONS_ENABLED":"true"}):
+            self.authorise()
+            self.rows("INSERT INTO verifyd_safety_comms_student_groups VALUES('a','s','6','A'),('b','sb','6','A'),('a','su','7','A')")
+            self.rows("INSERT INTO verifyd_safety_incident_escalation_policies VALUES('a',TRUE,120,ARRAY['a1','pending'])")
+            self.rows("INSERT INTO verifyd_safety_school_response_team VALUES('a','a1'),('a','pending')")
+            payload=m.Send(client_id=uuid.uuid4(),category='fire',hold_confirmed=True,classroom=m.Classroom(grade_label='6',class_label='A'))
+            self.denied(403,m.send,'a',payload,BackgroundTasks(),'t')
+            sent=m.send('a',payload,BackgroundTasks(),'p');alert=sent['alert_id']
+            self.assertEqual(sent['recipient_count'],4)
+            self.assertEqual(m.read_for('a','p')['classrooms'],[{'grade_label':'6','class_label':'A','student_count':1}])
+            self.assertEqual(m.read_for('a','s')['classrooms'],[])
+            self.denied(409,m.send,'a',m.Send(client_id=uuid.uuid4(),category='fire',hold_confirmed=True,classroom=m.Classroom(grade_label='7',class_label='A')),BackgroundTasks(),'p')
+            self.rows("UPDATE verifyd_safety_broadcasts SET created_at=NOW()-INTERVAL '130 seconds' WHERE alert_id=%s",(alert,))
+            m.dispatch_pending(alert)
+            self.assertEqual([x['recipient_id'] for x in self.rows("SELECT recipient_id FROM verifyd_safety_broadcast_recipients WHERE backup_provider_accepted_at IS NOT NULL")],['a1'])
+            self.assertEqual(sum('backup response' in x.kwargs['title'] for x in m.notify_identity_push.call_args_list),1)
+            self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()+INTERVAL '10 minutes'")
+            m.notify_identity_push.reset_mock()
+            m.dispatch_pending(alert);m.notify_identity_push.assert_not_called()
+            clear=m.AllClear(client_id=uuid.uuid4(),hold_confirmed=True,instructions='Resume as directed by staff.')
+            self.denied(403,m.all_clear,'a',alert,clear,BackgroundTasks(),'t')
+            result=m.all_clear('a',alert,clear,BackgroundTasks(),'a1')
+            self.assertTrue(m.all_clear('a',alert,clear,BackgroundTasks(),'a1')['duplicate'])
+            self.assertEqual({x['recipient_id'] for x in self.rows("SELECT recipient_id FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s",(result['alert_id'],))},{'p','t','t2','s'})
+            self.assertTrue(self.rows("SELECT closed_at FROM verifyd_safety_broadcasts WHERE alert_id=%s",(alert,))[0]['closed_at'])
+            m.notify_identity_push.reset_mock();m.dispatch_pending(result['alert_id'])
+            self.assertTrue(all('ALL-CLEAR' in x.kwargs['title'] for x in m.notify_identity_push.call_args_list))
+    def test_staff_ack_prevents_backup_escalation(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_BROADCAST_EXTENSIONS_ENABLED":"true"}):
+            self.authorise()
+            self.rows("INSERT INTO verifyd_safety_incident_escalation_policies VALUES('a',TRUE,120,ARRAY['a1'])")
+            self.rows("INSERT INTO verifyd_safety_school_response_team VALUES('a','a1')")
+            alert=self.send()['alert_id'];m.ack_for('a','t2',alert)
+            self.rows("UPDATE verifyd_safety_broadcasts SET created_at=NOW()-INTERVAL '130 seconds'")
+            m.dispatch_pending(alert)
+            self.assertEqual(self.rows("SELECT count(*) AS n FROM verifyd_safety_broadcast_recipients WHERE backup_queued_at IS NOT NULL")[0]['n'],0)
