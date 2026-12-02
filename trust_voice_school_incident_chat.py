@@ -350,6 +350,7 @@ def _dispatch(report_id, event_key):
         cur.execute("""SELECT o.recipient_id,o.attempts,r.school_id,r.report_mode FROM verifyd_safety_incident_outbox o
            JOIN verifyd_safety_training_reports r ON r.report_id=o.report_id
            WHERE o.report_id=%s AND o.event_key=%s AND o.state='pending'
+              AND (r.closed_at IS NULL OR o.event_key='studentclosure:created')
               AND o.attempts<4
               AND (o.attempted_at IS NULL OR o.attempted_at < NOW()-INTERVAL '75 seconds')
            ORDER BY o.created_at LIMIT 100""",(report_id,event_key))
@@ -380,6 +381,9 @@ def _dispatch(report_id, event_key):
                  SET attempts=attempts+1,attempted_at=NOW()
                  WHERE report_id=%s AND recipient_id=%s AND event_key=%s
                     AND state='pending' AND attempts<4
+                    AND (event_key='studentclosure:created' OR EXISTS(
+                        SELECT 1 FROM verifyd_safety_training_reports r
+                        WHERE r.report_id=verifyd_safety_incident_outbox.report_id AND r.closed_at IS NULL))
                     AND (attempted_at IS NULL OR attempted_at<NOW()-INTERVAL '75 seconds')
                  RETURNING recipient_id""",(report_id,recipient,event_key))
             claimed=bool(cur.fetchone())
