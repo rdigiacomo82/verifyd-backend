@@ -54,7 +54,7 @@ class Integration(unittest.TestCase):
         p=patch.dict(os.environ,{"VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED":"true"});p.start();self.addCleanup(p.stop)
         with db() as conn:
             c=conn.cursor()
-            c.execute("""CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,status TEXT NOT NULL,email_verified BOOLEAN NOT NULL,handle TEXT NOT NULL);
+            c.execute("""CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,status TEXT NOT NULL,email_verified BOOLEAN NOT NULL,handle TEXT NOT NULL,display_name TEXT);
                 CREATE TABLE verifyd_safety_training_schools(school_id TEXT PRIMARY KEY);
                 CREATE TABLE verifyd_safety_training_members(school_id TEXT,identity_id TEXT,role TEXT,staff_accepted_at TIMESTAMPTZ,PRIMARY KEY(school_id,identity_id));
                 CREATE TABLE verifyd_safety_school_admin_delegations(school_id TEXT,identity_id TEXT,accepted_at TIMESTAMPTZ,revoked_at TIMESTAMPTZ);
