@@ -130,6 +130,7 @@ class StaffInviteCode(BaseModel):
 class StaffAccept(StaffInviteCode):
     email_code:str=Field(min_length=6,max_length=12)
     accept_school_administrator_responsibility:Literal[True]
+    accept_emergency_response_responsibility:bool=False
 
 
 def _active_invitation(cur,code,lock=False):
@@ -289,6 +290,8 @@ def staff_accept_invitation(payload:StaffAccept):
     with get_db() as conn:
         cur=conn.cursor()
         invite=_active_invitation(cur,payload.invitation_code)
+        if invite["access_kind"]=="response" and not payload.accept_emergency_response_responsibility:
+            raise HTTPException(422,detail={"error":"explicit_emergency_response_acceptance_required"})
         email=invite["staff_email"]
     passed,_=verify_otp(email,payload.email_code)
     if not passed:
