@@ -576,6 +576,11 @@ def my_school_admin_rights(school_id: str, authorization: Optional[str] = Header
             WHERE m.school_id=%s AND m.identity_id=%s AND m.role='responder'
               AND m.staff_accepted_at IS NOT NULL""",(school_id,actor_id))
         staff_verified=bool(cur.fetchone()) and _school_accepted(cur,school_id)
+        cur.execute("""SELECT 1 FROM verifyd_safety_training_members m
+            JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active' AND i.email_verified=TRUE
+            WHERE m.school_id=%s AND m.identity_id=%s AND m.role='responder'
+            AND m.response_accepted_at IS NOT NULL""",(school_id,actor_id))
+        response_verified=bool(cur.fetchone()) and _school_accepted(cur,school_id)
         # Reuse principal signed training policy gate on roster administration.
         try:
             rights = _school_admin(cur,school_id,actor_id)
@@ -583,6 +588,7 @@ def my_school_admin_rights(school_id: str, authorization: Optional[str] = Header
             rights = None
     return {"ok": True, "role":role, "roster_management_enabled": rights is not None,
             "admin_kind": rights, "school_staff_accepted": staff_verified,
+            "response_team_accepted": response_verified,
             "staff_distress_enabled": False, "backup_pending_acceptance": bool(
                 delegation and delegation["revoked_at"] is None and delegation["accepted_at"] is None)}
 
@@ -674,7 +680,7 @@ def change_school_roster_member(school_id:str,member_id:str,payload:RosterRoleEd
         cur=conn.cursor()
         _school_admin(cur,school_id,str(actor["id"]))
         _reject_protected_member(cur,school_id,member_id)
-        cur.execute("""UPDATE verifyd_safety_training_members SET role=%s,verified_by=%s,verified_at=NOW(),staff_accepted_at=NULL
+        cur.execute("""UPDATE verifyd_safety_training_members SET role=%s,verified_by=%s,verified_at=NOW(),staff_accepted_at=NULL,response_accepted_at=NULL
            WHERE school_id=%s AND identity_id=%s""",
            (payload.role,str(actor["id"]),school_id,member_id))
         # Old role-bound school/guardian acknowledgments and links no longer
