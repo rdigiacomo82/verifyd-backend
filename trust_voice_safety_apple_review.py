@@ -114,8 +114,7 @@ def verify_scope(payload):
         raise HTTPException(401, detail="review_session_expired")
     return payload
 
-@router.post("/reviewer-login")
-def login(payload: Login):
+def authenticated_principal(payload: Login):
     if not enabled():
         raise HTTPException(404, detail="not_found")
     identity_id, school, spec = config()
@@ -129,6 +128,20 @@ def login(payload: Login):
     identity = eligible(identity_id, school)
     if not identity:
         raise HTTPException(403, detail="review_account_unavailable")
+    return identity_id, school
+
+
+@router.post("/classroom-reviewer-login")
+def classroom_login(payload: Login):
+    """Open a device-local synthetic classroom. Never issue a Trust Voice token."""
+    authenticated_principal(payload)
+    return {"scope": "classroom_sample", "expires_in_seconds": TTL,
+            "session_id": secrets.token_hex(16)}
+
+
+@router.post("/reviewer-login")
+def login(payload: Login):
+    identity_id, school = authenticated_principal(payload)
     from trust_voice_signaling import _sign
     now = int(time.time())
     token = _sign({"purpose": PURPOSE, "identity_id": identity_id,
