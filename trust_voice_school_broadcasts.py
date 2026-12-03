@@ -89,7 +89,9 @@ def schema():
                 ADD COLUMN IF NOT EXISTS grade_label TEXT,
                 ADD COLUMN IF NOT EXISTS class_label TEXT,
                 ADD COLUMN IF NOT EXISTS parent_alert_id TEXT REFERENCES verifyd_safety_broadcasts(alert_id),
-                ADD COLUMN IF NOT EXISTS backup_escalated_at TIMESTAMPTZ""")
+                ADD COLUMN IF NOT EXISTS backup_escalated_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS coordinator_id TEXT REFERENCES verifyd_identities(id),
+                ADD COLUMN IF NOT EXISTS coordinator_accepted_at TIMESTAMPTZ""")
             cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS safety_broadcast_one_all_clear
                 ON verifyd_safety_broadcasts(parent_alert_id) WHERE parent_alert_id IS NOT NULL""")
             cur.execute("""ALTER TABLE verifyd_safety_broadcast_recipients
@@ -238,13 +240,21 @@ def classrooms(cur,school_id):
 
 # Existing configured administrator policies continue to work until explicitly
 # replaced by a broadcast-only policy. Never write the legacy student-report gate.
-BROADCAST_POLICY_SQL="""(SELECT p.school_id,p.enabled,p.delay_seconds,p.responder_ids AS backup_responder_ids
+BROADCAST_POLICY_SQL="""(SELECT p.school_id,p.enabled,p.delay_seconds,p.responder_ids AS backup_responder_ids,TRUE AS requires_coordinator
             FROM verifyd_safety_broadcast_response_policies p
             UNION ALL SELECT p.school_id,p.enabled,LEAST(p.delay_seconds,300),
                 ARRAY(SELECT t.responder_id FROM verifyd_safety_school_response_team t
-                    WHERE t.school_id=p.school_id AND t.responder_id=ANY(p.backup_responder_ids))
+                    WHERE t.school_id=p.school_id AND t.responder_id=ANY(p.backup_responder_ids)),FALSE
             FROM verifyd_safety_incident_escalation_policies p
             WHERE NOT EXISTS(SELECT 1 FROM verifyd_safety_broadcast_response_policies n WHERE n.school_id=p.school_id))"""
+VALID_COORDINATOR_SQL="""EXISTS(SELECT 1 FROM verifyd_safety_training_members cm
+        JOIN verifyd_identities ci ON ci.id=cm.identity_id AND ci.status='active'
+        WHERE cm.school_id=a.school_id AND cm.identity_id=a.coordinator_id AND
+        (cm.role='principal' OR (cm.role='responder' AND ci.email_verified AND
+        (cm.response_accepted_at IS NOT NULL OR EXISTS(SELECT 1 FROM verifyd_safety_school_admin_delegations cd
+          WHERE cd.school_id=cm.school_id AND cd.identity_id=cm.identity_id
+          AND cd.accepted_at IS NOT NULL AND cd.revoked_at IS NULL)))))"""
+
 def backup_settings(cur,school_id):
     cur.execute("""SELECT p.enabled,LEAST(p.delay_seconds,300) AS delay_seconds,
         cardinality(p.backup_responder_ids) AS selected_count,
@@ -334,6 +344,13 @@ def read_for(school_id,aid):
         readiness=readiness_details(cur,school_id,kind,authorized)
         cur.execute("""SELECT a.alert_id,a.category,a.audience,a.instructions,a.created_at,a.closed_at,
             a.grade_label,a.class_label,a.parent_alert_id,a.backup_escalated_at,
+            CASE WHEN %s IN ('admin','response') AND """+VALID_COORDINATOR_SQL+"""
+                THEN a.coordinator_id END AS coordinator_id,
+            CASE WHEN %s IN ('admin','response') AND """+VALID_COORDINATOR_SQL+"""
+                THEN (SELECT ci.handle FROM verifyd_identities ci WHERE ci.id=a.coordinator_id) END AS coordinator_handle,
+            CASE WHEN %s IN ('admin','response') AND """+VALID_COORDINATOR_SQL+"""
+                THEN a.coordinator_accepted_at END AS coordinator_accepted_at,
+            (a.coordinator_id=%s AND """+VALID_COORDINATOR_SQL+""") AS my_coordination,
             a.sender_id=%s AS my_alert, CASE WHEN a.sender_id=%s THEN a.client_id ELSE NULL END AS client_id,
             i.handle AS sender_handle,r.acknowledged_at AS my_acknowledged_at,
             (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL AND r.role_kind=%s) AS assigned_to_me,
@@ -344,7 +361,7 @@ def read_for(school_id,aid):
                 (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL AND r.role_kind=%s))
               AND (a.closed_at IS NULL OR a.closed_at>NOW()-INTERVAL '24 hours')
             ORDER BY (a.closed_at IS NULL) DESC,a.created_at DESC LIMIT 50""",
-            (aid,aid,kind,aid,school_id,kind,aid,kind))
+            (kind,kind,kind,aid,aid,aid,kind,aid,school_id,kind,aid,kind))
         alerts=[dict(x) for x in cur.fetchall()]
         for a in alerts:
             if kind in COMMAND_ROLES or (kind=="staff" and a["my_alert"]):
@@ -465,6 +482,40 @@ def reply_for(school_id,aid,alert,payload):
 def reply(school_id:str,alert:str,payload:Reply,authorization:Optional[str]=Header(default=None)):
     return reply_for(school_id,str(_actor(authorization)["id"]),alert,payload)
 
+@router.post("/schools/{school_id}/broadcasts/{alert}/coordination")
+def coordinate(school_id:str,alert:str,payload:Confirm,authorization:Optional[str]=Header(default=None)):
+    aid=str(_actor(authorization)["id"]);schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        kind,_=role(cur,school_id,aid)
+        if kind not in COMMAND_ROLES:fail(403,"broadcast_command_required")
+        if not gate(cur,school_id) or not extensions_enabled():fail(409,"broadcast_school_not_ready")
+        cur.execute("""SELECT a.coordinator_id,a.closed_at,a.category,
+            """+VALID_COORDINATOR_SQL+""" AS coordinator_valid FROM verifyd_safety_broadcasts a
+            WHERE a.school_id=%s AND a.alert_id=%s FOR UPDATE OF a""",(school_id,alert))
+        row=cur.fetchone()
+        if not row or row["closed_at"] or row["category"]=="all_clear":fail(409,"broadcast_not_active")
+        if row["coordinator_valid"] and row["coordinator_id"]!=aid:fail(409,"broadcast_coordinator_already_assigned")
+        if not row["coordinator_valid"]:
+            cur.execute("""UPDATE verifyd_safety_broadcasts SET coordinator_id=%s,coordinator_accepted_at=NOW()
+                WHERE school_id=%s AND alert_id=%s""",(aid,school_id,alert))
+            _audit(cur,school_id,aid,"broadcast_response_responsibility_accepted",alert)
+    return {"ok":True,"coordination_accepted":True}
+
+@router.post("/schools/{school_id}/broadcasts/{alert}/coordination/release")
+def release_coordination(school_id:str,alert:str,payload:Confirm,authorization:Optional[str]=Header(default=None)):
+    aid=str(_actor(authorization)["id"]);schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        kind,_=role(cur,school_id,aid)
+        if kind not in COMMAND_ROLES:fail(403,"broadcast_command_required")
+        cur.execute("""UPDATE verifyd_safety_broadcasts SET coordinator_id=NULL,coordinator_accepted_at=NULL
+            WHERE school_id=%s AND alert_id=%s AND coordinator_id=%s AND closed_at IS NULL
+            AND category<>'all_clear' RETURNING alert_id""",(school_id,alert,aid))
+        if not cur.fetchone():fail(409,"broadcast_not_my_active_coordination")
+        _audit(cur,school_id,aid,"broadcast_response_responsibility_released",alert)
+    return {"ok":True,"coordination_released":True}
+
 @router.post("/schools/{school_id}/broadcasts/{alert}/close")
 def close(school_id:str,alert:str,payload:Confirm,authorization:Optional[str]=Header(default=None)):
     aid=str(_actor(authorization)["id"]);schema()
@@ -568,15 +619,19 @@ def _deliver(job):
                 return 0
             cur.execute("""SELECT 1 FROM verifyd_safety_broadcasts a JOIN verifyd_safety_broadcast_recipients r ON r.alert_id=a.alert_id
                 WHERE a.alert_id=%s AND r.recipient_id=%s AND a.closed_at IS NULL
-                AND a.created_at>NOW()-INTERVAL '10 minutes' AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL""",
-                (job["alert_id"],job["recipient_id"]))
+                AND a.created_at>NOW()-INTERVAL '10 minutes' AND (%s OR r.acknowledged_at IS NULL) AND r.revoked_at IS NULL""",
+                (job["alert_id"],job["recipient_id"],bool(job.get("backup"))))
             if not cur.fetchone():return 0
             if job.get("backup"):
                 if not extensions_enabled():return 0
                 cur.execute("""SELECT 1 FROM """+BROADCAST_POLICY_SQL+""" p
+                    JOIN verifyd_safety_broadcasts a ON a.school_id=p.school_id
                     WHERE %s=ANY(p.backup_responder_ids) AND p.school_id=%s AND p.enabled
-                    AND NOT EXISTS(SELECT 1 FROM verifyd_safety_broadcast_recipients r
-                        WHERE r.alert_id=%s AND r.role_kind IN ('admin','response') AND r.revoked_at IS NULL AND r.acknowledged_at IS NOT NULL)""",
+                    AND a.alert_id=%s AND
+                    ((p.requires_coordinator AND NOT """+VALID_COORDINATOR_SQL+""")
+                    OR (NOT p.requires_coordinator AND NOT EXISTS(SELECT 1 FROM verifyd_safety_broadcast_recipients r
+                        WHERE r.alert_id=a.alert_id AND r.role_kind IN ('admin','response','staff')
+                        AND r.revoked_at IS NULL AND r.acknowledged_at IS NOT NULL)))""",
                     (job["recipient_id"],job["school_id"],job["alert_id"]))
                 if not cur.fetchone() or recipient not in COMMAND_ROLES:return 0
         # Existing high-urgency notification type; details fetched only after authentication.
@@ -585,7 +640,7 @@ def _deliver(job):
                 "VeriFYD Safety — designated backup response required" if job.get("backup") else
                 "VeriFYD Safety — school emergency broadcast"),
             body=("Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
-                "No staff acknowledgment recorded. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
+                "Designated backup response requested. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
                 "Open VeriFYD Safety for school emergency instructions and acknowledge."),
             url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
             data={"safety_notice":"all_clear" if job["category"]=="all_clear" else "backup" if job.get("backup") else "broadcast"},ttl=120)
@@ -612,9 +667,10 @@ def queue_backups(cur,alert_id=None):
           AND a.created_at>NOW()-INTERVAL '10 minutes'
           AND a.created_at<=NOW()-LEAST(p.delay_seconds,300)*INTERVAL '1 second'
           AND (%s::text IS NULL OR a.alert_id=%s)
-          AND NOT EXISTS(SELECT 1 FROM verifyd_safety_broadcast_recipients r
-            WHERE r.alert_id=a.alert_id AND r.role_kind IN ('admin','response','staff')
-            AND r.revoked_at IS NULL AND r.acknowledged_at IS NOT NULL)
+          AND ((p.requires_coordinator AND NOT """+VALID_COORDINATOR_SQL+""")
+            OR (NOT p.requires_coordinator AND NOT EXISTS(SELECT 1 FROM verifyd_safety_broadcast_recipients r
+                WHERE r.alert_id=a.alert_id AND r.role_kind IN ('admin','response','staff')
+                AND r.revoked_at IS NULL AND r.acknowledged_at IS NOT NULL)))
         ORDER BY a.created_at LIMIT 20 FOR UPDATE OF a SKIP LOCKED""",(alert_id,alert_id))
     for item in cur.fetchall():
         if not gate(cur,item["school_id"]):continue
@@ -626,7 +682,7 @@ def queue_backups(cur,alert_id=None):
             WHERE p.school_id=%s AND p.enabled AND r.alert_id=%s AND r.recipient_id=m.identity_id
                 AND (m.response_accepted_at IS NOT NULL OR EXISTS(SELECT 1 FROM verifyd_safety_school_admin_delegations d
                     WHERE d.school_id=m.school_id AND d.identity_id=m.identity_id AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL))
-                AND r.role_kind IN ('admin','response') AND r.revoked_at IS NULL AND r.acknowledged_at IS NULL AND r.backup_queued_at IS NULL""",
+                AND r.role_kind IN ('admin','response') AND r.revoked_at IS NULL AND (p.requires_coordinator OR r.acknowledged_at IS NULL) AND r.backup_queued_at IS NULL""",
             (item["school_id"],item["alert_id"]))
         if cur.rowcount:
             cur.execute("UPDATE verifyd_safety_broadcasts SET backup_escalated_at=NOW() WHERE alert_id=%s",(item["alert_id"],))
@@ -644,7 +700,7 @@ def dispatch_pending(alert_id=None,limit=100):
                 JOIN verifyd_safety_broadcasts a ON a.alert_id=r.alert_id
                 WHERE a.closed_at IS NULL AND a.created_at>NOW()-INTERVAL '10 minutes'
                   AND r.backup_queued_at IS NOT NULL AND r.backup_claimed_at IS NULL
-                  AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL
+                  AND r.revoked_at IS NULL
                   AND (%s::text IS NULL OR a.alert_id=%s)
                 ORDER BY r.backup_queued_at LIMIT 20 FOR UPDATE OF r SKIP LOCKED
             ) UPDATE verifyd_safety_broadcast_recipients r SET backup_claimed_at=NOW(),
