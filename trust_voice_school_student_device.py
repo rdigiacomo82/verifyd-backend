@@ -42,7 +42,10 @@ def _persistent_student_sessions_enabled():
 
 
 def _remember_student_device(requested):
-    return bool(requested and _persistent_student_sessions_enabled())
+    # Backward-compatible request field: normal Safety sign-ins are persistent
+    # whenever the feature is enabled, even from older clients sending false.
+    # Explicit server rollback remains available; previously trusted sessions survive.
+    return _persistent_student_sessions_enabled()
 
 CODE_MINUTES = 10
 
@@ -168,7 +171,7 @@ class IssueCode(BaseModel):
 class ActivateCode(BaseModel):
     student_handle: str = Field(min_length=3, max_length=40)
     code: str = Field(min_length=16, max_length=24)
-    remember_device: bool = False
+    remember_device: bool = True
 
 
 class StudentAcknowledgment(BaseModel):
