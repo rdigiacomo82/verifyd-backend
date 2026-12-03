@@ -102,7 +102,7 @@ class EmailRequest(BaseModel):
 
 class EmailVerify(EmailRequest):
     code: str = Field(pattern=r"^[0-9]{8}$")
-    remember_device: bool = False
+    remember_device: bool = True
 
 
 class RevokeEmail(BaseModel):
