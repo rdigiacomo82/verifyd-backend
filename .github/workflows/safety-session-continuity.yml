@@ -1,0 +1,16 @@
+name: Safety session continuity
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  safety-session-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Isolated PostgreSQL session and closure regression
+        run: docker build --file ops/safety-session-validation/Dockerfile --tag verifyd-safety-session-test .
