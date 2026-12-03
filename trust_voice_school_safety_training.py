@@ -82,7 +82,8 @@ def _schema():
                 PRIMARY KEY (school_id,identity_id)
             )""")
             cur.execute("""ALTER TABLE verifyd_safety_training_members
-                ADD COLUMN IF NOT EXISTS staff_accepted_at TIMESTAMPTZ""")
+                ADD COLUMN IF NOT EXISTS staff_accepted_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS response_accepted_at TIMESTAMPTZ""")
             cur.execute("CREATE INDEX IF NOT EXISTS safety_training_member_identity ON verifyd_safety_training_members(identity_id,school_id)")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_guardians (
                 school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
