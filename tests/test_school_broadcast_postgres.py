@@ -54,7 +54,7 @@ class Integration(unittest.TestCase):
         p=patch.dict(os.environ,{"VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED":"true"});p.start();self.addCleanup(p.stop)
         with db() as conn:
             c=conn.cursor()
-            c.execute("""CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,status TEXT NOT NULL,email_verified BOOLEAN NOT NULL,handle TEXT NOT NULL);
+            c.execute("""CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,status TEXT NOT NULL,email_verified BOOLEAN NOT NULL,handle TEXT NOT NULL,display_name TEXT);
                 CREATE TABLE verifyd_safety_training_schools(school_id TEXT PRIMARY KEY);
                 CREATE TABLE verifyd_safety_training_members(school_id TEXT,identity_id TEXT,role TEXT,staff_accepted_at TIMESTAMPTZ,PRIMARY KEY(school_id,identity_id));
                 CREATE TABLE verifyd_safety_school_admin_delegations(school_id TEXT,identity_id TEXT,accepted_at TIMESTAMPTZ,revoked_at TIMESTAMPTZ);
@@ -177,6 +177,31 @@ class Integration(unittest.TestCase):
             self.rows("UPDATE verifyd_safety_broadcasts SET created_at=NOW()-INTERVAL '130 seconds'")
             m.dispatch_pending(alert)
             self.assertEqual(self.rows("SELECT count(*) AS n FROM verifyd_safety_broadcast_recipients WHERE backup_queued_at IS NOT NULL")[0]['n'],0)
+
+    def test_response_coordination_escalates_after_receipt_and_stops_when_claimed(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_BROADCAST_EXTENSIONS_ENABLED":"true"}):
+            self.rows("UPDATE verifyd_safety_training_members SET response_accepted_at=NOW() WHERE school_id='a' AND identity_id='t2'")
+            self.authorise()
+            policy=m.BroadcastResponsePolicy(enabled=True,delay_seconds=60,responder_ids=['t2'],independently_verified=True)
+            self.denied(403,m.save_response_team,'a',policy,'t2')
+            self.assertTrue(m.save_response_team('a',policy,'p')['saved'])
+            alert=self.send('p','everyone')['alert_id']
+            m.ack_for('a','t',alert);m.ack_for('a','t2',alert)
+            self.rows("UPDATE verifyd_safety_broadcasts SET created_at=NOW()-INTERVAL '130 seconds' WHERE alert_id=%s",(alert,))
+            m.dispatch_pending(alert)
+            pushes=[x for x in m.notify_identity_push.call_args_list if x.kwargs["data"]["safety_notice"]=="backup"]
+            self.assertEqual([x.args[0] for x in pushes],['t2'])
+            self.assertTrue(self.rows("SELECT backup_provider_accepted_at FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s AND recipient_id='t2'",(alert,))[0]['backup_provider_accepted_at'])
+            next_alert=self.send('p','everyone')['alert_id']
+            self.assertTrue(m.coordinate('a',next_alert,m.Confirm(confirmed=True),'t2')['coordination_accepted'])
+            self.denied(403,m.coordinate,'a',next_alert,m.Confirm(confirmed=True),'t')
+            self.denied(409,m.coordinate,'a',next_alert,m.Confirm(confirmed=True),'a1')
+            self.denied(403,m.read_for,'b','t2')
+            self.rows("UPDATE verifyd_safety_broadcasts SET created_at=NOW()-INTERVAL '130 seconds' WHERE alert_id=%s",(next_alert,))
+            m.notify_identity_push.reset_mock();m.dispatch_pending(next_alert)
+            self.assertFalse(any(x.kwargs["data"]["safety_notice"]=="backup" for x in m.notify_identity_push.call_args_list))
+            self.assertTrue(m.release_coordination('a',next_alert,m.Confirm(confirmed=True),'t2')['coordination_released'])
+            self.assertTrue(m.coordinate('a',next_alert,m.Confirm(confirmed=True),'p')['coordination_accepted'])
 
     def test_supervised_student_and_guardian_receive_without_adult_privileges(self):
         self.authorise()

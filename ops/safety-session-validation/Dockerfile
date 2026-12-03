@@ -21,6 +21,7 @@ RUN set -eux; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python -m unittest discover -s tests -p test_school_trusted_sessions.py -v; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python ops/safety_trusted_session_smoke.py; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python ops/safety_student_otp_smoke.py; \
+    env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python ops/safety_response_team_smoke.py; \
     printf '%s\n' '{"ok":true,"scope":"Safety student and adult session continuity plus closure regressions on disposable PostgreSQL","production_connected":false}' > /checks/result.json
 FROM python:3.11-slim-bookworm
 WORKDIR /app
