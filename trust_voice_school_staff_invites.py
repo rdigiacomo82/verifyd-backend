@@ -57,7 +57,17 @@ def _schema():
             )""")
             conn.cursor().execute("""ALTER TABLE verifyd_safety_staff_invites
                 ADD COLUMN IF NOT EXISTS access_kind TEXT NOT NULL DEFAULT 'administrator'
-                CHECK (access_kind IN ('administrator','staff'))""")
+                CHECK (access_kind IN ('administrator','staff','response'))""")
+            conn.cursor().execute("SELECT pg_advisory_xact_lock(hashtext('safety_staff_invite_role_schema'))")
+            conn.cursor().execute("""DO $ BEGIN
+                IF EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid='verifyd_safety_staff_invites'::regclass
+                    AND conname='verifyd_safety_staff_invites_access_kind_check'
+                    AND pg_get_constraintdef(oid) NOT LIKE '%response%') THEN
+                    ALTER TABLE verifyd_safety_staff_invites DROP CONSTRAINT verifyd_safety_staff_invites_access_kind_check;
+                    ALTER TABLE verifyd_safety_staff_invites ADD CONSTRAINT verifyd_safety_staff_invites_access_kind_check
+                        CHECK (access_kind IN ('administrator','staff','response'));
+                END IF; END $""")
             conn.cursor().execute("""CREATE UNIQUE INDEX IF NOT EXISTS safety_staff_email_pending_unique
                 ON verifyd_safety_staff_invites(school_id,lower(staff_email))
                 WHERE accepted_at IS NULL AND revoked_at IS NULL""")
@@ -110,7 +120,7 @@ class StaffInvite(BaseModel):
     official_email:str=Field(min_length=5,max_length=254)
     position:str=Field(min_length=3,max_length=100)
     principal_verified_employment_and_authority:Literal[True]
-    access_kind:Literal["administrator","staff"]="administrator"
+    access_kind:Literal["administrator","staff","response"]="administrator"
 
 
 class StaffInviteCode(BaseModel):
@@ -145,13 +155,13 @@ def list_staff_invites(school_id:str,authorization:Optional[str]=Header(default=
             FROM verifyd_safety_staff_invites WHERE school_id=%s
             ORDER BY created_at DESC LIMIT 60""",(school_id,))
         rows=[dict(x) for x in cur.fetchall()]
-        cur.execute("""SELECT m.identity_id,i.handle,i.display_name,m.staff_accepted_at
+        cur.execute("""SELECT m.identity_id,i.handle,i.display_name,m.staff_accepted_at,m.response_accepted_at
             FROM verifyd_safety_training_members m JOIN verifyd_identities i ON i.id=m.identity_id
-            WHERE m.school_id=%s AND m.role='responder' AND m.staff_accepted_at IS NOT NULL
+            WHERE m.school_id=%s AND m.role='responder' AND (m.staff_accepted_at IS NOT NULL OR m.response_accepted_at IS NOT NULL)
               AND i.status='active' AND i.email_verified=TRUE ORDER BY i.handle""",(school_id,))
         staff=[dict(x) for x in cur.fetchall()]
     return {"ok":True,"invitations":rows,"staff":staff,
-            "supported_access_kinds":["administrator","staff"],
+            "supported_access_kinds":["administrator","staff","response"],"max_response_team_members":25,
             "real_account_created_before_acceptance":False}
 
 
@@ -188,22 +198,31 @@ def create_staff_invite(school_id:str,payload:StaffInvite,
         pending=int(cur.fetchone()["n"])
         if payload.access_kind=="administrator" and assigned+pending>=10:
             raise HTTPException(409,detail={"error":"school_admin_limit_reached"})
+        if payload.access_kind=="response":
+            cur.execute("""SELECT
+                (SELECT count(*) FROM verifyd_safety_training_members
+                    WHERE school_id=%s AND role='responder' AND response_accepted_at IS NOT NULL)
+                +(SELECT count(*) FROM verifyd_safety_staff_invites
+                    WHERE school_id=%s AND access_kind='response' AND accepted_at IS NULL
+                    AND revoked_at IS NULL AND expires_at>NOW()) AS n""",(school_id,school_id))
+            if int(cur.fetchone()["n"])>=25:
+                raise HTTPException(409,detail={"error":"school_response_team_limit_reached"})
         cur.execute("""SELECT 1 FROM verifyd_safety_staff_invites
             WHERE school_id=%s AND lower(staff_email)=%s
               AND accepted_at IS NULL AND revoked_at IS NULL""",(school_id,email))
         if cur.fetchone():
             raise HTTPException(409,detail={"error":"staff_email_already_invited"})
-        cur.execute("""SELECT m.role,d.identity_id,m.staff_accepted_at FROM verifyd_identities i
+        cur.execute("""SELECT m.role,d.identity_id,m.staff_accepted_at,m.response_accepted_at FROM verifyd_identities i
             LEFT JOIN verifyd_safety_training_members m
              ON m.school_id=%s AND m.identity_id=i.id
             LEFT JOIN verifyd_safety_school_admin_delegations d
              ON d.school_id=%s AND d.identity_id=i.id AND d.revoked_at IS NULL
             WHERE i.email_lower=%s""",(school_id,school_id,email))
         membership=cur.fetchone()
-        if membership and (membership["role"] in ("student","guardian","principal") or membership["identity_id"] or (payload.access_kind=="staff" and membership["staff_accepted_at"])):
+        if membership and (membership["role"] in ("student","guardian","principal") or membership["identity_id"] or (payload.access_kind=="staff" and (membership["staff_accepted_at"] or membership["response_accepted_at"])) or (payload.access_kind=="response" and membership["response_accepted_at"])):
             raise HTTPException(409,detail={"error":"staff_email_is_existing_student_guardian_or_admin"})
         for _ in range(20):
-            candidate=prefix+("_ADM" if payload.access_kind=="administrator" else "_STF")+secrets.token_hex(3).upper()
+            candidate=prefix+({"administrator":"_ADM","staff":"_STF","response":"_ERT"}[payload.access_kind])+secrets.token_hex(3).upper()
             if len(candidate)>24:continue
             cur.execute("""SELECT 1 FROM verifyd_identities WHERE handle_lower=%s
                 UNION SELECT 1 FROM verifyd_safety_staff_invites
@@ -304,6 +323,15 @@ def staff_accept_invitation(payload:StaffAccept):
             WHERE school_id=%s AND revoked_at IS NULL""",(school_id,))
         if int(cur.fetchone()["n"])>=10 and invite["access_kind"]=="administrator":
             raise HTTPException(409,detail={"error":"school_admin_limit_reached"})
+        if invite["access_kind"]=="response":
+            cur.execute("""SELECT count(*) AS n FROM verifyd_safety_training_members
+                WHERE school_id=%s AND role='responder' AND response_accepted_at IS NOT NULL""",(school_id,))
+            if int(cur.fetchone()["n"])>=25:
+                raise HTTPException(409,detail={"error":"school_response_team_limit_reached"})
+            cur.execute("""SELECT 1 FROM verifyd_safety_training_members
+                WHERE school_id=%s AND identity_id=%s AND response_accepted_at IS NOT NULL""",(school_id,identity_id))
+            if cur.fetchone():
+                raise HTTPException(409,detail={"error":"already_school_response_team_member"})
         if not existing:
             cur.execute("""SELECT 1 FROM verifyd_identities WHERE handle_lower=%s""",
                         (handle.lower(),))
@@ -329,6 +357,9 @@ def staff_accept_invitation(payload:StaffAccept):
                     approved_by=EXCLUDED.approved_by,approved_at=NOW(),
                     accepted_at=NOW(),revoked_at=NULL""",
                 (school_id,identity_id,invite["invited_by"]))
+        elif invite["access_kind"]=="response":
+            cur.execute("""UPDATE verifyd_safety_training_members SET response_accepted_at=NOW()
+                WHERE school_id=%s AND identity_id=%s AND role='responder'""",(school_id,identity_id))
         else:
             cur.execute("""UPDATE verifyd_safety_training_members SET staff_accepted_at=NOW()
                 WHERE school_id=%s AND identity_id=%s AND role='responder'""",(school_id,identity_id))
@@ -337,7 +368,7 @@ def staff_accept_invitation(payload:StaffAccept):
            WHERE invite_id=%s""",(identity_id,invite["invite_id"]))
         _audit(cur,school_id,identity_id,"staff_verified_email_and_accepted_role",
                invite["invite_id"])
-    return {"ok":True,"status":"active_school_administrator" if invite["access_kind"]=="administrator" else "active_school_staff",
+    return {"ok":True,"status":{"administrator":"active_school_administrator","staff":"active_school_staff","response":"active_school_response_team"}[invite["access_kind"]],
             "access_kind":invite["access_kind"],
             "handle":"@"+handle,"school_only":True,
             "account_created":existing is None,
@@ -375,3 +406,20 @@ def revoke_school_staff(school_id:str,identity_id:str,authorization:Optional[str
             raise HTTPException(404,detail={"error":"active_school_staff_not_found"})
         _audit(cur,school_id,str(actor["id"]),"principal_revoked_school_staff",identity_id)
     return {"ok":True,"staff_access_revoked":True,"administrator_delegation_unchanged":True}
+
+
+@router.post("/schools/{school_id}/response-members/{identity_id}/revoke")
+def revoke_response_member(school_id:str,identity_id:str,authorization:Optional[str]=Header(default=None)):
+    actor=_actor(authorization);_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        if _school_admin(cur,school_id,str(actor["id"]))!="principal":
+            raise HTTPException(403,detail={"error":"principal_required"})
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("safety_staff_registration:"+school_id,))
+        cur.execute("""UPDATE verifyd_safety_training_members SET response_accepted_at=NULL
+            WHERE school_id=%s AND identity_id=%s AND role='responder'
+            AND response_accepted_at IS NOT NULL RETURNING identity_id""",(school_id,identity_id))
+        if not cur.fetchone():
+            raise HTTPException(404,detail={"error":"active_school_response_member_not_found"})
+        _audit(cur,school_id,str(actor["id"]),"principal_revoked_emergency_response_role",identity_id)
+    return {"ok":True,"response_access_revoked":True,"administrator_delegation_unchanged":True}
