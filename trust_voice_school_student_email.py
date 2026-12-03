@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html
+import logging
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -31,8 +32,9 @@ router = APIRouter(prefix="/trust-voice/school-safety/student-devices/email",
 _GENERIC = {"ok": True, "test_only": True,
             "message": "If this is a verified school-approved student email, a sign-in code may be sent.",
             "no_account_information_disclosed": True}
-_MAX_DAILY = 5
+_MAX_DAILY = 15
 _COOLDOWN_SECONDS = 120
+log = logging.getLogger("verifyd.safety.student_email")
 
 
 def _enabled():
@@ -74,6 +76,15 @@ def _schema():
             window_start TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             window_count INTEGER NOT NULL DEFAULT 1,
             used_at TIMESTAMPTZ
+        )""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_student_otp_quota (
+            school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
+            student_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+            window_start TIMESTAMPTZ NOT NULL,
+            window_count INTEGER NOT NULL CHECK (window_count>=0),
+            last_sent_at TIMESTAMPTZ,
+            last_reset_at TIMESTAMPTZ,
+            PRIMARY KEY(school_id,student_id)
         )""")
 
 
@@ -175,59 +186,110 @@ def _send_code(email: str, code: str) -> bool:
         return False
 
 
+def _quota_lock(cur, school_id, student_id):
+    # Seed once from the legacy challenge counters; switching email addresses
+    # cannot create a new allowance. Concurrent first requests serialize on the
+    # unique quota row. No existing verification challenge or session is changed.
+    cur.execute("""INSERT INTO verifyd_safety_student_otp_quota
+        (school_id,student_id,window_start,window_count,last_sent_at)
+        SELECT %s,%s,
+          COALESCE(MIN(window_start) FILTER (WHERE window_start>NOW()-INTERVAL '1 day'),NOW()),
+          COALESCE(SUM(window_count) FILTER (WHERE window_start>NOW()-INTERVAL '1 day'),0),
+          MAX(sent_at)
+        FROM verifyd_safety_student_email_challenges
+        WHERE school_id=%s AND student_id=%s
+        ON CONFLICT(school_id,student_id) DO NOTHING""",
+        (school_id,student_id,school_id,student_id))
+    cur.execute("""SELECT window_start,window_count,last_sent_at,last_reset_at
+        FROM verifyd_safety_student_otp_quota
+        WHERE school_id=%s AND student_id=%s FOR UPDATE""",(school_id,student_id))
+    return cur.fetchone()
+
+
 @router.post("/request", status_code=202)
 def request_email_code(payload: EmailRequest):
     _enabled()
     _schema()
     email = payload.email
     email_hash = _digest(email)
-    code = secrets.randbelow(100000000)
-    code_str = f"{code:08d}"
+    code_str = f"{secrets.randbelow(100000000):08d}"
     salt = secrets.token_hex(16)
     send = False
+    outcome = "ineligible_or_unmatched"
     with get_db() as conn:
         cur = conn.cursor()
         child = _candidate(cur, email)
         if child is not None:
-            cur.execute("""SELECT sent_at,window_start,window_count
-                FROM verifyd_safety_student_email_challenges
-                WHERE email_hash=%s FOR UPDATE""", (email_hash,))
-            previous = cur.fetchone()
-            now = datetime.now(timezone.utc)
-            if previous:
-                recent = (now - previous["sent_at"]).total_seconds() < _COOLDOWN_SECONDS
-                same_window = now - previous["window_start"] < timedelta(days=1)
-                count = previous["window_count"] if same_window else 0
+            sid,student_id=child["school_id"],child["student_id"]
+            quota=_quota_lock(cur,sid,student_id)
+            # Also retain the mailbox cooldown if a school changes its assignment.
+            cur.execute("""SELECT sent_at FROM verifyd_safety_student_email_challenges
+                WHERE email_hash=%s FOR UPDATE""",(email_hash,))
+            previous=cur.fetchone()
+            now=datetime.now(timezone.utc)
+            same_window=now-quota["window_start"]<timedelta(days=1)
+            count=quota["window_count"] if same_window else 0
+            recent=any(t and (now-t).total_seconds()<_COOLDOWN_SECONDS
+                for t in (quota["last_sent_at"],previous["sent_at"] if previous else None))
+            if recent:
+                outcome="cooldown"
+            elif count>=_MAX_DAILY:
+                outcome="quota_exhausted"
             else:
-                recent, same_window, count = False, False, 0
-            if not recent and count < _MAX_DAILY:
+                cur.execute("""UPDATE verifyd_safety_student_otp_quota
+                    SET window_start=%s,window_count=%s,last_sent_at=%s
+                    WHERE school_id=%s AND student_id=%s""",
+                    (quota["window_start"] if same_window else now,count+1,now,sid,student_id))
                 cur.execute("""INSERT INTO verifyd_safety_student_email_challenges
                     (email_hash,school_id,student_id,salt,code_hash,expires_at,
                      window_start,window_count)
-                    VALUES(%s,%s,%s,%s,%s,NOW()+INTERVAL '10 minutes',NOW(),1)
+                    VALUES(%s,%s,%s,%s,%s,NOW()+INTERVAL '10 minutes',%s,%s)
                     ON CONFLICT(email_hash) DO UPDATE SET
                        school_id=EXCLUDED.school_id,student_id=EXCLUDED.student_id,
                        salt=EXCLUDED.salt,code_hash=EXCLUDED.code_hash,
                        sent_at=NOW(),expires_at=EXCLUDED.expires_at,
                        attempts=0,used_at=NULL,
-                       window_start=CASE WHEN
-                           verifyd_safety_student_email_challenges.window_start
-                                < NOW()-INTERVAL '1 day'
-                           THEN NOW() ELSE verifyd_safety_student_email_challenges.window_start END,
-                       window_count=CASE WHEN
-                           verifyd_safety_student_email_challenges.window_start
-                                < NOW()-INTERVAL '1 day'
-                           THEN 1 ELSE verifyd_safety_student_email_challenges.window_count+1 END""",
-                    (email_hash,child["school_id"],child["student_id"],salt,
-                     _hash_code(salt,code_str)))
-                send = True
-    if send and not _send_code(email,code_str):
-        # A delivery failure must not leave a redeemable code in the database.
-        with get_db() as conn:
-            conn.cursor().execute("""UPDATE verifyd_safety_student_email_challenges
-                SET used_at=NOW() WHERE email_hash=%s AND code_hash=%s AND used_at IS NULL""",
-                (email_hash,_hash_code(salt,code_str)))
+                       window_start=EXCLUDED.window_start,window_count=EXCLUDED.window_count""",
+                    (email_hash,sid,student_id,salt,_hash_code(salt,code_str),
+                     quota["window_start"] if same_window else now,count+1))
+                send=True
+    if send:
+        if _send_code(email,code_str):
+            outcome="provider_accepted"
+        else:
+            outcome="provider_failed_or_unconfigured"
+            # Failed sends consume the request allowance but cannot be redeemed.
+            with get_db() as conn:
+                conn.cursor().execute("""UPDATE verifyd_safety_student_email_challenges
+                    SET used_at=NOW() WHERE email_hash=%s AND code_hash=%s AND used_at IS NULL""",
+                    (email_hash,_hash_code(salt,code_str)))
+    # Fixed outcome vocabulary only: no email, handle, hash, code, token or exception body.
+    log.info("student_otp_request outcome=%s",outcome)
     return dict(_GENERIC)
+
+
+@router.post("/schools/{school_id}/reset-otp-quota")
+def reset_otp_quota(school_id:str,payload:RevokeEmail,authorization:Optional[str]=Header(default=None)):
+    _enabled()
+    _allow_email_school(school_id)
+    actor=_actor(authorization)
+    _schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        _school_admin(cur,school_id,str(actor["id"]))
+        _supervised(cur,school_id,payload.student_id)
+        quota=_quota_lock(cur,school_id,payload.student_id)
+        now=datetime.now(timezone.utc)
+        if quota["last_reset_at"] and now-quota["last_reset_at"]<timedelta(days=1):
+            raise HTTPException(429,detail={"error":"student_otp_reset_limit","message":"A quota reset is allowed once per student per 24 hours."})
+        # The reset does not change last_sent_at, any code, attempts, or existing sessions.
+        cur.execute("""UPDATE verifyd_safety_student_otp_quota
+            SET window_start=NOW(),window_count=0,last_reset_at=NOW()
+            WHERE school_id=%s AND student_id=%s""",(school_id,payload.student_id))
+        _audit(cur,school_id,str(actor["id"]),"student_otp_quota_reset",payload.student_id)
+    log.info("student_otp_quota_reset outcome=success")
+    return {"ok":True,"test_only":True,"daily_limit":_MAX_DAILY,"cooldown_seconds":_COOLDOWN_SECONDS,
+            "quota_reset":True}
 
 
 @router.post("/verify")
