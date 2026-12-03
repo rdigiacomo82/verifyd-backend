@@ -90,3 +90,36 @@ assert v._verify_token(adult_tokens[principal][1])["identity_id"]==principal
 assert v._verify_token(adult_tokens[admin][1])["identity_id"]==admin
 database.close_db_pool()
 print("PASS: real PostgreSQL student trust, restart persistence, expiry and revocation; persistent guardian and staff/admin credentials")
+
+# Verify actual credential issuance, including older clients sending false.
+# These synthetic fixtures never send email or call production services.
+import trust_voice_school_student_email as e
+os.environ.update(VERIFYD_SAFETY_STUDENT_EMAIL_ENABLED="1",VERIFYD_SAFETY_STUDENT_EMAIL_SCHOOL_IDS=school)
+with patch.object(d,"_actor",return_value={"id":principal}):
+    issued=d.issue_code(school,d.IssueCode(student_id=student),"synthetic")
+activated=d.activate_device(d.ActivateCode(student_handle=student,code=issued["code"],remember_device=False))
+assert activated["persistent"] is True
+assert d._session(activated["session_token"])["persistent"] is True
+assert d.logout_device(activated["session_token"])["revoked"]
+e._schema()
+email="session-persistent@example.invalid"
+salt="synthetic-persistent-salt"
+code="12345678"
+with database.get_db() as conn:
+    conn.cursor().execute("""INSERT INTO verifyd_safety_student_email_challenges
+      (email_hash,school_id,student_id,salt,code_hash,expires_at)
+      VALUES(%s,%s,%s,%s,%s,NOW()+INTERVAL '10 minutes')""",
+      (e._digest(email),school,student,salt,e._hash_code(salt,code)))
+with patch.object(e,"_candidate",return_value={"school_id":school,"student_id":student}):
+    verified=e.verify_email_code(e.EmailVerify(email=email,code=code,remember_device=False))
+assert verified["persistent"] is True
+with database.get_db() as conn:
+    cur=conn.cursor()
+    cur.execute("""SELECT expires_at='infinity'::timestamptz AS persistent,revoked_at
+        FROM verifyd_safety_student_device_sessions WHERE session_hash=%s""",(d._digest(verified["session_token"]),))
+    row=cur.fetchone()
+    assert row["persistent"] and row["revoked_at"] is None
+with database.get_db() as conn:
+    conn.cursor().execute("DELETE FROM verifyd_safety_student_email_challenges WHERE email_hash=%s",(e._digest(email),))
+database.close_db_pool()
+print("PASS: both activation and email verification issue persistent student credentials even for legacy false requests")
