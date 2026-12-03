@@ -41,6 +41,7 @@ def schema():
         if _ready:return
         with get_db() as conn:
             cur=conn.cursor()
+            cur.execute("ALTER TABLE verifyd_safety_training_members ADD COLUMN IF NOT EXISTS response_accepted_at TIMESTAMPTZ")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_broadcast_authorizations(
                 school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id),
                 principal_id TEXT NOT NULL REFERENCES verifyd_identities(id),
