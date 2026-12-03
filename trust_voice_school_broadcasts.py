@@ -61,7 +61,7 @@ def schema():
                 provider_accepted_at TIMESTAMPTZ, acknowledged_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ,
                 PRIMARY KEY(alert_id,recipient_id))""")
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('safety_broadcast_role_schema'))")
-            cur.execute("""DO $ BEGIN
+            cur.execute("""DO $$ BEGIN
                 IF EXISTS (SELECT 1 FROM pg_constraint
                     WHERE conrelid='verifyd_safety_broadcast_recipients'::regclass
                     AND conname='verifyd_safety_broadcast_recipients_role_kind_check'
@@ -69,7 +69,7 @@ def schema():
                     ALTER TABLE verifyd_safety_broadcast_recipients DROP CONSTRAINT verifyd_safety_broadcast_recipients_role_kind_check;
                     ALTER TABLE verifyd_safety_broadcast_recipients ADD CONSTRAINT verifyd_safety_broadcast_recipients_role_kind_check
                         CHECK(role_kind IN ('admin','response','staff','student','guardian'));
-                END IF; END $""")
+                END IF; END $$""")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_broadcast_response_policies(
                 school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id),
                 enabled BOOLEAN NOT NULL, delay_seconds INTEGER NOT NULL CHECK(delay_seconds IN (60,120,300)),
