@@ -58,7 +58,10 @@ class SchoolIncidentAlerts(unittest.TestCase):
 
     def test_durable_reply_idempotency_and_closed_report(self):
         src=inspect.getsource(chat.send_reply)
-        self.assertIn("_family_chat_authorize(cur,report_id,aid)",src)
+        self.assertIn("_lock_family_report(cur,report_id,aid)",src)
+        lock_src=inspect.getsource(chat._lock_family_report)
+        self.assertEqual(lock_src.count("_family_chat_authorize(cur,report_id,actor_id)"),2)
+        self.assertIn("FOR UPDATE",lock_src)
         self.assertIn("incident_closed",src)
         self.assertIn("ON CONFLICT(report_id,sender_id,client_id)",src)
         with self.assertRaises(ValidationError):
@@ -69,7 +72,10 @@ class SchoolIncidentAlerts(unittest.TestCase):
         write_src=inspect.getsource(chat.send_reply)
         dispatch_src=inspect.getsource(chat._dispatch)
         self.assertIn("_family_chat_authorize(cur,report_id,aid)",read_src)
-        self.assertIn("_family_chat_authorize(cur,report_id,aid)",write_src)
+        self.assertIn("_lock_family_report(cur,report_id,aid)",write_src)
+        lock_src=inspect.getsource(chat._lock_family_report)
+        self.assertEqual(lock_src.count("_family_chat_authorize(cur,report_id,actor_id)"),2)
+        self.assertIn("FOR UPDATE",lock_src)
         self.assertIn("_family_chat_authorize(conn.cursor(),report_id,str(job",dispatch_src)
         self.assertIn("school_safety_family_reply_test",dispatch_src)
         self.assertNotIn("notify_identity_push(",write_src)

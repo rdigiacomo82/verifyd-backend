@@ -34,6 +34,16 @@ router = APIRouter(prefix="/trust-voice/school-safety", tags=["TEST Supervised S
 _ready = False
 _lock = threading.Lock()
 SESSION_MINUTES = 45
+
+
+def _persistent_student_sessions_enabled():
+    # Separate release flag: no change to existing sessions unless explicitly enabled.
+    return os.getenv("VERIFYD_SAFETY_PERSISTENT_STUDENT_SESSIONS_ENABLED","0").strip().lower() in ("1","yes","true","on")
+
+
+def _remember_student_device(requested):
+    return bool(requested and _persistent_student_sessions_enabled())
+
 CODE_MINUTES = 10
 
 
@@ -116,7 +126,8 @@ def _session(x_safety_device_session: Optional[str]):
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT school_id,student_id,code_issued_by,expires_at,auth_method,bound_email FROM verifyd_safety_student_device_sessions
+        cur.execute("""SELECT school_id,student_id,code_issued_by,expires_at,auth_method,bound_email,
+          (expires_at='infinity'::timestamptz) AS persistent FROM verifyd_safety_student_device_sessions
           WHERE session_hash=%s AND revoked_at IS NULL AND expires_at>NOW()""",
                     (_digest(x_safety_device_session),))
         row = cur.fetchone()
@@ -146,6 +157,7 @@ def _session(x_safety_device_session: Optional[str]):
         _guardian_ready(cur, school_id, student_id)
         return {"school_id": school_id, "student_id": student_id,
                 "student_handle": student["handle"],
+                "persistent": bool(row.get("persistent",False)),
                 "expires_at": row["expires_at"].isoformat()}
 
 
@@ -156,6 +168,7 @@ class IssueCode(BaseModel):
 class ActivateCode(BaseModel):
     student_handle: str = Field(min_length=3, max_length=40)
     code: str = Field(min_length=16, max_length=24)
+    remember_device: bool = False
 
 
 class StudentAcknowledgment(BaseModel):
@@ -244,6 +257,7 @@ def activate_device(payload: ActivateCode):
         raise invalid
     student_handle = payload.student_handle.lstrip("@").strip().lower()
     session = secrets.token_urlsafe(32)
+    persistent = _remember_student_device(payload.remember_device)
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute("""SELECT codes.school_id,codes.student_id,codes.issued_by,codes.attempts,
@@ -270,14 +284,35 @@ def activate_device(payload: ActivateCode):
             raise invalid
         cur.execute("""INSERT INTO verifyd_safety_student_device_sessions
             (session_hash,school_id,student_id,code_issued_by,expires_at)
-            VALUES(%s,%s,%s,%s,NOW()+INTERVAL '45 minutes') RETURNING expires_at""",
-            (_digest(session), sid, student_id, str(row["issued_by"])))
+            VALUES(%s,%s,%s,%s,CASE WHEN %s THEN 'infinity'::timestamptz ELSE NOW()+INTERVAL '45 minutes' END) RETURNING expires_at""",
+            (_digest(session), sid, student_id, str(row["issued_by"]),persistent))
         expires_at = cur.fetchone()["expires_at"]
         _audit(cur, sid, student_id, "supervised_student_device_session_activated", student_id)
     return {"ok": True, "test_only": True, "restricted_safety_only": True,
             "student_handle": row["handle"], "school_id": sid,
-            "session_token": session, "expires_at": expires_at.isoformat(),
+            "session_token": session, "expires_at": expires_at.isoformat(), "persistent": persistent,
             "normal_voice_login_enabled": False, "emergency_dispatch": False}
+
+
+@router.post("/student-devices/trust")
+def trust_student_device(x_safety_device_session: Optional[str] = Header(default=None, alias="X-VeriFYD-Safety-Session")):
+    """Explicit upgrade of a CURRENT verified device only. Never revive an expired or revoked token."""
+    if not _persistent_student_sessions_enabled():
+        raise HTTPException(503,detail={"error":"persistent_student_sessions_not_enabled"})
+    ctx=_session(x_safety_device_session)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""UPDATE verifyd_safety_student_device_sessions
+          SET expires_at='infinity'::timestamptz
+          WHERE session_hash=%s AND school_id=%s AND student_id=%s
+          AND revoked_at IS NULL AND expires_at>NOW()
+          RETURNING expires_at""",
+          (_digest(x_safety_device_session),ctx["school_id"],ctx["student_id"]))
+        row=cur.fetchone()
+        if not row:
+            raise HTTPException(401,detail={"error":"restricted_student_session_expired"})
+        _audit(cur,ctx["school_id"],ctx["student_id"],"student_device_persistent_signin_enabled",ctx["student_id"])
+    return {"ok":True,"persistent":True,"restricted_safety_only":True,"expires_at":row["expires_at"].isoformat()}
 
 
 @router.get("/student-devices/me")
@@ -318,7 +353,7 @@ def student_device_me(x_safety_device_session: Optional[str] = Header(default=No
                             "primary":None,"backup":None}
     return {"ok": True, "test_only": True, "school_id": ctx["school_id"],
             "school_name": school["school_name"] if school else "TEST School",
-            "student_handle": ctx["student_handle"], "expires_at": ctx["expires_at"],
+            "student_handle": ctx["student_handle"], "expires_at": ctx["expires_at"], "persistent": ctx.get("persistent",False),
             "policy_version": POLICY_VERSION, "student_acknowledged": bool(signed),
             "student_conduct":conduct,
             "school_directory":directory,
