@@ -23,7 +23,7 @@ from trust_voice_school_safety_training import _actor, _audit
 from trust_voice_school_safety_registration import _school_admin
 from trust_voice_school_student_device import (
     _pilot, _school_allowed, _schema as _device_schema,
-    _guardian_ready, _supervised, _digest, SESSION_MINUTES,
+    _guardian_ready, _supervised, _digest, SESSION_MINUTES, _remember_student_device,
 )
 
 router = APIRouter(prefix="/trust-voice/school-safety/student-devices/email",
@@ -91,6 +91,7 @@ class EmailRequest(BaseModel):
 
 class EmailVerify(EmailRequest):
     code: str = Field(pattern=r"^[0-9]{8}$")
+    remember_device: bool = False
 
 
 class RevokeEmail(BaseModel):
@@ -273,20 +274,21 @@ def verify_email_code(payload: EmailVerify):
                         cur.execute("""UPDATE verifyd_safety_student_email_challenges
                             SET used_at=NOW() WHERE email_hash=%s""",(email_hash,))
                         session = secrets.token_urlsafe(32)
+                        persistent = _remember_student_device(payload.remember_device)
                         cur.execute("""INSERT INTO verifyd_safety_student_device_sessions
                             (session_hash,school_id,student_id,code_issued_by,expires_at,
                              auth_method,bound_email)
-                            VALUES(%s,%s,%s,%s,NOW()+INTERVAL '45 minutes',
+                            VALUES(%s,%s,%s,%s,CASE WHEN %s THEN 'infinity'::timestamptz ELSE NOW()+INTERVAL '45 minutes' END,
                              'student_email',%s)
                             RETURNING expires_at""",
                             (_digest(session),child["school_id"],child["student_id"],
-                             str(principal["identity_id"]),payload.email))
+                             str(principal["identity_id"]),persistent,payload.email))
                         expires = cur.fetchone()["expires_at"]
                         _audit(cur,child["school_id"],child["student_id"],
                                "student_email_test_session_verified",child["student_id"])
                         result = {"ok":True,"test_only":True,"restricted_safety_only":True,
                                   "email_verified_for_safety":True,
-                                  "session_token":session,"expires_at":expires.isoformat(),
+                                  "session_token":session,"expires_at":expires.isoformat(),"persistent":persistent,
                                   "school_id":child["school_id"],"normal_voice_login_enabled":False,
                                   "emergency_dispatch":False}
     if result is None:
