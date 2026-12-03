@@ -59,7 +59,7 @@ def _schema():
                 ADD COLUMN IF NOT EXISTS access_kind TEXT NOT NULL DEFAULT 'administrator'
                 CHECK (access_kind IN ('administrator','staff','response'))""")
             conn.cursor().execute("SELECT pg_advisory_xact_lock(hashtext('safety_staff_invite_role_schema'))")
-            conn.cursor().execute("""DO $ BEGIN
+            conn.cursor().execute("""DO $$ BEGIN
                 IF EXISTS (SELECT 1 FROM pg_constraint
                     WHERE conrelid='verifyd_safety_staff_invites'::regclass
                     AND conname='verifyd_safety_staff_invites_access_kind_check'
@@ -67,7 +67,7 @@ def _schema():
                     ALTER TABLE verifyd_safety_staff_invites DROP CONSTRAINT verifyd_safety_staff_invites_access_kind_check;
                     ALTER TABLE verifyd_safety_staff_invites ADD CONSTRAINT verifyd_safety_staff_invites_access_kind_check
                         CHECK (access_kind IN ('administrator','staff','response'));
-                END IF; END $""")
+                END IF; END $$""")
             conn.cursor().execute("""CREATE UNIQUE INDEX IF NOT EXISTS safety_staff_email_pending_unique
                 ON verifyd_safety_staff_invites(school_id,lower(staff_email))
                 WHERE accepted_at IS NULL AND revoked_at IS NULL""")
