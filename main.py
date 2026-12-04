@@ -405,9 +405,11 @@ app.include_router(trust_voice_identity_router)
 app.include_router(trust_voice_signaling_router)
 from trust_voice_safety_apple_review import router as safety_apple_review_router, ReviewScopeMiddleware
 from trust_voice_therapy_apple_review import router as therapy_apple_review_router
+from universal_app_review import router as universal_app_review_router
 app.add_middleware(ReviewScopeMiddleware)
 app.include_router(safety_apple_review_router)
 app.include_router(therapy_apple_review_router)
+app.include_router(universal_app_review_router)
 app.include_router(trust_voice_reviewer_login_router)
 app.include_router(trust_voice_slp_demo_login_router)
 
