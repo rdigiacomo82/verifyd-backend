@@ -816,8 +816,8 @@ def _stamp_existing_pdf_file(src_pdf_path: str, dest_path: str, cert_id: str,
             overlay = _make_logo_overlay(width, height)
             overlay_paths.append(overlay)
             overlay_page = PdfReader(overlay).pages[0]
-            page.merge_page(overlay_page)
-            writer.add_page(page)
+            writer_page = writer.add_page(page)
+            writer_page.merge_page(overlay_page)
 
         try:
             existing_meta = reader.metadata or {}
@@ -6054,8 +6054,8 @@ def stamp_document(src_path: str, dest_path: str, cert_id: str,
                 overlay = _make_logo_overlay(width, height)
                 overlay_paths.append(overlay)
                 overlay_page = PdfReader(overlay).pages[0]
-                page.merge_page(overlay_page)
-                writer.add_page(page)
+                writer_page = writer.add_page(page)
+                writer_page.merge_page(overlay_page)
 
             try:
                 existing_meta = reader.metadata or {}
