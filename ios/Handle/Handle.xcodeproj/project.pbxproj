@@ -115,6 +115,7 @@
 "CODE_SIGN_STYLE" = "Automatic";
 "DEVELOPMENT_TEAM" = "3623QELM75";
 "GENERATE_INFOPLIST_FILE" = "YES";
+"INFOPLIST_FILE" = "Handle/Info.plist";
 "INFOPLIST_KEY_CFBundleDisplayName" = "VeriFYD Handle";
 "INFOPLIST_KEY_UILaunchScreen_Generation" = "YES";
 "INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
@@ -135,6 +136,7 @@
 "CODE_SIGN_STYLE" = "Automatic";
 "DEVELOPMENT_TEAM" = "3623QELM75";
 "GENERATE_INFOPLIST_FILE" = "YES";
+"INFOPLIST_FILE" = "Handle/Info.plist";
 "INFOPLIST_KEY_CFBundleDisplayName" = "VeriFYD Handle";
 "INFOPLIST_KEY_UILaunchScreen_Generation" = "YES";
 "INFOPLIST_KEY_UIApplicationSceneManifest_Generation" = "YES";
