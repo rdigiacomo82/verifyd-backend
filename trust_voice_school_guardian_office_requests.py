@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from database import get_db
 from trust_voice_school_safety_training import (
     _actor, _schema as _training_schema, _audit,
@@ -43,7 +43,8 @@ def _schema():
                 school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
                 student_id TEXT NOT NULL REFERENCES verifyd_identities(id),
                 guardian_id TEXT NOT NULL REFERENCES verifyd_identities(id),
-                purpose TEXT NOT NULL CHECK(purpose IN ('urgent_family_contact','school_office_check_in','pickup_coordination')),
+                purpose TEXT NOT NULL CHECK(purpose IN ('urgent_family_contact','school_office_check_in','pickup_coordination','other')),
+                request_detail TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending_school'
                   CHECK(status IN ('pending_school','approved_to_notify','declined','completed')),
                 abuse_policy_acknowledged_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -54,6 +55,16 @@ def _schema():
                 student_viewed_at TIMESTAMPTZ,
                 completed_at TIMESTAMPTZ
             )""")
+            # Existing databases have the original three-value CHECK constraint.
+            cur = conn.cursor()
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('safety_guardian_office_schema_v2'))")
+            cur.execute("""ALTER TABLE verifyd_safety_guardian_office_requests
+                ADD COLUMN IF NOT EXISTS request_detail TEXT NOT NULL DEFAULT ''""")
+            cur.execute("""ALTER TABLE verifyd_safety_guardian_office_requests
+                DROP CONSTRAINT IF EXISTS verifyd_safety_guardian_office_requests_purpose_check""")
+            cur.execute("""ALTER TABLE verifyd_safety_guardian_office_requests
+                ADD CONSTRAINT verifyd_safety_guardian_office_requests_purpose_check
+                CHECK (purpose IN ('urgent_family_contact','school_office_check_in','pickup_coordination','other'))""")
             conn.cursor().execute("""CREATE INDEX IF NOT EXISTS safety_office_guardian_rate
                 ON verifyd_safety_guardian_office_requests
                   (school_id,guardian_id,requested_at DESC)""")
@@ -65,9 +76,19 @@ def _schema():
 class GuardianOfficeRequest(BaseModel):
     school_id:str=Field(min_length=8,max_length=100)
     student_id:str=Field(min_length=8,max_length=120)
-    purpose:Literal["urgent_family_contact","school_office_check_in","pickup_coordination"]
+    purpose:Literal["urgent_family_contact","school_office_check_in","pickup_coordination","other"]
+    request_detail:str=Field(default="",max_length=250)
     understands_school_mediated_not_emergency:Literal[True]
     agrees_not_to_abuse_school_requests:Literal[True]
+
+    @model_validator(mode="after")
+    def validate_other(self):
+        self.request_detail = self.request_detail.strip()
+        if self.purpose == "other" and not self.request_detail:
+            raise ValueError("Describe the reason for contacting the school")
+        if self.purpose != "other" and self.request_detail:
+            raise ValueError("A custom reason is only permitted for Other")
+        return self
 
 class StaffDecision(BaseModel):
     decision:Literal["approved_to_notify","declined","completed"]
@@ -101,7 +122,7 @@ def my_office_requests(authorization:Optional[str]=Header(default=None)):
     with get_db() as conn:
         cur=conn.cursor()
         children=_guardian_children(cur,actor_id)
-        cur.execute("""SELECT request_id,school_id,student_id,purpose,status,
+        cur.execute("""SELECT request_id,school_id,student_id,purpose,request_detail,status,
                requested_at,reviewed_at,completed_at,student_viewed_at
             FROM verifyd_safety_guardian_office_requests
             WHERE guardian_id=%s ORDER BY requested_at DESC LIMIT 40""",(actor_id,))
@@ -150,9 +171,9 @@ def create_office_request(payload:GuardianOfficeRequest,authorization:Optional[s
             raise HTTPException(409,detail={"error":"no_verified_school_response_recipients"})
         request_id="sfoffice_"+uuid.uuid4().hex
         cur.execute("""INSERT INTO verifyd_safety_guardian_office_requests
-            (request_id,school_id,student_id,guardian_id,purpose)
-            VALUES(%s,%s,%s,%s,%s)""",
-            (request_id,payload.school_id,payload.student_id,guardian_id,payload.purpose))
+            (request_id,school_id,student_id,guardian_id,purpose,request_detail)
+            VALUES(%s,%s,%s,%s,%s,%s)""",
+            (request_id,payload.school_id,payload.student_id,guardian_id,payload.purpose,payload.request_detail))
         _audit(cur,payload.school_id,guardian_id,"guardian_office_request_created",request_id)
     return {"ok":True,"request_id":request_id,"status":"pending_school",
             "school_review_required":True,"student_not_notified":True,
@@ -166,7 +187,7 @@ def staff_office_queue(school_id:str,authorization:Optional[str]=Header(default=
     with get_db() as conn:
         cur=conn.cursor()
         _school_response_authorized(cur,school_id,actor_id)
-        cur.execute("""SELECT q.request_id,q.student_id,q.purpose,q.status,
+        cur.execute("""SELECT q.request_id,q.student_id,q.purpose,q.request_detail,q.status,
                 q.requested_at,q.reviewed_at,q.student_viewed_at,q.completed_at,
                 child.display_name AS child_name,child.handle AS child_handle
             FROM verifyd_safety_guardian_office_requests q
