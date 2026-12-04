@@ -2,7 +2,7 @@
 FROM python:3.11-slim-bookworm AS checks
 WORKDIR /checks
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql postgresql-client util-linux && rm -rf /var/lib/apt/lists/*
-RUN python -m pip install --no-cache-dir "fastapi>=0.100,<1" "httpx>=0.27,<1" "psycopg2-binary>=2.9,<3" "twilio>=9,<10" "python-multipart>=0.0.9"
+RUN python -m pip install --no-cache-dir "fastapi==0.165.1" "opentelemetry-api==1.45.3" "httpx>=0.27,<1" "psycopg2-binary>=2.9,<3" "twilio>=9,<10" "python-multipart>=0.0.9"
 COPY requirements.txt ./
 # Skip only heavyweight inference-model libraries; no AI/video analysis is exercised.
 RUN grep -vE '^(torch|torchvision|transformers|mediapipe)>' requirements.txt > /tmp/api-smoke-requirements.txt && python -m pip install --no-cache-dir -r /tmp/api-smoke-requirements.txt
