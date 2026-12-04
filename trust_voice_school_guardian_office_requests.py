@@ -38,6 +38,7 @@ def _schema():
     with _lock:
         if _ready:return
         with get_db() as conn:
+            conn.cursor().execute("SELECT pg_advisory_xact_lock(hashtext('safety_guardian_office_schema_v2'))")
             conn.cursor().execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_guardian_office_requests(
                 request_id TEXT PRIMARY KEY,
                 school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
@@ -57,7 +58,6 @@ def _schema():
             )""")
             # Existing databases have the original three-value CHECK constraint.
             cur = conn.cursor()
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext('safety_guardian_office_schema_v2'))")
             cur.execute("""ALTER TABLE verifyd_safety_guardian_office_requests
                 ADD COLUMN IF NOT EXISTS request_detail TEXT NOT NULL DEFAULT ''""")
             cur.execute("""ALTER TABLE verifyd_safety_guardian_office_requests
@@ -192,10 +192,13 @@ def staff_office_queue(school_id:str,authorization:Optional[str]=Header(default=
                 child.display_name AS child_name,child.handle AS child_handle
             FROM verifyd_safety_guardian_office_requests q
             JOIN verifyd_identities child ON child.id=q.student_id
-            WHERE q.school_id=%s ORDER BY q.requested_at DESC LIMIT 100""",
+            WHERE q.school_id=%s ORDER BY CASE q.status WHEN 'pending_school' THEN 0 WHEN 'approved_to_notify' THEN 1 ELSE 2 END, q.requested_at DESC LIMIT 100""",
             (school_id,))
         items=[dict(x) for x in cur.fetchall()]
-    return {"ok":True,"requests":items,"school_mediated":True,
+        cur.execute("""SELECT status, COUNT(*) AS n FROM verifyd_safety_guardian_office_requests
+            WHERE school_id=%s GROUP BY status""", (school_id,))
+        counts={str(row["status"]):int(row["n"]) for row in cur.fetchall()}
+    return {"ok":True,"requests":items,"counts":counts,"school_mediated":True,
             "private_family_conversations_exposed":False}
 
 @router.post("/schools/{school_id}/guardian-office-requests/{request_id}/review")
