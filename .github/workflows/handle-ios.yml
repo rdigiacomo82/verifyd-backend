@@ -24,8 +24,11 @@ jobs:
             device=$(python3 - "$RUNNER_TEMP/devices.json" "$family" <<'PY'
           import json, sys
           devices=json.load(open(sys.argv[1]))['devices']
-          needle='Pro Max' if sys.argv[2]=='phone' else 'iPad Pro 13-inch'
-          print(next(d['udid'] for runtime in reversed(sorted(devices)) if 'iOS' in runtime for d in devices[runtime] if needle in d['name']))
+          def suitable(name):
+              if sys.argv[2]=='phone':
+                  return name in {'iPhone 17 Pro','iPhone 17','iPhone 16 Pro','iPhone 16','iPhone 15 Pro','iPhone 15'}
+              return 'iPad Pro 13-inch' in name
+          print(next(d['udid'] for runtime in reversed(sorted(devices)) if 'iOS' in runtime for d in devices[runtime] if suitable(d['name'])))
           PY
           )
             xcrun simctl boot "$device"
