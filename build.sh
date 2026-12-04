@@ -443,6 +443,23 @@ pip install --upgrade yt-dlp-ejs
 
 # Smoke-test key imports (hard fail — these are required)
 python -c "import cv2, numpy, fastapi, uvicorn, yt_dlp, curl_cffi, redis, rq, scipy; print('Python deps OK')"
+# Exercise the actual ASGI request path, not merely framework imports.
+python - <<'PY'
+import asyncio
+import httpx
+from fastapi import FastAPI
+app = FastAPI(telemetry={"logs": False})
+@app.get("/health")
+async def health():
+    return {"ok": True}
+async def smoke():
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/health")
+        assert response.status_code == 200 and response.json() == {"ok": True}
+asyncio.run(smoke())
+print("FastAPI ASGI health smoke test OK")
+PY
+
 
 # MediaPipe smoke test — warning only (rPPG falls back to Haar cascade if unavailable)
 python -c "import mediapipe; print('mediapipe OK:', mediapipe.__version__)" \

@@ -396,7 +396,9 @@ async def lifespan(app: FastAPI):
     finally:
         _broadcast_stop.set()
 
-app = FastAPI(title="VeriFYD", lifespan=lifespan)
+# Disable native OpenTelemetry logs: incompatible logger APIs can fail every ASGI request.
+# Keep standard Python/Uvicorn logs and existing health checks intact.
+app = FastAPI(title="VeriFYD", lifespan=lifespan, telemetry={"logs": False})
 
 # VERIFYD_TRUST_VOICE_IDENTITY_MVP_V1
 app.include_router(trust_voice_identity_router)
