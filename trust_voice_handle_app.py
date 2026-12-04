@@ -17,7 +17,10 @@ from trust_voice_handle_registry_phase2 import (
     enabled as registry_enabled, ensure_schema, _normalize_existing, _seed_identity,
 )
 
+from trust_voice_handle_registration import router as registration_router
+
 router = APIRouter(prefix="/trust-voice/handle-app", tags=["VeriFYD Handle"])
+router.include_router(registration_router)
 VERSION = "1.0.0"
 _TRUE = {"1", "true", "yes", "on"}
 _RESERVED_REVIEW_EMAILS = {"principal@vfvid.com", "appreview@vfvid.com", "slpdemo@vfvid.com"}

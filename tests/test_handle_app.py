@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from fastapi import HTTPException, Response
+from fastapi import APIRouter, HTTPException, Response
 
 PATH = Path(__file__).resolve().parents[1] / "trust_voice_handle_app.py"
 
@@ -36,7 +36,9 @@ def ctx(monkeypatch):
     signaling._token_from_authorization = lambda auth: auth
     signaling._verify_token = Mock(return_value={"purpose": "trust_voice_session", "identity_id": person["id"]})
     signaling._identity_by_id = Mock(return_value=person)
-    for module in [database, registry, identity, signaling]:
+    registration_router = types.ModuleType("trust_voice_handle_registration")
+    registration_router.router = APIRouter()
+    for module in [database, registry, identity, signaling, registration_router]:
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setenv("VERIFYD_HANDLE_APP_ENABLED", "1")
     spec = importlib.util.spec_from_file_location("_handle_app_contract", PATH)
