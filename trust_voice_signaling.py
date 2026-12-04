@@ -1646,6 +1646,16 @@ def request_session_code(
             "message": "Use the App Review password sign-in instead of an email code.",
         })
 
+    # Principal reviewer uses the isolated Therapy password endpoint.
+    # Do not change normal OTP behavior unless this reviewer mode is enabled.
+    if email == "principal@vfvid.com" and os.environ.get(
+        "VERIFYD_THERAPY_APP_REVIEW_ENABLED", ""
+    ).strip() == "1":
+        raise HTTPException(status_code=403, detail={
+            "error": "review_password_required",
+            "message": "Use the Therapy review password instead of an email code.",
+        })
+
     # Dedicated SLP demonstration identity uses its own password endpoint.
     # All ordinary users, including clinical individual accounts, still use OTP.
     if email == "slpdemo@vfvid.com" and os.environ.get(
