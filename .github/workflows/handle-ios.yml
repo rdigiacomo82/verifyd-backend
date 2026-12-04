@@ -13,6 +13,8 @@ jobs:
       - name: Build the shipping project
         working-directory: ios/Handle
         run: xcodebuild -project Handle.xcodeproj -scheme Handle -configuration Release -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/build" CODE_SIGNING_ALLOWED=NO build
+      - name: Check built bundle orientations
+        run: python3 ios/Handle/verify-orientations.py "$RUNNER_TEMP/build/Build/Products/Release-iphonesimulator/Handle.app/Info.plist"
       - name: Capture native iPhone and iPad screens
         shell: bash
         run: |
