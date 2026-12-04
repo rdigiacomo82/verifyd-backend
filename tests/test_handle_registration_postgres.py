@@ -1,0 +1,43 @@
+import os
+import pytest
+
+pytestmark = pytest.mark.skipif(os.environ.get("HANDLE_TEST_DATABASE") != "1", reason="requires isolated PostgreSQL")
+from fastapi import Response,HTTPException
+from pydantic import ValidationError
+import trust_voice_handle_registration as h
+from trust_voice_identity import handle_availability,lookup_handle
+def test_handle_reservation_lifecycle(monkeypatch):
+    sent={}
+    def mail(email,code):
+        sent[email]=code
+        return True
+    monkeypatch.setattr(h, "send_otp_email", mail)
+    fields=dict(email="synthetic@example.test",age_band="13–17",terms="handle-13-v1",action="claim",handle="CedarTest")
+    def form(**kw):return h.Intent(**(fields|kw))
+    def verify(data,code=None):
+        return h.verify(h.VerifiedIntent(**data.model_dump(),code=code or sent[data.email]),Response())
+    def denied(fn,status):
+        try:fn()
+        except HTTPException as e:assert e.status_code==status,e
+        else:raise AssertionError("expected "+str(status))
+    for band in ["under 13","","12"]:
+        try: form(age_band=band)
+        except ValidationError:pass
+        else:raise AssertionError("accepted underage")
+    a=form();h.request_code(a)
+    denied(lambda:h.request_code(a),429)
+    denied(lambda:verify(form(action="delete",handle="")),400)
+    wrong="111111" if sent[a.email]!="111111" else "222222"
+    denied(lambda:verify(a,wrong),400)
+    assert verify(a)["message"]=="Registered @CedarTest."
+    denied(lambda:verify(a),400)
+    assert not handle_availability("cedartest")["available"]
+    denied(lambda:lookup_handle("cedartest"),404)
+    b=form(email="second@example.test",handle="cedartest");h.request_code(b)
+    assert "conflicted" in verify(b)["message"]
+    for action in ["retrieve","delete"]:
+        m=form(action=action,handle="");h.request_code(m)
+        result=verify(m)["message"]
+        assert ("CedarTest" in result if action=="retrieve" else "no standalone" in result)
+    assert handle_availability("cedartest")["available"]
+    print("PASS: age rejection, consent schema, resend limit, purpose-bound codes, failed code, claim, replay denial, unique namespace, private lookup, retrieval, deletion and reavailability")

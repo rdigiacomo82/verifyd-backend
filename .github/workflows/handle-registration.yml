@@ -1,0 +1,30 @@
+name: Handle reservation lifecycle
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_handle_registration.py'
+      - 'tests/test_handle_registration_postgres.py'
+      - '.github/workflows/handle-registration.yml'
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+      VERIFYD_TRUST_VOICE_ENABLED: '1'
+      VERIFYD_HANDLE_REGISTRATION_13_PLUS_ENABLED: "1"
+      HANDLE_TEST_DATABASE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install fastapi 'pydantic>=2' pytest psycopg2-binary
+      - run: python -m pytest -q tests/test_handle_registration_postgres.py
