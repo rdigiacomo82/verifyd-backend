@@ -3,7 +3,9 @@
 # ============================================================
 
 # Web framework
-fastapi>=0.100.0
+fastapi==0.165.1
+# Keep the known-good logger API; 1.46.0 breaks FastAPI ASGI requests.
+opentelemetry-api==1.45.3
 uvicorn>=0.23.0
 
 # Required for Form() and UploadFile in FastAPI
