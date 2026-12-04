@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'trust_voice_handle_registry_phase2.py'
+      - 'trust_voice_handle_app.py'
+      - 'tests/test_handle_app.py'
       - 'tests/test_universal_handle_registry_phase2.py'
       - 'main.py'
       - '.github/workflows/universal-handle-registry-phase2.yml'
@@ -21,6 +23,6 @@ jobs:
       - name: Install isolated test dependencies
         run: python -m pip install --disable-pip-version-check 'fastapi>=0.110,<1' 'pydantic>=2,<3' 'pytest>=8,<10'
       - name: Check Python syntax
-        run: python -m py_compile trust_voice_handle_registry_phase2.py tests/test_universal_handle_registry_phase2.py
+        run: python -m py_compile trust_voice_handle_registry_phase2.py trust_voice_handle_app.py tests/test_universal_handle_registry_phase2.py tests/test_handle_app.py
       - name: Run offline contract tests
-        run: python -m pytest -q tests/test_universal_handle_registry_phase2.py
+        run: python -m pytest -q tests/test_universal_handle_registry_phase2.py tests/test_handle_app.py
