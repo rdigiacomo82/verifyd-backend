@@ -244,3 +244,37 @@ def verify_link(school_id:str,payload:LinkReview,authorization:Optional[str]=Hea
         cur.execute("""UPDATE verifyd_safety_district_school_links SET verified_at=NOW(),
             verified_by=%s,dashboard_allowed=TRUE WHERE school_id=%s""",(aid,school_id))
     return {"ok":True,"link_verified":True,"individual_invitation_required":True}
+
+
+@router.get("/districts/owner/school-links")
+def owner_school_links(authorization:Optional[str]=Header(default=None)):
+    """Independent owner queue. No student or guardian data."""
+    actor=setup(authorization)
+    _operator(actor)
+    aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT l.school_id,s.school_name,l.district_id,d.display_name AS district_name,
+            l.proposed_at,l.school_accepted_at,l.district_accepted_at
+            FROM verifyd_safety_district_school_links l
+            JOIN verifyd_safety_training_schools s ON s.school_id=l.school_id
+            JOIN verifyd_safety_districts d ON d.district_id=l.district_id
+            WHERE l.revoked_at IS NULL AND l.verified_at IS NULL
+            AND l.school_accepted_at IS NOT NULL AND l.district_accepted_at IS NOT NULL
+            AND d.verified_at IS NOT NULL AND d.verified_by IS NOT NULL AND d.revoked_at IS NULL
+            AND EXISTS (SELECT 1 FROM verifyd_safety_district_invitations v
+                JOIN verifyd_safety_training_members p ON p.school_id=v.school_id
+                    AND p.identity_id=v.approved_by AND p.role='principal'
+                JOIN verifyd_identities pi ON pi.id=p.identity_id AND pi.status='active' AND pi.email_verified
+                JOIN verifyd_safety_district_members m ON m.district_id=v.district_id
+                    AND m.identity_id=v.recipient_id AND m.role=v.role
+                JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active' AND i.email_verified
+                WHERE v.school_id=l.school_id AND v.district_id=l.district_id
+                AND v.accepted_at IS NOT NULL AND v.approved_at IS NOT NULL AND v.revoked_at IS NULL
+                AND v.approved_by<>%s AND v.recipient_id<>%s
+                AND v.email=i.email_lower AND (v.handle_lower='' OR v.handle_lower=i.handle_lower)
+                AND m.verified_at IS NOT NULL AND m.verified_by IS NOT NULL
+                AND m.accepted_at IS NOT NULL AND m.revoked_at IS NULL)
+            ORDER BY l.proposed_at""",(aid,aid))
+        rows=[dict(row) for row in cur.fetchall() if enabled(row["school_id"],"district_connect")]
+    return {"ok":True,"links":rows[:100],"pending_review_count":len(rows)}
