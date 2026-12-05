@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import uuid
 from urllib import request as urlrequest
@@ -58,6 +59,14 @@ def _application_schema():
                 submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 reviewed_at TIMESTAMPTZ
             )""")
+            cur.execute("""ALTER TABLE verifyd_safety_school_applications
+                ADD COLUMN IF NOT EXISTS emergency_callback TEXT NOT NULL DEFAULT ''""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_admin_callbacks(
+                school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
+                identity_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+                callback TEXT NOT NULL DEFAULT '',
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY(school_id,identity_id))""")
             cur.execute("""CREATE INDEX IF NOT EXISTS safety_application_queue
                 ON verifyd_safety_school_applications(status,submitted_at DESC)""")
             cur.execute("""CREATE INDEX IF NOT EXISTS safety_application_applicant
@@ -127,6 +136,7 @@ class SchoolApplication(BaseModel):
     school_website: str = Field(default="", max_length=200)
     backup_handle: str = Field(default="", max_length=40)
     reason: str = Field(min_length=20, max_length=800)
+    emergency_callback: str = Field(default="", max_length=32)
 
 
 class ReviewDecision(BaseModel):
@@ -393,6 +403,7 @@ def submit_school_application(payload: SchoolApplication, authorization: Optiona
     _application_schema()
     applicant_id = str(applicant["id"])
     school_name = payload.school_name.strip()
+    callback = _normalize_emergency_callback(payload.emergency_callback)
     if payload.school_website and not payload.school_website.strip().startswith("https://"):
         raise HTTPException(422, detail={"error": "https_school_website_required"})
     if not is_valid_email(payload.official_email.strip()):
@@ -410,12 +421,12 @@ def submit_school_application(payload: SchoolApplication, authorization: Optiona
         application_id = "ssapp_" + uuid.uuid4().hex
         cur.execute("""INSERT INTO verifyd_safety_school_applications
            (application_id,applicant_id,school_name,district_name,school_address,
-            school_website,official_email,principal_name,requested_backup_handle,application_reason)
-           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            school_website,official_email,principal_name,requested_backup_handle,application_reason,emergency_callback)
+           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
            (application_id,applicant_id,school_name,payload.district_name.strip(),
             payload.school_address.strip(),payload.school_website.strip(),
             payload.official_email.strip().lower(),payload.principal_name.strip(),
-            payload.backup_handle.strip().lstrip("@"),payload.reason.strip()))
+            payload.backup_handle.strip().lstrip("@"),payload.reason.strip(),callback))
         _audit(cur, "pending_application", applicant_id, "school_application_submitted", application_id)
         cur.execute("""INSERT INTO verifyd_safety_school_application_notifications (application_id)
             VALUES(%s) ON CONFLICT(application_id) DO NOTHING""", (application_id,))
@@ -727,3 +738,61 @@ def deactivate_school_roster_member(school_id:str,member_id:str,
         _audit(cur,school_id,str(actor["id"]),"school_membership_deactivated",member_id)
     return {"ok":True,"school_membership_removed":True,
             "verifyd_user_account_deleted":False,"historical_training_audit_retained":True}
+
+
+# Private, self-only callback and approved school registration address.
+# Never expose these via the shared school directory.
+def _normalize_emergency_callback(value: str) -> str:
+    if not value.strip():
+        return ""
+    digits = re.sub(r"[^0-9]", "", value)
+    if not re.fullmatch(r"[+0-9 ()\-.]+", value) or not re.fullmatch(r"(?:1)?[2-9][0-9]{2}[2-9][0-9]{6}", digits):
+        raise HTTPException(422, detail={"error": "valid_emergency_callback_required"})
+    return digits[-10:]
+
+
+class EmergencyCallbackUpdate(BaseModel):
+    callback: str = Field(max_length=32)
+
+
+@router.get("/schools/{school_id}/emergency-handoff-profile")
+def emergency_handoff_profile(school_id: str, authorization: Optional[str] = Header(default=None)):
+    actor = _actor(authorization)
+    _application_schema()
+    aid = str(actor["id"])
+    with get_db() as conn:
+        cur = conn.cursor()
+        role = _school_admin(cur, school_id, aid)
+        cur.execute("""SELECT school_address FROM verifyd_safety_school_applications
+            WHERE school_id=%s AND status='approved'
+            ORDER BY reviewed_at DESC NULLS LAST, application_id DESC LIMIT 1""", (school_id,))
+        address = cur.fetchone()
+        cur.execute("""SELECT callback FROM verifyd_safety_admin_callbacks
+            WHERE school_id=%s AND identity_id=%s""", (school_id, aid))
+        saved = cur.fetchone()
+        callback = saved["callback"] if saved is not None else ""
+        if saved is None and role == "principal":
+            cur.execute("""SELECT emergency_callback FROM verifyd_safety_school_applications
+                WHERE school_id=%s AND applicant_id=%s AND status='approved'
+                ORDER BY reviewed_at DESC NULLS LAST, application_id DESC LIMIT 1""", (school_id, aid))
+            own = cur.fetchone()
+            callback = own["emergency_callback"] if own else ""
+    return {"ok": True, "school_id": school_id, "registered_school_address": address["school_address"] if address else "",
+            "callback": callback, "callback_carrier_verified": False}
+
+
+@router.put("/schools/{school_id}/emergency-handoff-profile")
+def save_emergency_handoff_profile(school_id: str, payload: EmergencyCallbackUpdate,
+                                   authorization: Optional[str] = Header(default=None)):
+    actor = _actor(authorization)
+    _application_schema()
+    aid = str(actor["id"])
+    callback = _normalize_emergency_callback(payload.callback)
+    with get_db() as conn:
+        cur = conn.cursor()
+        _school_admin(cur, school_id, aid)
+        cur.execute("""INSERT INTO verifyd_safety_admin_callbacks(school_id,identity_id,callback)
+            VALUES(%s,%s,%s) ON CONFLICT(school_id,identity_id) DO UPDATE
+            SET callback=EXCLUDED.callback,updated_at=NOW()""", (school_id,aid,callback))
+        _audit(cur,school_id,aid,"emergency_callback_updated",school_id)
+    return {"ok": True, "callback": callback}
