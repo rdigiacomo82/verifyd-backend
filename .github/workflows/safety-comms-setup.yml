@@ -1,0 +1,39 @@
+name: Safety communications setup contracts
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_school_comms_setup.py'
+      - 'trust_voice_school_district_*.py'
+      - 'trust_voice_school_live_comms*.py'
+      - 'tests/test_safety_comms_setup_contract.py'
+      - 'main.py'
+      - '.github/workflows/safety-comms-setup.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-contracts:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: safety_contracts
+          POSTGRES_USER: safety_contracts
+          POSTGRES_PASSWORD: disposable-ci-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U safety_contracts"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      SAFETY_COMMS_TEST_DATABASE_URL: postgresql://safety_contracts:disposable-ci-only@127.0.0.1:5432/safety_contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9,<3'
+      - run: python -m py_compile trust_voice_school_comms_setup.py trust_voice_school_district_store.py trust_voice_school_district_invitations.py trust_voice_school_district_registration.py trust_voice_school_district_dashboard.py trust_voice_school_live_comms.py main.py
+      - run: python tests/test_safety_comms_setup_contract.py -v

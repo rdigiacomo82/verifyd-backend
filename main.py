@@ -96,6 +96,11 @@ from trust_voice_school_guardian_contacts import router as school_guardian_conta
 from trust_voice_school_incident_chat import router as school_incident_chat_router
 from trust_voice_school_principal_alerts import router as school_principal_alerts_router
 from trust_voice_school_broadcasts import router as school_broadcasts_router
+from trust_voice_school_district_dashboard import router as school_district_dashboard_router
+from trust_voice_school_district_registration import router as school_district_registration_router
+from trust_voice_school_district_invitations import router as school_district_invitations_router
+from trust_voice_school_live_comms import router as school_live_comms_router
+from trust_voice_school_comms_setup import router as school_comms_setup_router
 from trust_voice_school_staff_responses import router as school_staff_responses_router
 from trust_voice_account_deletion import router as trust_voice_account_deletion_router
 from trust_voice_school_choice_catalog import router as school_choice_catalog_router
@@ -493,6 +498,11 @@ app.include_router(school_guardian_contacts_router)
 app.include_router(school_incident_chat_router)
 app.include_router(school_principal_alerts_router)
 app.include_router(school_broadcasts_router)
+app.include_router(school_district_dashboard_router)
+app.include_router(school_district_registration_router)
+app.include_router(school_district_invitations_router)
+app.include_router(school_live_comms_router)
+app.include_router(school_comms_setup_router)
 app.include_router(school_staff_responses_router)
 # App Store 5.1.1(v): authenticated permanent-account-deletion request intake.
 app.include_router(trust_voice_account_deletion_router)
