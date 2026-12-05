@@ -6,7 +6,7 @@ authorization, trip activation or notification transmission from these routes.
 from __future__ import annotations
 import os
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from psycopg2.extras import Json
@@ -19,12 +19,14 @@ router=APIRouter(prefix="/trust-voice/school-safety",tags=["Communications prepa
 Channel=Literal["school","emergency"]
 Tool=Literal["direct","announcement","radio","room","intercom","trip"]
 
+IdentityRef=Annotated[str,Field(min_length=1,max_length=128)]
+
 class Strict(BaseModel):
     model_config=ConfigDict(extra="forbid",str_strip_whitespace=True)
 
 class Direct(Strict):
-    favorites:list[str]=Field(default_factory=list,max_length=20)
-    backups:list[str]=Field(default_factory=list,max_length=20)
+    favorites:list[IdentityRef]=Field(default_factory=list,max_length=20)
+    backups:list[IdentityRef]=Field(default_factory=list,max_length=20)
 
 class Announcement(Strict):
     audience:Literal["administrators","response","staff","students","guardians","everyone"]="staff"
@@ -33,14 +35,14 @@ class Announcement(Strict):
 
 class Group(Strict):
     name:str=Field(min_length=1,max_length=80)
-    members:list[str]=Field(default_factory=list,max_length=30)
+    members:list[IdentityRef]=Field(default_factory=list,max_length=30)
 
 class Radio(Strict):
     groups:list[Group]=Field(default_factory=list,max_length=10)
-    individuals:list[str]=Field(default_factory=list,max_length=30)
+    individuals:list[IdentityRef]=Field(default_factory=list,max_length=30)
 
 class Room(Strict):
-    participants:list[str]=Field(default_factory=list,max_length=30)
+    participants:list[IdentityRef]=Field(default_factory=list,max_length=30)
     coordinator:str=Field(default="",max_length=128)
     video_requested:bool=False
 
@@ -57,8 +59,8 @@ class Trip(Strict):
     destination:str=Field(default="",max_length=180)
     departure:datetime|None=None
     return_at:datetime|None=None
-    staff_ids:list[str]=Field(default_factory=list,max_length=30)
-    student_ids:list[str]=Field(default_factory=list,max_length=250)
+    staff_ids:list[IdentityRef]=Field(default_factory=list,max_length=30)
+    student_ids:list[IdentityRef]=Field(default_factory=list,max_length=250)
 
     @model_validator(mode="after")
     def dates(self):
@@ -105,7 +107,7 @@ def ensure(cur):
 
 def roster(cur,sid):
     cur.execute("SELECT q.identity_id,q.kind,i.handle FROM ("+ROLE_SQL+
-        ") q JOIN verifyd_identities i ON i.id=q.identity_id WHERE q.kind IN ('admin','response','staff','student') ORDER BY i.handle",
+        ") q JOIN verifyd_identities i ON i.id=q.identity_id WHERE q.kind IN ('admin','response','staff','student') AND (q.kind='student' OR i.email_verified) ORDER BY i.handle",
         (POLICY_VERSION,POLICY_VERSION,sid))
     return [{"identity_id":str(x["identity_id"]),"role":x["kind"],"handle":str(x["handle"])} for x in cur.fetchall()]
 
