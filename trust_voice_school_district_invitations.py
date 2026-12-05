@@ -13,6 +13,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from database import get_db, is_valid_email
 from trust_voice_school_district_registration import prepare
+from trust_voice_school_safety_training import _operator
 from trust_voice_school_safety_registration import _school_admin
 from trust_voice_school_comms_extensions_policy import enabled
 
@@ -211,3 +212,35 @@ def revoke(school_id:str,invitation_id:str,authorization:Optional[str]=Header(de
         if not cur.fetchone():
             fail(404,"invitation_not_found")
     return {"ok":True,"revoked":True}
+
+class LinkReview(BaseModel):
+    authority_verified: bool = False
+
+@router.post("/districts/owner/schools/{school_id}/verify-link")
+def verify_link(school_id:str,payload:LinkReview,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization)
+    _operator(actor)
+    aid=str(actor["id"])
+    if not payload.authority_verified or not enabled(school_id,"district_connect"):
+        fail(403,"independent_agreement_verification_required")
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT * FROM verifyd_safety_district_school_links
+            WHERE school_id=%s AND revoked_at IS NULL FOR UPDATE""",(school_id,))
+        link=cur.fetchone()
+        if not link or not link["school_accepted_at"] or not link["district_accepted_at"]:
+            fail(409,"accepted_school_link_required")
+        cur.execute("""SELECT v.recipient_id,v.role FROM verifyd_safety_district_invitations v
+            JOIN verifyd_safety_training_members p ON p.school_id=v.school_id
+                AND p.identity_id=v.approved_by AND p.role='principal'
+            JOIN verifyd_identities i ON i.id=p.identity_id AND i.status='active' AND i.email_verified
+            WHERE v.school_id=%s AND v.district_id=%s
+              AND v.accepted_at IS NOT NULL AND v.approved_at IS NOT NULL AND v.revoked_at IS NULL
+              AND v.approved_by<>%s AND v.recipient_id<>%s""",
+            (school_id,link["district_id"],aid,aid))
+        candidates=cur.fetchall()
+        if not any(member(cur,link["district_id"],v["recipient_id"],v["role"]) for v in candidates):
+            fail(403,"independent_current_invitation_required")
+        cur.execute("""UPDATE verifyd_safety_district_school_links SET verified_at=NOW(),
+            verified_by=%s,dashboard_allowed=TRUE WHERE school_id=%s""",(aid,school_id))
+    return {"ok":True,"link_verified":True,"individual_invitation_required":True}
