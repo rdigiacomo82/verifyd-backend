@@ -1994,9 +1994,6 @@ def docs_bulk_download(job_id: str, authorization: str = Header(default="")):
     from storage import docs_storage_target, get_trust_desk_package_key
     from fastapi.responses import StreamingResponse
     require_access(job_id, authorization)
-    result = get_job_result(job_id) or {}
-    if result.get("job_status") != "complete" or result.get("media_type") != "trust_desk":
-        return JSONResponse({"error": "Package not ready."}, status_code=409)
     try:
         client, bucket = docs_storage_target(job_id)
         obj = client.get_object(Bucket=bucket, Key=get_trust_desk_package_key(job_id))
@@ -3629,8 +3626,17 @@ def job_status(job_id: str, authorization: str = Header(default="")):
     - result_status / display_status / verdict_status = visible result-card title
     """
     from docs_bulk_auth import is_docs_job, require_access
+    if str(job_id).lower().startswith("docschild-"):
+        return JSONResponse({"error": "Private Docs artifact."}, status_code=404)
     if is_docs_job(job_id):
         require_access(job_id, authorization)
+        from storage import trust_desk_package_exists
+        try:
+            if trust_desk_package_exists(job_id):
+                return JSONResponse({"job_id":job_id,"job_status":"complete","job_state":"complete",
+                    "status":"complete","media_type":"trust_desk"}, headers={"Cache-Control":"no-store"})
+        except Exception:
+            pass
     result = get_job_result(job_id)
 
     if not result or result.get("job_status") == "not_found":
