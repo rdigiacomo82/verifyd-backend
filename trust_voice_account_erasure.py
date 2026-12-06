@@ -14,6 +14,7 @@ from fastapi import HTTPException
 # Ordered: child records before parents. Optional feature tables are skipped only
 # when absent from the schema, never when deletion raises an error.
 PRIVATE_ROWS = {
+    'verifyd_handle_certificates': ('identity_id',),
     'verifyd_voice_voicemail_reviews': ('recipient_identity_id',),
     'verifyd_voice_attachments': ('uploader_identity_id',),
     'verifyd_voice_messages': ('sender_identity_id',),
