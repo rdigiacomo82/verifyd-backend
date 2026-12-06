@@ -13,6 +13,10 @@ def normalize(email):
     email=email.strip().lower()
     if len(email)>254 or not is_valid_email(email):
         raise HTTPException(422,detail="Enter a valid email address.")
+    if os.getenv("VERIFYD_DOCS_BULK_PILOT_ONLY","").strip().lower() in {"1","true"}:
+        allowed={v.strip().lower() for v in os.getenv("VERIFYD_DOCS_BULK_PILOT_EMAILS","").split(",") if v.strip()}
+        if email not in allowed:
+            raise HTTPException(403,detail="Bulk intake is restricted to approved test accounts.")
     return email
 
 def setup(cur):
