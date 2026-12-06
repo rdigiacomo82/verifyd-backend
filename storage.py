@@ -52,6 +52,31 @@ def _get_client():
     )
 
 
+def private_docs_id(job_id):
+    return str(job_id).lower().startswith(("docs-", "docschild-"))
+
+def private_docs_bucket():
+    bucket = os.environ.get("R2_DOCS_PRIVATE_BUCKET", "").strip()
+    if not bucket or bucket == BUCKET:
+        raise RuntimeError("Dedicated Docs private bucket required")
+    return bucket
+
+def docs_storage_target(job_id):
+    if not private_docs_id(job_id):
+        return _get_client(), BUCKET
+    bucket = private_docs_bucket()
+    key = os.environ.get("R2_DOCS_ACCESS_KEY_ID", "")
+    secret = os.environ.get("R2_DOCS_SECRET_KEY", "")
+    if not ACCOUNT_ID or not key or not secret:
+        raise RuntimeError("Dedicated Docs R2 credentials required")
+    return boto3.client("s3", endpoint_url=R2_ENDPOINT, aws_access_key_id=key,
+        aws_secret_access_key=secret, config=Config(signature_version="s3v4"), region_name="auto"), bucket
+
+def docs_storage_key_target(key):
+    import re
+    name = str(key).rsplit("/", 1)[-1]
+    return docs_storage_target(name.split(".", 1)[0])
+
 def _content_type_for_path(path: str, default: str = "application/octet-stream") -> str:
     guessed, _ = mimetypes.guess_type(path or "")
     return guessed or default
@@ -72,30 +97,30 @@ def upload_video(job_id: str, file_path: str, filename: str) -> str:
     suffix = os.path.splitext(filename)[1] or ".mp4"
     key    = f"uploads/{job_id}{suffix}"
 
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     client.upload_file(
         file_path,
-        BUCKET,
+        bucket,
         key,
         ExtraArgs={"ContentType": _content_type_for_path(filename, "application/octet-stream")},
     )
-    log.info("storage: uploaded %s → r2://%s/%s", filename, BUCKET, key)
+    log.info("storage: uploaded %s → r2://%s/%s", filename, bucket, key)
     return key
 
 # ── Download raw video/file upload ────────────────────────────
 def download_video(key: str, dest_path: str) -> None:
     """Download a staged upload from R2 to dest_path."""
-    client = _get_client()
-    client.download_file(BUCKET, key, dest_path)
-    log.info("storage: downloaded r2://%s/%s → %s", BUCKET, key, dest_path)
+    client, bucket = docs_storage_key_target(key)
+    client.download_file(bucket, key, dest_path)
+    log.info("storage: downloaded r2://%s/%s → %s", bucket, key, dest_path)
 
 # ── Delete raw video/file upload ──────────────────────────────
 def delete_video(key: str) -> None:
     """Delete a staged upload from R2 (call after worker finishes)."""
     try:
-        client = _get_client()
-        client.delete_object(Bucket=BUCKET, Key=key)
-        log.info("storage: deleted r2://%s/%s", BUCKET, key)
+        client, bucket = docs_storage_key_target(key)
+        client.delete_object(Bucket=bucket, Key=key)
+        log.info("storage: deleted r2://%s/%s", bucket, key)
     except Exception as e:
         log.warning("storage: delete failed for %s: %s", key, e)
 
@@ -114,21 +139,23 @@ _LOOKUP_PLAN_ORDER = ["pro", "creator", "enterprise", "free"]
 def upload_certified(job_id: str, cert_path: str, plan: str = "free") -> str:
     """Upload a certified (stamped) video to R2."""
     key = f"certified/{plan}/{job_id}.mp4"
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     client.upload_file(
         cert_path,
-        BUCKET,
+        bucket,
         key,
         ExtraArgs={
             "ContentType": "video/mp4",
             "Metadata": {"plan": plan, "job_id": job_id},
         },
     )
-    log.info("storage: uploaded certified video → r2://%s/%s (plan=%s)", BUCKET, key, plan)
+    log.info("storage: uploaded certified video → r2://%s/%s (plan=%s)", bucket, key, plan)
     return key
 
 # ── Generate presigned download URL ──────────────────────────
 def get_download_url(job_id: str, expires: int = CERT_URL_TTL) -> str:
+    if private_docs_id(job_id):
+        raise RuntimeError("Private Docs artifacts cannot receive shareable URLs")
     key = get_certified_key(job_id)
     if PUBLIC_URL:
         return f"{PUBLIC_URL.rstrip('/')}/{key}"
@@ -141,10 +168,10 @@ def get_download_url(job_id: str, expires: int = CERT_URL_TTL) -> str:
 
 # ── Check if certified video exists ──────────────────────────
 def certified_exists(job_id: str) -> bool:
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         try:
-            client.head_object(Bucket=BUCKET, Key=f"certified/{plan}/{job_id}.mp4")
+            client.head_object(Bucket=bucket, Key=f"certified/{plan}/{job_id}.mp4")
             return True
         except Exception:
             continue
@@ -152,11 +179,11 @@ def certified_exists(job_id: str) -> bool:
 
 
 def get_certified_key(job_id: str) -> str:
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         key = f"certified/{plan}/{job_id}.mp4"
         try:
-            client.head_object(Bucket=BUCKET, Key=key)
+            client.head_object(Bucket=bucket, Key=key)
             return key
         except Exception:
             continue
@@ -174,17 +201,17 @@ def upload_certified_photo(job_id: str, cert_path: str,
     content_type = content_types.get(ext.lower(), "image/jpeg")
     key = f"certified-photos/{plan}/{job_id}{ext}"
 
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     client.upload_file(
         cert_path,
-        BUCKET,
+        bucket,
         key,
         ExtraArgs={
             "ContentType": content_type,
             "Metadata": {"plan": plan, "job_id": job_id, "type": "photo"},
         },
     )
-    log.info("storage: uploaded certified photo → r2://%s/%s (plan=%s)", BUCKET, key, plan)
+    log.info("storage: uploaded certified photo → r2://%s/%s (plan=%s)", bucket, key, plan)
     return key
 
 
@@ -192,26 +219,26 @@ def upload_certified_photo(job_id: str, cert_path: str,
 def upload_certified_document(job_id: str, cert_path: str, plan: str = "free") -> str:
     """Upload a certified/stamped document PDF to R2."""
     key = f"certified-documents/{plan}/{job_id}.pdf"
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     client.upload_file(
         cert_path,
-        BUCKET,
+        bucket,
         key,
         ExtraArgs={
             "ContentType": "application/pdf",
             "Metadata": {"plan": plan, "job_id": job_id, "type": "document"},
         },
     )
-    log.info("storage: uploaded certified document → r2://%s/%s (plan=%s)", BUCKET, key, plan)
+    log.info("storage: uploaded certified document → r2://%s/%s (plan=%s)", bucket, key, plan)
     return key
 
 
 def certified_document_exists(job_id: str) -> bool:
     """Check whether a certified document exists in R2 (any plan subfolder)."""
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         try:
-            client.head_object(Bucket=BUCKET, Key=f"certified-documents/{plan}/{job_id}.pdf")
+            client.head_object(Bucket=bucket, Key=f"certified-documents/{plan}/{job_id}.pdf")
             return True
         except Exception:
             continue
@@ -220,11 +247,11 @@ def certified_document_exists(job_id: str) -> bool:
 
 def get_certified_document_key(job_id: str) -> str:
     """Find the R2 key for a certified document across plan subfolders."""
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         key = f"certified-documents/{plan}/{job_id}.pdf"
         try:
-            client.head_object(Bucket=BUCKET, Key=key)
+            client.head_object(Bucket=bucket, Key=key)
             return key
         except Exception:
             continue
@@ -233,6 +260,8 @@ def get_certified_document_key(job_id: str) -> str:
 
 def get_document_download_url(job_id: str, expires: int = CERT_URL_TTL) -> str:
     """Generate a presigned URL for downloading a certified document PDF."""
+    if private_docs_id(job_id):
+        raise RuntimeError("Private Docs artifacts cannot receive shareable URLs")
     key = get_certified_document_key(job_id)
     if PUBLIC_URL:
         return f"{PUBLIC_URL.rstrip('/')}/{key}"
@@ -264,43 +293,45 @@ def upload_certified_audio(job_id: str, cert_path: str, plan: str = "free", ext:
         ".webm": "audio/webm",
     }
     key = f"certified-audio/{plan}/{job_id}{ext}"
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     client.upload_file(
         cert_path,
-        BUCKET,
+        bucket,
         key,
         ExtraArgs={
             "ContentType": content_types.get(ext, "application/octet-stream"),
             "Metadata": {"plan": plan, "job_id": job_id, "type": "audio", "ext": ext.lstrip(".")},
         },
     )
-    log.info("storage: uploaded certified audio → r2://%s/%s (plan=%s)", BUCKET, key, plan)
+    log.info("storage: uploaded certified audio → r2://%s/%s (plan=%s)", bucket, key, plan)
     return key
 
 def certified_audio_exists(job_id: str) -> bool:
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         for ext in (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".webm"):
             try:
-                client.head_object(Bucket=BUCKET, Key=f"certified-audio/{plan}/{job_id}{ext}")
+                client.head_object(Bucket=bucket, Key=f"certified-audio/{plan}/{job_id}{ext}")
                 return True
             except Exception:
                 continue
     return False
 
 def get_certified_audio_key(job_id: str) -> str:
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         for ext in (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".webm"):
             key = f"certified-audio/{plan}/{job_id}{ext}"
             try:
-                client.head_object(Bucket=BUCKET, Key=key)
+                client.head_object(Bucket=bucket, Key=key)
                 return key
             except Exception:
                 continue
     return f"certified-audio/free/{job_id}.mp3"
 
 def get_audio_download_url(job_id: str, expires: int = CERT_URL_TTL) -> str:
+    if private_docs_id(job_id):
+        raise RuntimeError("Private Docs artifacts cannot receive shareable URLs")
     key = get_certified_audio_key(job_id)
     if PUBLIC_URL:
         return f"{PUBLIC_URL.rstrip('/')}/{key}"
@@ -321,10 +352,10 @@ def upload_certified_file_package(job_id: str, package_path: str, plan: str = "f
     Stored at certified-files/{plan}/{job_id}.zip.
     """
     key = f"certified-files/{plan}/{job_id}.zip"
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     client.upload_file(
         package_path,
-        BUCKET,
+        bucket,
         key,
         ExtraArgs={
             "ContentType": "application/zip",
@@ -336,16 +367,16 @@ def upload_certified_file_package(job_id: str, package_path: str, plan: str = "f
             },
         },
     )
-    log.info("storage: uploaded certified file package → r2://%s/%s (plan=%s)", BUCKET, key, plan)
+    log.info("storage: uploaded certified file package → r2://%s/%s (plan=%s)", bucket, key, plan)
     return key
 
 
 def certified_file_package_exists(job_id: str) -> bool:
     """Check whether a universal certified file package exists in R2."""
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         try:
-            client.head_object(Bucket=BUCKET, Key=f"certified-files/{plan}/{job_id}.zip")
+            client.head_object(Bucket=bucket, Key=f"certified-files/{plan}/{job_id}.zip")
             return True
         except Exception:
             continue
@@ -354,11 +385,11 @@ def certified_file_package_exists(job_id: str) -> bool:
 
 def get_certified_file_package_key(job_id: str) -> str:
     """Find the R2 key for a universal certified file package."""
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         key = f"certified-files/{plan}/{job_id}.zip"
         try:
-            client.head_object(Bucket=BUCKET, Key=key)
+            client.head_object(Bucket=bucket, Key=key)
             return key
         except Exception:
             continue
@@ -367,6 +398,8 @@ def get_certified_file_package_key(job_id: str) -> str:
 
 def get_certified_file_package_download_url(job_id: str, expires: int = CERT_URL_TTL) -> str:
     """Generate a presigned URL for downloading a universal certified file package."""
+    if private_docs_id(job_id):
+        raise RuntimeError("Private Docs artifacts cannot receive shareable URLs")
     key = get_certified_file_package_key(job_id)
     if PUBLIC_URL:
         return f"{PUBLIC_URL.rstrip('/')}/{key}"
@@ -387,41 +420,43 @@ def get_certified_file_package_download_url(job_id: str, expires: int = CERT_URL
 def upload_trust_desk_package(job_id: str, package_path: str, plan: str = "free") -> str:
     """Upload a Trust Desk return package ZIP to R2."""
     key = f"trust-desk/{plan}/{job_id}.zip"
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     client.upload_file(
         package_path,
-        BUCKET,
+        bucket,
         key,
         ExtraArgs={
             "ContentType": "application/zip",
             "Metadata": {"plan": plan, "job_id": job_id, "type": "trust_desk_package"},
         },
     )
-    log.info("storage: uploaded Trust Desk package → r2://%s/%s (plan=%s)", BUCKET, key, plan)
+    log.info("storage: uploaded Trust Desk package → r2://%s/%s (plan=%s)", bucket, key, plan)
     return key
 
 def trust_desk_package_exists(job_id: str) -> bool:
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         try:
-            client.head_object(Bucket=BUCKET, Key=f"trust-desk/{plan}/{job_id}.zip")
+            client.head_object(Bucket=bucket, Key=f"trust-desk/{plan}/{job_id}.zip")
             return True
         except Exception:
             continue
     return False
 
 def get_trust_desk_package_key(job_id: str) -> str:
-    client = _get_client()
+    client, bucket = docs_storage_target(job_id)
     for plan in _PLAN_ORDER:
         key = f"trust-desk/{plan}/{job_id}.zip"
         try:
-            client.head_object(Bucket=BUCKET, Key=key)
+            client.head_object(Bucket=bucket, Key=key)
             return key
         except Exception:
             continue
     return f"trust-desk/free/{job_id}.zip"
 
 def get_trust_desk_download_url(job_id: str, expires: int = CERT_URL_TTL) -> str:
+    if private_docs_id(job_id):
+        raise RuntimeError("Private Docs artifacts cannot receive shareable URLs")
     key = get_trust_desk_package_key(job_id)
     if PUBLIC_URL:
         return f"{PUBLIC_URL.rstrip('/')}/{key}"
