@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from database import get_db, is_valid_email
 from emailer import send_otp_email
+from trust_voice_handle_certificates import issue
 from legacy_security import encode_otp, generate_otp, matches_otp
 from trust_voice_identity import (
     _ensure_identity_schema, _now_iso, _require_enabled,
@@ -104,14 +105,14 @@ def verify(data: VerifiedIntent, response: Response):
 
 
 def _apply(cur, action, email, owner, handle, lower):
-    cur.execute("""SELECT handle,handle_lower FROM verifyd_identities
+    cur.execute("""SELECT id,handle,handle_lower FROM verifyd_identities
         WHERE email_lower=%s AND status='handle_only' FOR UPDATE""", (owner,))
     existing = cur.fetchone()
     if action == "delete":
         cur.execute("DELETE FROM verifyd_identities WHERE email_lower=%s AND status='handle_only'", (owner,))
         return {"message": "You have no standalone reservation now."}
     if existing:
-        return {"message": "Your registered handle is @" + existing["handle"] + "."}
+        return {"message": "Your registered handle is @" + existing["handle"] + ".", "certificate": issue(cur, existing["id"])}
     if action == "retrieve":
         return {"message": "No standalone reservation was found for this email."}
     # Share the existing case-insensitive unique index with every legacy writer.
@@ -125,9 +126,9 @@ def _apply(cur, action, email, owner, handle, lower):
     cur.execute("""INSERT INTO verifyd_identities
         (id,email_lower,handle,handle_lower,display_name,status,can_receive_calls,email_verified,created_at,updated_at)
         VALUES (%s,%s,%s,%s,%s,'handle_only',FALSE,FALSE,%s,%s)
-        ON CONFLICT DO NOTHING RETURNING handle""",
+        ON CONFLICT DO NOTHING RETURNING id,handle""",
         ("handle_" + uuid.uuid4().hex, owner, handle, lower, handle, now, now))
     row = cur.fetchone()
     if not row:
         return {"message": "Reservation conflicted with another claim. Retrieve yours or try another name."}
-    return {"message": "Registered @" + row["handle"] + "."}
+    return {"message": "Registered @" + row["handle"] + ".", "certificate": issue(cur, row["id"])}

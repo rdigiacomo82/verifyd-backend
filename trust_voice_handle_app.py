@@ -21,6 +21,8 @@ from trust_voice_handle_registration import router as registration_router
 
 router = APIRouter(prefix="/trust-voice/handle-app", tags=["VeriFYD Handle"])
 router.include_router(registration_router)
+from trust_voice_handle_certificates import router as certificate_router, issue
+router.include_router(certificate_router)
 VERSION = "1.0.0"
 _TRUE = {"1", "true", "yes", "on"}
 _RESERVED_REVIEW_EMAILS = {"principal@vfvid.com", "appreview@vfvid.com", "slpdemo@vfvid.com"}
@@ -64,7 +66,9 @@ def _personal_owner(identity):
         if _school_managed_handle_reserved(cur, handle):
             raise HTTPException(403, detail={"error": "school_managed_account"})
         _seed_identity(cur, identity_id, handle, "authenticated_owner")
+        certificate = issue(cur, identity_id)
     return {
+        "certificate": certificate,
         "handle": "@" + str(identity.get("handle") or handle),
         "qualified_handle": "@" + handle + "@vfvid.com",
         "namespace": "vfvid.com",

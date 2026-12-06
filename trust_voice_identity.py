@@ -463,9 +463,19 @@ def claim_identity(payload: ClaimIdentityRequest):
         row = cur.fetchone()
 
     identity = _public_identity(dict(row))
+    certificate = None
+    # Issuance is supplemental; a certificate outage must not undo a claim.
+    try:
+        from trust_voice_handle_certificates import issue, enabled
+        if enabled():
+            with get_db() as conn:
+                certificate = issue(conn.cursor(), identity["identity_id"])
+    except Exception:
+        log.warning("Handle certificate issuance unavailable; owner retrieval can retry")
     log.info("Trust Voice identity claimed: %s by %s", identity["handle"], email)
     return {
         "created": True,
         "identity": identity,
         "next_phase": "voice_calling_not_enabled_yet",
+        "certificate": certificate,
     }
