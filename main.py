@@ -1606,6 +1606,11 @@ def docs_bulk_request_code(email: str = Form(...)):
     from docs_bulk_auth import request_code
     return request_code(email)
 
+@app.post("/docs/bulk/recover")
+def docs_bulk_recover(email: str = Form(...), code: str = Form(...), job_id: str = Form(...)):
+    from docs_bulk_auth import recover_access
+    return JSONResponse(recover_access(email, code, job_id), headers={"Cache-Control":"no-store"})
+
 @app.post("/docs/bulk/upload")
 async def docs_bulk_upload(file: UploadFile = File(...), email: str = Form(...),
                            code: str = Form(...), organization_name: str = Form(""),
@@ -1717,7 +1722,7 @@ async def _upload_trust_desk_zip(file, email, organization, organization_name,
     try:
         if fresh_email_proof:
             from docs_bulk_auth import create_access
-            access_token = create_access(job_id)
+            access_token = create_access(job_id, email)
         enqueue_trust_desk_zip(
             job_id=job_id,
             raw_path=raw_path,
