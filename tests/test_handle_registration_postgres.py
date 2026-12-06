@@ -7,6 +7,8 @@ from pydantic import ValidationError
 import trust_voice_handle_registration as h
 from trust_voice_identity import handle_availability,lookup_handle
 def test_handle_reservation_lifecycle(monkeypatch):
+    monkeypatch.setenv('VERIFYD_HANDLE_CERTIFICATES_ENABLED','true')
+    from trust_voice_handle_certificates import verify_certificate
     sent={}
     def mail(email,code):
         sent[email]=code
@@ -29,7 +31,12 @@ def test_handle_reservation_lifecycle(monkeypatch):
     denied(lambda:verify(form(action="delete",handle="")),400)
     wrong="111111" if sent[a.email]!="111111" else "222222"
     denied(lambda:verify(a,wrong),400)
-    assert verify(a)["message"]=="Registered @CedarTest."
+    claimed=verify(a)
+    assert claimed["message"]=="Registered @CedarTest."
+    certificate=claimed["certificate"]
+    ref=certificate["reference"]
+    assert verify_certificate(ref,Response())==certificate
+    assert "email" not in certificate and "identity_id" not in certificate
     denied(lambda:verify(a),400)
     assert not handle_availability("cedartest")["available"]
     denied(lambda:lookup_handle("cedartest"),404)
@@ -37,7 +44,12 @@ def test_handle_reservation_lifecycle(monkeypatch):
     assert "conflicted" in verify(b)["message"]
     for action in ["retrieve","delete"]:
         m=form(action=action,handle="");h.request_code(m)
-        result=verify(m)["message"]
+        payload=verify(m)
+        result=payload["message"]
+        if action=="retrieve":
+            assert payload["certificate"]==certificate
+        else:
+            denied(lambda:verify_certificate(ref,Response()),404)
         assert ("CedarTest" in result if action=="retrieve" else "no standalone" in result)
     assert handle_availability("cedartest")["available"]
     print("PASS: age rejection, consent schema, resend limit, purpose-bound codes, failed code, claim, replay denial, unique namespace, private lookup, retrieval, deletion and reavailability")
