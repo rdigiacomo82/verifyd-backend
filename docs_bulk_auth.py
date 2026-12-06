@@ -59,3 +59,42 @@ def consume_code(email,code):
     if not valid:
         raise HTTPException(403,detail="Invalid, expired or used code. Request a fresh code if needed.")
     return email
+
+# Job-scoped proof issued only after successful upload OTP. Store a digest, not the token.
+import hashlib
+import secrets
+import hmac
+import re
+
+def is_docs_job(job_id):
+    return str(job_id).lower().startswith("docs-")
+
+def create_access(job_id):
+    token=secrets.token_urlsafe(32)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_docs_bulk_access_schema_v1'))")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_docs_bulk_access (
+            job_id TEXT PRIMARY KEY, token_digest TEXT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL)""")
+        cur.execute("""INSERT INTO verifyd_docs_bulk_access VALUES
+            (%s,%s,NOW()+interval '24 hours')""",
+            (job_id,hashlib.sha256(token.encode()).hexdigest()))
+    return token
+
+def require_access(job_id, authorization):
+    require_enabled()
+    if not re.fullmatch(r"docs-[a-f0-9-]{36}",job_id) or not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(404,detail="Package not available.")
+    token=authorization[7:]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}",token):
+        raise HTTPException(404,detail="Package not available.")
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('public.verifyd_docs_bulk_access') AS present")
+        if not cur.fetchone()["present"]:
+            raise HTTPException(404,detail="Package not available.")
+        cur.execute("SELECT token_digest FROM verifyd_docs_bulk_access WHERE job_id=%s AND expires_at>NOW()",(job_id,))
+        row=cur.fetchone()
+    if not row or not hmac.compare_digest(row["token_digest"],hashlib.sha256(token.encode()).hexdigest()):
+        raise HTTPException(404,detail="Package not available.")
