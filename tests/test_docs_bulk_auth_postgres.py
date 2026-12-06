@@ -92,3 +92,18 @@ def test_my_packages_owner_scope(monkeypatch):
         with get_db() as conn:
             conn.cursor().execute("DELETE FROM verifyd_docs_bulk_access WHERE job_id IN (%s,%s,%s)",(a,b,c))
             conn.cursor().execute("DELETE FROM verifyd_docs_bulk_challenges WHERE email=%s",(owner,))
+
+
+def test_restricted_pilot_mailboxes(monkeypatch):
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_ENABLED","true")
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_PILOT_ONLY","true")
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_PILOT_EMAILS","pilot@example.test")
+    assert bulk.normalize("PILOT@example.test")=="pilot@example.test"
+    with pytest.raises(HTTPException) as exc:
+        bulk.request_code("other@example.test")
+    assert exc.value.status_code==403
+    with pytest.raises(HTTPException):
+        bulk.consume_code("other@example.test","123456")
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_PILOT_EMAILS","")
+    with pytest.raises(HTTPException):
+        bulk.normalize("pilot@example.test")
