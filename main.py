@@ -1598,6 +1598,28 @@ async def upload_trust_desk_zip(
     case_number: str = Form(""),
     notes: str = Form(""),
 ):
+    return await _upload_trust_desk_zip(file, email, organization, organization_name,
+                                       submitter_name, case_number, notes)
+
+@app.post("/docs/bulk/request-code")
+def docs_bulk_request_code(email: str = Form(...)):
+    from docs_bulk_auth import request_code
+    return request_code(email)
+
+@app.post("/docs/bulk/upload")
+async def docs_bulk_upload(file: UploadFile = File(...), email: str = Form(...),
+                           code: str = Form(...), organization_name: str = Form(""),
+                           submitter_name: str = Form(""), case_number: str = Form(""),
+                           notes: str = Form("")):
+    from docs_bulk_auth import consume_code
+    from starlette.concurrency import run_in_threadpool
+    verified_email = await run_in_threadpool(consume_code, email, code)
+    return await _upload_trust_desk_zip(file, verified_email, "", organization_name,
+                                       submitter_name, case_number, notes,
+                                       fresh_email_proof=True)
+
+async def _upload_trust_desk_zip(file, email, organization, organization_name,
+                                 submitter_name, case_number, notes, *, fresh_email_proof=False):
     """
     Trust Desk ZIP intake endpoint.
 
@@ -1625,7 +1647,7 @@ async def upload_trust_desk_zip(
     if not is_deliverable:
         return JSONResponse({"error": reason}, status_code=400)
 
-    if not is_email_verified(email):
+    if not fresh_email_proof and not is_email_verified(email):
         return JSONResponse({
             "error": "email_not_verified",
             "message": "Please verify your email address before submitting a Trust Desk package.",
@@ -1665,7 +1687,8 @@ async def upload_trust_desk_zip(
             "plan": user_plan,
         }, status_code=413)
 
-    job_id = str(uuid.uuid4())
+    job_id = ("docs-" if fresh_email_proof else "") + str(uuid.uuid4())
+    access_token = None
     safe_name = os.path.basename(file.filename or "trust-desk-package.zip")
     raw_path = f"{UPLOAD_DIR}/{job_id}_{safe_name}"
 
@@ -1692,6 +1715,9 @@ async def upload_trust_desk_zip(
     )
 
     try:
+        if fresh_email_proof:
+            from docs_bulk_auth import create_access
+            access_token = create_access(job_id)
         enqueue_trust_desk_zip(
             job_id=job_id,
             raw_path=raw_path,
@@ -1706,6 +1732,7 @@ async def upload_trust_desk_zip(
             "trust_desk_job_id": job_id,
             "job_id": job_id,
             "status": "queued",
+            **({"access_token": access_token} if fresh_email_proof else {}),
             "message": "Trust Desk ZIP package received and queued for intake processing.",
         })
     except Exception as exc:
@@ -1925,6 +1952,9 @@ async def upload_document(file: UploadFile = File(...), email: str = Form(...)):
 @app.get("/download-trust-desk/{cid}")
 def download_trust_desk_package(cid: str):
     """Download the Trust Desk return package ZIP."""
+    from docs_bulk_auth import is_docs_job
+    if is_docs_job(cid):
+        return JSONResponse({"error": "Use authorized Docs package retrieval."}, status_code=404)
     try:
         from storage import get_trust_desk_download_url, trust_desk_package_exists
         if not trust_desk_package_exists(cid):
@@ -1937,6 +1967,28 @@ def download_trust_desk_package(cid: str):
         log.warning("download-trust-desk failed for %s: %s", cid, exc)
         return JSONResponse({"error": "Unable to prepare Trust Desk package download."}, status_code=500)
 
+
+@app.get("/docs/bulk/download/{job_id}")
+def docs_bulk_download(job_id: str, authorization: str = Header(default="")):
+    from docs_bulk_auth import require_access
+    from storage import _get_client, BUCKET, get_trust_desk_package_key
+    from fastapi.responses import StreamingResponse
+    require_access(job_id, authorization)
+    result = get_job_result(job_id) or {}
+    if result.get("job_status") != "complete" or result.get("media_type") != "trust_desk":
+        return JSONResponse({"error": "Package not ready."}, status_code=409)
+    try:
+        obj = _get_client().get_object(Bucket=BUCKET, Key=get_trust_desk_package_key(job_id))
+    except Exception:
+        return JSONResponse({"error": "Package unavailable."}, status_code=404)
+    body = obj["Body"]
+    def chunks():
+        try:
+            yield from body.iter_chunks(chunk_size=1024*1024)
+        finally:
+            body.close()
+    return StreamingResponse(chunks(), media_type="application/zip", headers={
+        "Cache-Control":"no-store", "Content-Disposition":'attachment; filename="VeriFYD_Docs_Return.zip"'})
 
 @app.get("/download-document/{cid}")
 async def download_document(cid: str):
@@ -3538,13 +3590,16 @@ def vault_lookup(vault_key: str):
 
 
 @app.get("/job-status/{job_id}")
-def job_status(job_id: str):
+def job_status(job_id: str, authorization: str = Header(default="")):
     """Poll endpoint for async frontends.
 
     Backward-compatible response:
     - status / job_status / job_state = lifecycle state used for polling
     - result_status / display_status / verdict_status = visible result-card title
     """
+    from docs_bulk_auth import is_docs_job, require_access
+    if is_docs_job(job_id):
+        require_access(job_id, authorization)
     result = get_job_result(job_id)
 
     if not result or result.get("job_status") == "not_found":
@@ -3639,6 +3694,10 @@ def job_status(job_id: str):
             if not result_copy.get("share_url"):
                 result_copy["share_url"] = result_copy.get("download_url")
 
+    if is_docs_job(job_id):
+        result_copy.pop("download_url", None)
+        result_copy.pop("share_url", None)
+        return JSONResponse(result_copy, headers={"Cache-Control": "no-store"})
     return JSONResponse(result_copy)
 
 
@@ -6907,6 +6966,9 @@ async def send_trust_desk_email(request: Request):
         return JSONResponse({"detail": "invalid_json"}, status_code=400)
 
     trust_desk_job_id = str(_trust_desk_payload_value(payload, "trust_desk_job_id", "job_id", "id")).strip()
+    from docs_bulk_auth import is_docs_job
+    if is_docs_job(trust_desk_job_id):
+        return JSONResponse({"detail":"docs_bulk_sharing_disabled"}, status_code=403)
     recipient_email = normalize_email(str(_trust_desk_payload_value(payload, "recipient_email", "to", "email")))
     recipient_name = str(_trust_desk_payload_value(payload, "recipient_name", "name", default="")).strip()
     sender_email = normalize_email(str(_trust_desk_payload_value(payload, "sender_email", "from_email", default="")))
@@ -6991,6 +7053,9 @@ async def vault_save_trust_desk(request: Request):
         payload = {}
 
     trust_desk_job_id = str(_trust_desk_payload_value(payload, "trust_desk_job_id", "job_id", "id")).strip()
+    from docs_bulk_auth import is_docs_job
+    if is_docs_job(trust_desk_job_id):
+        return JSONResponse({"detail":"docs_bulk_sharing_disabled"}, status_code=403)
     email = normalize_email(str(_trust_desk_payload_value(payload, "email", "sender_email", "submitter_email", default="")))
     notes = str(_trust_desk_payload_value(payload, "notes", "message", "note", default="")).strip()[:1000]
 
