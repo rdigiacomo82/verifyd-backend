@@ -1598,6 +1598,28 @@ async def upload_trust_desk_zip(
     case_number: str = Form(""),
     notes: str = Form(""),
 ):
+    return await _upload_trust_desk_zip(file, email, organization, organization_name,
+                                       submitter_name, case_number, notes)
+
+@app.post("/docs/bulk/request-code")
+def docs_bulk_request_code(email: str = Form(...)):
+    from docs_bulk_auth import request_code
+    return request_code(email)
+
+@app.post("/docs/bulk/upload")
+async def docs_bulk_upload(file: UploadFile = File(...), email: str = Form(...),
+                           code: str = Form(...), organization_name: str = Form(""),
+                           submitter_name: str = Form(""), case_number: str = Form(""),
+                           notes: str = Form("")):
+    from docs_bulk_auth import consume_code
+    from starlette.concurrency import run_in_threadpool
+    verified_email = await run_in_threadpool(consume_code, email, code)
+    return await _upload_trust_desk_zip(file, verified_email, "", organization_name,
+                                       submitter_name, case_number, notes,
+                                       fresh_email_proof=True)
+
+async def _upload_trust_desk_zip(file, email, organization, organization_name,
+                                 submitter_name, case_number, notes, *, fresh_email_proof=False):
     """
     Trust Desk ZIP intake endpoint.
 
@@ -1625,7 +1647,7 @@ async def upload_trust_desk_zip(
     if not is_deliverable:
         return JSONResponse({"error": reason}, status_code=400)
 
-    if not is_email_verified(email):
+    if not fresh_email_proof and not is_email_verified(email):
         return JSONResponse({
             "error": "email_not_verified",
             "message": "Please verify your email address before submitting a Trust Desk package.",
