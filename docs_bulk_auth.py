@@ -69,7 +69,7 @@ import re
 def is_docs_job(job_id):
     return str(job_id).lower().startswith("docs-")
 
-def create_access(job_id):
+def create_access(job_id, email=None):
     token=secrets.token_urlsafe(32)
     with get_db() as conn:
         cur=conn.cursor()
@@ -77,9 +77,12 @@ def create_access(job_id):
         cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_docs_bulk_access (
             job_id TEXT PRIMARY KEY, token_digest TEXT NOT NULL,
             expires_at TIMESTAMPTZ NOT NULL)""")
-        cur.execute("""INSERT INTO verifyd_docs_bulk_access VALUES
-            (%s,%s,NOW()+interval '24 hours')""",
-            (job_id,hashlib.sha256(token.encode()).hexdigest()))
+        cur.execute("ALTER TABLE verifyd_docs_bulk_access ADD COLUMN IF NOT EXISTS owner_email TEXT")
+        cur.execute("ALTER TABLE verifyd_docs_bulk_access ADD COLUMN IF NOT EXISTS recover_until TIMESTAMPTZ")
+        cur.execute("""INSERT INTO verifyd_docs_bulk_access
+            (job_id,token_digest,expires_at,owner_email,recover_until)
+            VALUES (%s,%s,NOW()+interval '24 hours',%s,NOW()+interval '6 days')""",
+            (job_id,hashlib.sha256(token.encode()).hexdigest(),normalize(email) if email else None))
     return token
 
 def require_access(job_id, authorization):
@@ -98,3 +101,23 @@ def require_access(job_id, authorization):
         row=cur.fetchone()
     if not row or not hmac.compare_digest(row["token_digest"],hashlib.sha256(token.encode()).hexdigest()):
         raise HTTPException(404,detail="Package not available.")
+
+
+def recover_access(email, code, job_id):
+    """Fresh mailbox proof and exact job binding; rotate the old credential."""
+    email=consume_code(email,code)
+    if not re.fullmatch(r"docs-[a-f0-9-]{36}",job_id):
+        raise HTTPException(404,detail="Package not available.")
+    token=secrets.token_urlsafe(32)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('public.verifyd_docs_bulk_access') AS present")
+        if not cur.fetchone()["present"]:
+            raise HTTPException(404,detail="Package not available.")
+        cur.execute("""UPDATE verifyd_docs_bulk_access
+            SET token_digest=%s,expires_at=LEAST(recover_until,NOW()+interval '24 hours')
+            WHERE job_id=%s AND owner_email=%s AND recover_until>NOW()
+            RETURNING job_id""",(hashlib.sha256(token.encode()).hexdigest(),job_id,email))
+        if not cur.fetchone():
+            raise HTTPException(404,detail="Package not available.")
+    return {"job_id":job_id,"access_token":token}
