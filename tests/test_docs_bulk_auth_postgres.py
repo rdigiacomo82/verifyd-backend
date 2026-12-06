@@ -38,3 +38,25 @@ def test_fresh_docs_code_lifecycle(monkeypatch):
     denied(lambda: bulk.consume_code(email, code),403)
     with get_db() as conn:
         conn.cursor().execute("DELETE FROM verifyd_docs_bulk_challenges WHERE email=%s",(email,))
+
+
+def test_job_access_scope_and_expiry(monkeypatch):
+    import uuid
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_ENABLED","true")
+    a="docs-"+str(uuid.uuid4())
+    b="docs-"+str(uuid.uuid4())
+    token=bulk.create_access(a)
+    assert bulk.is_docs_job(a)
+    assert not bulk.is_docs_job(str(uuid.uuid4()))
+    bulk.require_access(a,"Bearer "+token)
+    for job,auth in [(a,""),(b,"Bearer "+token),(a,"Bearer "+"x"*43)]:
+        with pytest.raises(HTTPException) as exc:
+            bulk.require_access(job,auth)
+        assert exc.value.status_code==404
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("UPDATE verifyd_docs_bulk_access SET expires_at=NOW()-interval '1 second' WHERE job_id=%s",(a,))
+    with pytest.raises(HTTPException):
+        bulk.require_access(a,"Bearer "+token)
+    with get_db() as conn:
+        conn.cursor().execute("DELETE FROM verifyd_docs_bulk_access WHERE job_id=%s",(a,))
