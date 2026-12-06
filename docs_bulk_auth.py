@@ -69,7 +69,7 @@ import re
 def is_docs_job(job_id):
     return str(job_id).lower().startswith("docs-")
 
-def create_access(job_id, email=None):
+def create_access(job_id, email=None, filename='', case_number=''):
     token=secrets.token_urlsafe(32)
     with get_db() as conn:
         cur=conn.cursor()
@@ -79,10 +79,13 @@ def create_access(job_id, email=None):
             expires_at TIMESTAMPTZ NOT NULL)""")
         cur.execute("ALTER TABLE verifyd_docs_bulk_access ADD COLUMN IF NOT EXISTS owner_email TEXT")
         cur.execute("ALTER TABLE verifyd_docs_bulk_access ADD COLUMN IF NOT EXISTS recover_until TIMESTAMPTZ")
+        cur.execute("ALTER TABLE verifyd_docs_bulk_access ADD COLUMN IF NOT EXISTS filename TEXT NOT NULL DEFAULT ''")
+        cur.execute("ALTER TABLE verifyd_docs_bulk_access ADD COLUMN IF NOT EXISTS case_number TEXT NOT NULL DEFAULT ''")
+        cur.execute("ALTER TABLE verifyd_docs_bulk_access ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()")
         cur.execute("""INSERT INTO verifyd_docs_bulk_access
-            (job_id,token_digest,expires_at,owner_email,recover_until)
-            VALUES (%s,%s,NOW()+interval '24 hours',%s,NOW()+interval '6 days')""",
-            (job_id,hashlib.sha256(token.encode()).hexdigest(),normalize(email) if email else None))
+            (job_id,token_digest,expires_at,owner_email,recover_until,filename,case_number)
+            VALUES (%s,%s,NOW()+interval '24 hours',%s,NOW()+interval '6 days',%s,%s)""",
+            (job_id,hashlib.sha256(token.encode()).hexdigest(),normalize(email) if email else None,filename[:255],case_number[:200]))
     return token
 
 def require_access(job_id, authorization):
@@ -121,3 +124,29 @@ def recover_access(email, code, job_id):
         if not cur.fetchone():
             raise HTTPException(404,detail="Package not available.")
     return {"job_id":job_id,"access_token":token}
+
+
+def my_packages(email, code):
+    """List only the verified mailbox's recoverable jobs; rotate job proofs."""
+    email=consume_code(email,code)
+    packages=[]
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('public.verifyd_docs_bulk_access') AS present")
+        if not cur.fetchone()["present"]:
+            return {"packages":[]}
+        cur.execute("""SELECT job_id,filename,case_number,submitted_at,recover_until
+            FROM verifyd_docs_bulk_access
+            WHERE owner_email=%s AND recover_until>NOW()
+            ORDER BY submitted_at DESC,job_id LIMIT 101 FOR UPDATE""",(email,))
+        rows=cur.fetchall()
+        for row in rows[:100]:
+            token=secrets.token_urlsafe(32)
+            cur.execute("""UPDATE verifyd_docs_bulk_access SET token_digest=%s,
+                expires_at=LEAST(recover_until,NOW()+interval '24 hours')
+                WHERE job_id=%s AND owner_email=%s""",
+                (hashlib.sha256(token.encode()).hexdigest(),row["job_id"],email))
+            packages.append({"job_id":row["job_id"],"filename":row["filename"],
+                "case_number":row["case_number"],"submitted_at":str(row["submitted_at"]),
+                "recover_until":str(row["recover_until"]),"access_token":token})
+    return {"packages":packages,"has_more":len(rows)>100}
