@@ -60,3 +60,35 @@ def test_job_access_scope_and_expiry(monkeypatch):
         bulk.require_access(a,"Bearer "+token)
     with get_db() as conn:
         conn.cursor().execute("DELETE FROM verifyd_docs_bulk_access WHERE job_id=%s",(a,))
+
+
+def test_my_packages_owner_scope(monkeypatch):
+    import uuid
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_ENABLED","true")
+    owner="history-owner@example.test"
+    other="history-other@example.test"
+    a,b,c=["docs-"+str(uuid.uuid4()) for _ in range(3)]
+    old=bulk.create_access(a,owner,"one.zip","Project A")
+    bulk.create_access(b,other,"private.zip","Project B")
+    bulk.create_access(c,owner,"expired.zip","")
+    try:
+        with get_db() as conn:
+            conn.cursor().execute("UPDATE verifyd_docs_bulk_access SET recover_until=NOW()-interval '1 second' WHERE job_id=%s",(c,))
+        sent={}
+        monkeypatch.setattr(bulk,"send_otp_email",lambda email,code:(sent.update({email:code}) or True))
+        bulk.request_code(owner)
+        result=bulk.my_packages(owner,sent[owner])
+        assert [p["job_id"] for p in result["packages"]]==[a]
+        p=result["packages"][0]
+        assert p["filename"]=="one.zip" and p["case_number"]=="Project A"
+        bulk.require_access(a,"Bearer "+p["access_token"])
+        with pytest.raises(HTTPException):
+            bulk.require_access(a,"Bearer "+old)
+        with pytest.raises(HTTPException):
+            bulk.require_access(b,"Bearer "+p["access_token"])
+        with pytest.raises(HTTPException):
+            bulk.my_packages(owner,sent[owner])
+    finally:
+        with get_db() as conn:
+            conn.cursor().execute("DELETE FROM verifyd_docs_bulk_access WHERE job_id IN (%s,%s,%s)",(a,b,c))
+            conn.cursor().execute("DELETE FROM verifyd_docs_bulk_challenges WHERE email=%s",(owner,))
