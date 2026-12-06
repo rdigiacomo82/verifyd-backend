@@ -30,13 +30,13 @@ def public_record(row):
 def issue(cur, identity_id):
     if not enabled():
         return None
-    setup(cur)
     cur.execute("""SELECT id,handle_lower,created_at,status,email_verified
         FROM verifyd_identities WHERE id=%s FOR UPDATE""",(identity_id,))
     row=cur.fetchone()
     if not row or not (row["status"]=="handle_only" or
                       (row["status"]=="active" and row["email_verified"])):
         raise HTTPException(403,detail={"error":"certificate_ineligible"})
+    setup(cur)
     cur.execute("""INSERT INTO verifyd_handle_certificates
         (identity_id,reference,handle_lower,registered_at)
         VALUES (%s,%s,%s,%s) ON CONFLICT(identity_id) DO NOTHING""",
