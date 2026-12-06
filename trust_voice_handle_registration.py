@@ -14,7 +14,7 @@ from trust_voice_handle_certificates import issue
 from legacy_security import encode_otp, generate_otp, matches_otp
 from trust_voice_identity import (
     _ensure_identity_schema, _now_iso, _require_enabled,
-    _school_managed_handle_reserved, _validate_handle,
+    _school_managed_handle_reserved, _validate_handle, _handle_history_reserved,
 )
 
 router = APIRouter(prefix="/registration", tags=["VeriFYD Handle"])
@@ -25,7 +25,7 @@ You must be at least 13 and able to register independently where you live. If lo
 
 Choose a nickname without your real name, school or contact information. We use your email to deliver a verification code. We retain a derived identifier to match your email to your reservation. Other users can check whether a name is available. Registration does not provide a messaging account or enroll you in any other service.
 
-Use Manage reservation in the app to retrieve or delete your reservation with a fresh email code. Deletion releases the name. Local saved ideas can be removed individually. Data by Design LLC operates VeriFYD Handle.
+Use Manage reservation in the app to retrieve or delete your reservation with a fresh email code. Deletion removes your reservation and permanently retires the name to prevent impersonation. Local saved ideas can be removed individually. Data by Design LLC operates VeriFYD Handle.
 """
 
 
@@ -120,7 +120,7 @@ def _apply(cur, action, email, owner, handle, lower):
     cur.execute("SELECT 1 FROM verifyd_identities WHERE email_lower=%s", (email,))
     if cur.fetchone():
         return {"message": "This email already has a VeriFYD identity. Use its existing handle."}
-    if _school_managed_handle_reserved(cur, lower):
+    if _handle_history_reserved(cur, lower) or _school_managed_handle_reserved(cur, lower):
         return {"message": "That handle is reserved. Choose another."}
     now = _now_iso()
     cur.execute("""INSERT INTO verifyd_identities

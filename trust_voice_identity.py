@@ -134,6 +134,18 @@ def _validate_handle(value: str) -> tuple[str, str]:
     return handle, handle_lower
 
 
+def _handle_history_reserved(cur, handle_lower: str) -> bool:
+    cur.execute("SELECT 1 FROM verifyd_retired_handles WHERE handle_lower=%s", (handle_lower,))
+    if cur.fetchone():
+        return True
+    cur.execute("SELECT to_regclass('public.verifyd_universal_handle_registry') AS present")
+    if cur.fetchone()["present"]:
+        cur.execute("SELECT 1 FROM verifyd_universal_handle_registry WHERE handle_lower=%s", (handle_lower,))
+        if cur.fetchone():
+            return True
+    return False
+
+
 def _school_managed_handle_reserved(cur, handle_lower: str) -> bool:
     """Reserve WHOLE school namespaces without exposing student existence.
 
@@ -222,6 +234,34 @@ def _ensure_identity_schema() -> None:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_verifyd_identities_status ON verifyd_identities(status)"
         )
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_handle_retirement_v1'))")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_retired_handles (
+            handle_lower TEXT PRIMARY KEY)""")
+        cur.execute("""INSERT INTO verifyd_retired_handles VALUES ('databydesign')
+            ON CONFLICT DO NOTHING""")
+        cur.execute("""CREATE OR REPLACE FUNCTION verifyd_preserve_handle() RETURNS trigger
+            LANGUAGE plpgsql AS $retire$
+            BEGIN
+                IF TG_OP = 'DELETE' THEN
+                    INSERT INTO verifyd_retired_handles VALUES (OLD.handle_lower) ON CONFLICT DO NOTHING;
+                    RETURN OLD;
+                END IF;
+                IF TG_OP = 'UPDATE' THEN
+                    IF OLD.handle_lower = NEW.handle_lower THEN RETURN NEW; END IF;
+                    INSERT INTO verifyd_retired_handles VALUES (OLD.handle_lower) ON CONFLICT DO NOTHING;
+                END IF;
+                IF EXISTS (SELECT 1 FROM verifyd_retired_handles WHERE handle_lower=NEW.handle_lower) THEN
+                    RAISE EXCEPTION 'Handle permanently reserved' USING ERRCODE='23505';
+                END IF;
+                RETURN NEW;
+            END; $retire$""")
+        cur.execute("""DO $install$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='verifyd_preserve_handle_trigger'
+                AND tgrelid='verifyd_identities'::regclass) THEN
+                CREATE TRIGGER verifyd_preserve_handle_trigger BEFORE INSERT OR DELETE OR UPDATE OF handle_lower
+                ON verifyd_identities FOR EACH ROW EXECUTE FUNCTION verifyd_preserve_handle();
+            END IF;
+        END; $install$""")
 
 
 def _public_identity(row: dict) -> dict:
@@ -339,7 +379,7 @@ def handle_availability(handle: str):
             "SELECT 1 FROM verifyd_identities WHERE handle_lower = %s LIMIT 1",
             (handle_lower,),
         )
-        exists = bool(cur.fetchone()) or _school_managed_handle_reserved(cur, handle_lower)
+        exists = bool(cur.fetchone()) or _handle_history_reserved(cur, handle_lower) or _school_managed_handle_reserved(cur, handle_lower)
 
     return {
         "handle": f"@{display_handle}",
@@ -423,7 +463,7 @@ def claim_identity(payload: ClaimIdentityRequest):
             "SELECT 1 FROM verifyd_identities WHERE handle_lower = %s LIMIT 1",
             (handle_lower,),
         )
-        if cur.fetchone() or _school_managed_handle_reserved(cur, handle_lower):
+        if cur.fetchone() or _handle_history_reserved(cur, handle_lower) or _school_managed_handle_reserved(cur, handle_lower):
             raise HTTPException(
                 status_code=409,
                 detail={"error": "handle_taken", "message": "That handle is already in use or reserved by an approved school."},

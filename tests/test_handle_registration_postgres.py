@@ -51,5 +51,13 @@ def test_handle_reservation_lifecycle(monkeypatch):
         else:
             denied(lambda:verify_certificate(ref,Response()),404)
         assert ("CedarTest" in result if action=="retrieve" else "no standalone" in result)
-    assert handle_availability("cedartest")["available"]
-    print("PASS: age rejection, consent schema, resend limit, purpose-bound codes, failed code, claim, replay denial, unique namespace, private lookup, retrieval, deletion and reavailability")
+    assert not handle_availability("cedartest")["available"]
+    assert not handle_availability("databydesign")["available"]
+    c=form(email="third@example.test",handle="CedarTest");h.request_code(c)
+    assert "reserved" in verify(c)["message"]
+    from database import get_db
+    from psycopg2 import IntegrityError
+    with pytest.raises(IntegrityError):
+        with get_db() as conn:
+            conn.cursor().execute("""INSERT INTO verifyd_identities (id,email_lower,handle,handle_lower,display_name,created_at,updated_at) VALUES ('retirement-test','retirement@example.test','CedarTest','cedartest','Test','test','test')""")
+    print("PASS: age rejection, consent schema, resend limit, purpose-bound codes, failed code, claim, replay denial, unique namespace, private lookup, retrieval, deletion and permanent retirement")
