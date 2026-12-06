@@ -1,0 +1,33 @@
+name: Docs bulk authorization
+on:
+  pull_request:
+    paths:
+      - 'docs_bulk_auth.py'
+      - 'main.py'
+      - 'tests/test_docs_bulk_auth_postgres.py'
+      - '.github/workflows/docs-bulk-auth.yml'
+  push:
+    branches: [codex/docs-bulk-intake-20261206]
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+      HANDLE_TEST_DATABASE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install fastapi 'pydantic>=2' pytest psycopg2-binary
+      - run: python -m py_compile docs_bulk_auth.py main.py
+      - run: python -m pytest -q tests/test_docs_bulk_auth_postgres.py
