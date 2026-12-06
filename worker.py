@@ -415,6 +415,8 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
                         _cert_ttl = {"free": 86400, "creator": 259200, "pro": 604800, "enterprise": 2592000}.get(_plan, 86400)
                         with open(certified_path, "rb") as vf:
                             cert_bytes = vf.read()
+                        if str(job_id).startswith(("docs-", "docschild-")):
+                            raise RuntimeError("Private Docs artifact storage failed")
                         r.setex(f"cert:{job_id}", _cert_ttl, cert_bytes)
                         os.remove(certified_path)
 
@@ -633,7 +635,11 @@ def process_audio_upload_job(file_key: str, filename: str, email: str, suppress_
                     _cert_ttl = {"free": 86400, "creator": 259200, "pro": 604800, "enterprise": 2592000}.get(_plan, 86400)
                     with open(certified_path, "rb") as af:
                         cert_bytes = af.read()
+                    if str(job_id).startswith(("docs-", "docschild-")):
+                        raise RuntimeError("Private Docs artifact storage failed")
                     r.setex(f"audiocert:{job_id}", _cert_ttl, cert_bytes)
+                    if str(job_id).startswith(("docs-", "docschild-")):
+                        raise RuntimeError("Private Docs artifact storage failed")
                     r.setex(f"audiocert:{job_id}:ext", _cert_ttl, ext)
                     _os.remove(certified_path)
                     log.info("Worker: certified audio stored in Redis fallback: job=%s ttl=%s", job_id, _cert_ttl)
@@ -906,6 +912,8 @@ def process_photo_upload_job(file_key: str, filename: str, email: str, suppress_
                 _cert_ttl = {"free": 86400, "creator": 259200, "pro": 604800, "enterprise": 2592000}.get(_plan, 86400)
                 with open(certified_path, "rb") as pf:
                     cert_bytes = pf.read()
+                if str(job_id).startswith(("docs-", "docschild-")):
+                    raise RuntimeError("Private Docs artifact storage failed")
                 r.setex(f"cert:{job_id}", _cert_ttl, cert_bytes)
                 _os.remove(certified_path)
                 log.info("Worker: certified photo stored in Redis fallback: job=%s ttl=%s", job_id, _cert_ttl)
@@ -1083,6 +1091,8 @@ def process_photo_link_job(job_id: str, image_url: str, email: str) -> dict:
                     _cert_ttl = {"free": 86400, "creator": 259200, "pro": 604800, "enterprise": 2592000}.get(_plan, 86400)
                     with open(certified_path, "rb") as pf:
                         cert_bytes = pf.read()
+                    if str(job_id).startswith(("docs-", "docschild-")):
+                        raise RuntimeError("Private Docs artifact storage failed")
                     r.setex(f"cert:{job_id}", _cert_ttl, cert_bytes)
                     os.remove(certified_path)
                     log.info("Worker: certified linked photo stored in Redis fallback: job=%s ttl=%s", job_id, _cert_ttl)
@@ -1656,6 +1666,8 @@ def process_document_upload_job(file_key: str, filename: str, email: str, suppre
                     if not _stored_in_r2 and _os.path.exists(certified_path):
                         with open(certified_path, "rb") as df:
                             doc_bytes = df.read()
+                        if str(job_id).startswith(("docs-", "docschild-")):
+                            raise RuntimeError("Private Docs artifact storage failed")
                         r.setex(f"doccert:{job_id}", _cert_ttl, doc_bytes)
                         _os.remove(certified_path)
                         log.info("Worker: certified document stored in Redis: job=%s size=%d bytes plan=%s ttl=%dh", job_id, len(doc_bytes), _plan, _cert_ttl // 3600)
@@ -1663,6 +1675,8 @@ def process_document_upload_job(file_key: str, filename: str, email: str, suppre
                     if not _package_stored_in_r2 and _os.path.exists(package_path):
                         with open(package_path, "rb") as pf:
                             pkg_bytes = pf.read()
+                        if str(job_id).startswith(("docs-", "docschild-")):
+                            raise RuntimeError("Private Docs artifact storage failed")
                         r.setex(f"filecert:{job_id}", _cert_ttl, pkg_bytes)
                         _os.remove(package_path)
                         result["universal_certified_file"] = "stored"
@@ -1765,11 +1779,9 @@ def _trustdesk_write_bytes(path: str, data: bytes) -> bool:
 def _trustdesk_download_r2_key(key: str, dest_path: str) -> bool:
     """Best-effort direct R2 object download for certified child artifacts."""
     try:
-        from storage import _get_client, BUCKET, r2_available
-        if not r2_available():
-            return False
-        client = _get_client()
-        obj = client.get_object(Bucket=BUCKET, Key=key)
+        from storage import docs_storage_key_target
+        client, bucket = docs_storage_key_target(key)
+        obj = client.get_object(Bucket=bucket, Key=key)
         body = obj.get("Body")
         data = body.read() if body is not None else b""
         if _trustdesk_write_bytes(dest_path, data):
@@ -1839,6 +1851,8 @@ def _trustdesk_download_child_certified_artifact(
     if local_path:
         return local_path, source_key, "r2"
 
+    if child_id.startswith("docschild-"):
+        return "", "", ""
     safe_base = _trustdesk_safe_arc_name(original_name, child_id)
     if media_type == "video":
         data = _trustdesk_redis_bytes(f"cert:{child_id}")
@@ -1891,6 +1905,8 @@ def _trustdesk_download_child_evidence_package(
     if local_path:
         return local_path, source_key, "r2"
 
+    if child_id.startswith("docschild-"):
+        return "", "", ""
     data = _trustdesk_redis_bytes(f"filecert:{child_id}")
     path = os.path.join(dest_dir, f"VeriFYD_Evidence_Package_{base}_{child_id[:8]}.zip")
     if _trustdesk_write_bytes(path, data):
@@ -2154,8 +2170,8 @@ def process_trust_desk_zip_job(
                     item["ai_score"] = res.get("ai_score", "")
                 item["label"] = label
                 item["status"] = res.get("status", "")
-                item["download_url"] = item.get("download_url") or res.get("download_url", "")
-                item["verification_link"] = item.get("verification_link") or f"{BASE_URL}/verify-certificate/{child_id}"
+                item["download_url"] = "" if child_id.startswith("docschild-") else (item.get("download_url") or res.get("download_url", ""))
+                item["verification_link"] = "" if child_id.startswith("docschild-") else (item.get("verification_link") or f"{BASE_URL}/verify-certificate/{child_id}")
                 if res.get("certified_document_sha256"):
                     item["certified_sha256"] = res.get("certified_document_sha256")
                 elif res.get("certified_audio_sha256"):
@@ -2186,6 +2202,10 @@ def process_trust_desk_zip_job(
             child_results=child_results,
             tmp_root=tmp_root,
         )
+        if job_id.startswith("docs-"):
+            embedded_ids = {a["certificate_id"] for a in embedded_artifacts if a.get("kind") == "certified_child_file"}
+            if any(cid not in embedded_ids for cid in child_ids) or failed or timed_out or manifest.get("summary", {}).get("certification_enqueue_failed", 0):
+                raise RuntimeError("Private Docs package has incomplete certified artifacts")
         embedded_artifact_manifest = [
             {k: v for k, v in artifact.items() if k not in ("path",)}
             for artifact in embedded_artifacts
@@ -2213,7 +2233,7 @@ def process_trust_desk_zip_job(
 
         from storage import upload_trust_desk_package
         upload_trust_desk_package(job_id, output_zip_path, plan=plan)
-        download_url = f"{BASE_URL}/download-trust-desk/{job_id}"
+        download_url = "https://vfvid.com/docs/bulk" if job_id.startswith("docs-") else f"{BASE_URL}/download-trust-desk/{job_id}"
 
         final_status = "TRUST DESK FINAL PACKAGE READY" if timed_out == 0 else "TRUST DESK PACKAGE READY WITH PENDING ITEMS"
         try:
@@ -2466,8 +2486,12 @@ def process_web_capture_job(job_id: str, url: str, email: str) -> dict:
         if not stored_in_r2:
             ttl = {"free": 86400, "creator": 259200, "pro": 604800, "enterprise": 2592000}.get(plan, 86400)
             with open(report_path, "rb") as rf:
+                if str(job_id).startswith(("docs-", "docschild-")):
+                    raise RuntimeError("Private Docs artifact storage failed")
                 r.setex(f"doccert:{job_id}", ttl, rf.read())
             with open(package_path, "rb") as pf:
+                if str(job_id).startswith(("docs-", "docschild-")):
+                    raise RuntimeError("Private Docs artifact storage failed")
                 r.setex(f"filecert:{job_id}", ttl, pf.read())
 
         download_url = f"{BASE_URL}/download-web-capture/{job_id}"
