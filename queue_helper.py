@@ -89,6 +89,9 @@ def _try_store_file_in_r2(job_id: str, raw_path: str, filename: str) -> Optional
     the current VeriFYD codebase. The worker downloads the object by key and
     then deletes it after analysis.
     """
+    from storage import private_docs_id, upload_video
+    if private_docs_id(job_id):
+        return upload_video(job_id, raw_path, filename)
     try:
         from storage import r2_available, upload_video
 
