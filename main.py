@@ -1174,6 +1174,8 @@ async def analyze_photo_link(request: Request, image_url: str = "", email: str =
 
 @app.get("/download-photo/{cid}")
 async def download_photo(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """
     Serve certified photo — checks R2 first, falls back to Redis.
     Mirrors /download/{cid} for videos.
@@ -1461,6 +1463,8 @@ async def upload_audio(file: UploadFile = File(...), email: str = Form(...)):
 
 @app.get("/download-audio/{cid}")
 async def download_audio(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Serve certified audio — checks R2 first, falls back to Redis."""
     from fastapi.responses import Response, StreamingResponse
 
@@ -1810,10 +1814,14 @@ async def upload_trust_mail(file: UploadFile = File(...), email: str = Form(...)
 
 @app.get("/download-trust-mail/{cid}")
 async def download_trust_mail(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     return RedirectResponse(url=f"{BASE_URL}/download-document/{cid}", status_code=302)
 
 @app.get("/download-trust-mail-package/{cid}")
 async def download_trust_mail_package(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     return RedirectResponse(url=f"{BASE_URL}/download-certified-file/{cid}", status_code=302)
 
 @app.post("/upload-document/")
@@ -1961,6 +1969,8 @@ async def upload_document(file: UploadFile = File(...), email: str = Form(...)):
 
 @app.get("/download-trust-desk/{cid}")
 def download_trust_desk_package(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Download the Trust Desk return package ZIP."""
     from docs_bulk_auth import is_docs_job
     if is_docs_job(cid):
@@ -1981,14 +1991,12 @@ def download_trust_desk_package(cid: str):
 @app.get("/docs/bulk/download/{job_id}")
 def docs_bulk_download(job_id: str, authorization: str = Header(default="")):
     from docs_bulk_auth import require_access
-    from storage import _get_client, BUCKET, get_trust_desk_package_key
+    from storage import docs_storage_target, get_trust_desk_package_key
     from fastapi.responses import StreamingResponse
     require_access(job_id, authorization)
-    result = get_job_result(job_id) or {}
-    if result.get("job_status") != "complete" or result.get("media_type") != "trust_desk":
-        return JSONResponse({"error": "Package not ready."}, status_code=409)
     try:
-        obj = _get_client().get_object(Bucket=BUCKET, Key=get_trust_desk_package_key(job_id))
+        client, bucket = docs_storage_target(job_id)
+        obj = client.get_object(Bucket=bucket, Key=get_trust_desk_package_key(job_id))
     except Exception:
         return JSONResponse({"error": "Package unavailable."}, status_code=404)
     body = obj["Body"]
@@ -2002,6 +2010,8 @@ def docs_bulk_download(job_id: str, authorization: str = Header(default="")):
 
 @app.get("/download-document/{cid}")
 async def download_document(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """
     Serve certified/stamped document PDF.
 
@@ -2067,6 +2077,8 @@ async def download_document(cid: str):
 
 @app.get("/download-certified-file/{cid}")
 async def download_certified_file_package(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """
     Serve the universal certified file package ZIP.
 
@@ -3067,6 +3079,8 @@ async def verify_certificate_upload(file: UploadFile = File(...)):
 
 @app.get("/verify-certificate/{cid}")
 def verify_certificate_by_id(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Verify a certificate ID against the VeriFYD certificate database and R2 storage.
 
     Certificate-ID lookup is a record/storage lookup. Full hidden secure-seal and
@@ -3565,6 +3579,8 @@ async def vault_save(request: Request):
         or str(request.query_params.get("notes") or "").strip()
     )
 
+    if str(cert_id).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact."}, status_code=404)
     if not cert_id:
         return JSONResponse({"status": "error", "error": "missing_certificate_id"}, status_code=400)
 
@@ -3583,6 +3599,8 @@ async def vault_save(request: Request):
 
 @app.get("/vault/by-certificate/{cid}")
 def vault_lookup_by_certificate(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Look up a Vault record by certificate ID."""
     record = get_vault_record_by_cert_id(cid)
     if not record:
@@ -3608,8 +3626,17 @@ def job_status(job_id: str, authorization: str = Header(default="")):
     - result_status / display_status / verdict_status = visible result-card title
     """
     from docs_bulk_auth import is_docs_job, require_access
+    if str(job_id).lower().startswith("docschild-"):
+        return JSONResponse({"error": "Private Docs artifact."}, status_code=404)
     if is_docs_job(job_id):
         require_access(job_id, authorization)
+        from storage import trust_desk_package_exists
+        try:
+            if trust_desk_package_exists(job_id):
+                return JSONResponse({"job_id":job_id,"job_status":"complete","job_state":"complete",
+                    "status":"complete","media_type":"trust_desk"}, headers={"Cache-Control":"no-store"})
+        except Exception:
+            pass
     result = get_job_result(job_id)
 
     if not result or result.get("job_status") == "not_found":
@@ -3764,6 +3791,8 @@ def share_video(cid: str):
 
 @app.get("/download/{cid}")
 def download(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Serve certified video — checks R2 first, falls back to Redis."""
     from fastapi.responses import RedirectResponse, StreamingResponse
     import io
@@ -3804,6 +3833,8 @@ def download(cid: str):
 
 @app.get("/certificate/{cid}")
 def certificate_lookup(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Public certificate verification endpoint."""
     cert = get_certificate(cid)
     if not cert:
@@ -3841,6 +3872,8 @@ def certificate_lookup(cid: str):
 
 @app.get("/pro-download/{cid}")
 def pro_download(cid: str, email: str = ""):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Re-download certified video — Pro AI and Enterprise plans only."""
     if not email:
         return JSONResponse({"error": "Email required"}, status_code=400)
@@ -6695,12 +6728,16 @@ async def capture_url_get(url: str = "", target_url: str = "", email: str = ""):
 
 @app.get("/download-web-capture/{cid}")
 async def download_web_capture(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Alias for downloading the Certified Web Capture PDF report."""
     return RedirectResponse(url=f"{BASE_URL}/download-document/{cid}", status_code=302)
 
 
 @app.get("/download-web-capture-package/{cid}")
 async def download_web_capture_package(cid: str):
+    if str(cid).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Alias for downloading the Certified Web Capture evidence package ZIP."""
     return RedirectResponse(url=f"{BASE_URL}/download-certified-file/{cid}", status_code=302)
 
@@ -6745,6 +6782,8 @@ async def send_certified_email_endpoint(request: Request):
     include_package = _as_bool(data.get("include_package"), True)
     include_verify_link = _as_bool(data.get("include_verify_link"), True)
 
+    if str(certificate_id).lower().startswith(("docs-", "docschild-")):
+        return JSONResponse({"sent": False, "status": "private_docs_artifact"}, status_code=404)
     if not certificate_id:
         return JSONResponse({"sent": False, "status": "missing_certificate_id"}, status_code=400)
     if not recipient_email or not is_valid_email(recipient_email):

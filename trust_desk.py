@@ -187,6 +187,7 @@ def enqueue_child_certification_jobs(
     extract_dir: str,
     submitter_email: str,
     base_url: str = "",
+    parent_job_id: str = "",
 ) -> Dict[str, Any]:
     """
     Trust Desk Phase 2A: enqueue each supported extracted file into the existing
@@ -222,7 +223,8 @@ def enqueue_child_certification_jobs(
             failures.append({"relative_path": rel_path, "error": "Extracted source file not found"})
             continue
 
-        child_job_id = str(uuid.uuid4())
+        private = parent_job_id.startswith('docs-')
+        child_job_id = ('docschild-' if private else '') + str(uuid.uuid4())
         child_tmp = _copy_for_child_enqueue(src_path, child_job_id)
         filename = src_path.name
 
@@ -246,8 +248,8 @@ def enqueue_child_certification_jobs(
             row["processing_status"] = "certification_queued"
             row["certificate_id"] = child_job_id
             row["child_job_id"] = child_job_id
-            row["verification_link"] = f"{base_url}/verify-certificate/{child_job_id}" if base_url else ""
-            row["download_url"] = download_url
+            row["verification_link"] = f"{base_url}/verify-certificate/{child_job_id}" if base_url and not private else ""
+            row["download_url"] = "" if private else download_url
             queued += 1
         except Exception as exc:
             row["processing_status"] = "certification_enqueue_failed"
@@ -302,6 +304,7 @@ def build_trust_desk_package(
             extract_dir=extract_dir,
             submitter_email=submitter_email,
             base_url=base_url,
+            parent_job_id=job_id,
         )
     original_zip_hash = sha256_file(source_zip_path)
     generated_at = datetime.now(timezone.utc).isoformat()

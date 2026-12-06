@@ -28,6 +28,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install fastapi 'pydantic>=2' pytest psycopg2-binary
-      - run: python -m py_compile docs_bulk_auth.py main.py
-      - run: python -m pytest -q tests/test_docs_bulk_auth_postgres.py
+      - run: pip install fastapi 'pydantic>=2' pytest psycopg2-binary boto3
+      - run: python -m py_compile docs_bulk_auth.py main.py storage.py worker.py queue_helper.py trust_desk.py
+      - run: python -m pytest -q tests/test_docs_bulk_auth_postgres.py tests/test_docs_private_storage.py
