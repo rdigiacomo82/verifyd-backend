@@ -240,7 +240,7 @@ def _ensure_identity_schema() -> None:
         cur.execute("""INSERT INTO verifyd_retired_handles VALUES ('databydesign')
             ON CONFLICT DO NOTHING""")
         cur.execute("""CREATE OR REPLACE FUNCTION verifyd_preserve_handle() RETURNS trigger
-            LANGUAGE plpgsql AS $
+            LANGUAGE plpgsql AS $retire$
             BEGIN
                 IF TG_OP = 'DELETE' THEN
                     INSERT INTO verifyd_retired_handles VALUES (OLD.handle_lower) ON CONFLICT DO NOTHING;
@@ -254,14 +254,14 @@ def _ensure_identity_schema() -> None:
                     RAISE EXCEPTION 'Handle permanently reserved' USING ERRCODE='23505';
                 END IF;
                 RETURN NEW;
-            END $""")
-        cur.execute("""DO $ BEGIN
+            END; $retire$""")
+        cur.execute("""DO $install$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='verifyd_preserve_handle_trigger'
                 AND tgrelid='verifyd_identities'::regclass) THEN
                 CREATE TRIGGER verifyd_preserve_handle_trigger BEFORE INSERT OR DELETE OR UPDATE OF handle_lower
                 ON verifyd_identities FOR EACH ROW EXECUTE FUNCTION verifyd_preserve_handle();
             END IF;
-        END $""")
+        END; $install$""")
 
 
 def _public_identity(row: dict) -> dict:
