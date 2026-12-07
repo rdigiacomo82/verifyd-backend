@@ -2357,7 +2357,8 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
         raise HTTPException(409, detail={"error": "call_media_owned_by_another_device"})
 
     if android_socket is not None and action == "call_answer":
-        if call.get("call_type") != "audio" or not _webrtc_enabled():
+        if not _webrtc_enabled() or (call.get("call_type") != "audio" and not (
+                call.get("call_type") == "video" and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") == "1")):
             raise HTTPException(409, detail={"error": "native_audio_unavailable"})
         if not await _presence(call["caller_id"]):
             raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"})

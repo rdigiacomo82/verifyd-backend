@@ -290,7 +290,7 @@ def _paired_device(cur, control_token_hash: str) -> dict:
     return device
 
 
-def _paired_identity(authorization: Optional[str]) -> str:
+def _paired_identity(authorization: Optional[str], *, circle_video=False) -> str:
     from trust_voice_signaling import _identity_by_id
     control_token_hash = _control_token_hash(authorization)
     ensure_schema()
@@ -299,6 +299,8 @@ def _paired_identity(authorization: Optional[str]) -> str:
     identity = _identity_by_id(device['identity_id'])
     if not identity or not pilot_allowed(identity) or device['package_name'] not in allowed_packages():
         raise HTTPException(403, detail={'error': 'android_call_pilot_required'})
+    if circle_video and device['package_name'] not in CIRCLE_PACKAGES:
+        raise HTTPException(403, detail={'error': 'unsupported_video_device'})
     return device['identity_id']
 
 
@@ -529,7 +531,10 @@ async def android_call_media(websocket: WebSocket, call_id: str):
         _require_enabled()
         identity_id = await asyncio.to_thread(_paired_identity, authorization)
         snapshot = await native_call_snapshot(call_id, identity_id)
-        if not snapshot['is_callee'] or snapshot['state'] != 'ringing' or snapshot['call_type'] != 'audio':
+        video = snapshot['call_type'] == 'video' and os.getenv('VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED') == '1'
+        if video:
+            await asyncio.to_thread(_paired_identity, authorization, circle_video=True)
+        if not snapshot['is_callee'] or snapshot['state'] != 'ringing' or not (video or snapshot['call_type'] == 'audio'):
             await websocket.close(code=4404)
             return
 
