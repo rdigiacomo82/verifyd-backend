@@ -1,0 +1,19 @@
+name: Verified Android enrollment web adapter
+on:
+  push:
+    branches: [draft/native-resume-readiness-20261207]
+  pull_request:
+    paths:
+      - 'ops/native-enrollment-web/**'
+      - '.github/workflows/native-enrollment-web.yml'
+permissions:
+  contents: read
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test ops/native-enrollment-web/verifiedAndroidEnrollment.test.mjs
