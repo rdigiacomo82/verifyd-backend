@@ -2288,6 +2288,49 @@ async def native_call_snapshot(call_id: str, identity_id: str) -> dict:
             "caller_handle": caller_handle}
 
 
+def _resume_sessions_valid(call):
+    from trust_voice_blocking import identities_blocked
+    for leg in call["resume_legs"]:
+        row = _persistent_session_row(leg["session_id"])
+        if (not row or row.get("revoked_at") or str(row.get("identity_id")) != leg["identity_id"]
+                or not _identity_by_id(leg["identity_id"])):
+            return False
+    return not identities_blocked(call["caller_id"], call["callee_id"])
+
+
+async def _handle_resume_message(websocket, identity_id, message):
+    cid = str(message.get("call_id") or "")
+    if not resume_protocol.enabled() or not _shared_state_enabled():
+        raise HTTPException(409, detail={"error": "call_resume_disabled"})
+    meta = _connection_meta.get(id(websocket), {})
+    state = await _shared_state()
+    call = await state.get_call(cid)
+    action = "resume" if message["type"] == "call_resume" else "heartbeat"
+    # Check proof before checking peer sessions. Never expose call existence
+    # or allow unrelated sessions to terminate another participant's call.
+    def change(current, now):
+        return resume_protocol.transition(current, now, str(identity_id),
+            meta.get("session_id"), meta.get("connection_id"), action, message.get("resume_key"))
+    import copy
+    if not call or not change(copy.deepcopy(call), time.time()):
+        raise HTTPException(409, detail={"error": "call_resume_rejected"})
+    if not await asyncio.to_thread(_resume_sessions_valid, call):
+        await apply_call_action(cid, str(identity_id), "call_end", transport="resume_revocation")
+        raise HTTPException(403, detail={"error": "call_resume_rejected"})
+    updated = await state.update_call(cid, expected_state="answered", transform=change)
+    if not updated:
+        raise HTTPException(409, detail={"error": "call_resume_rejected"})
+    peer_id = updated["callee_id"] if str(identity_id) == updated["caller_id"] else updated["caller_id"]
+    peer = resume_protocol.leg_for(updated, peer_id)
+    response = {"type": "call_resumed" if action == "resume" else "call_resume_alive",
+                "call_id": cid, "peer_connected": bool(peer["connection_id"]),
+                "lease_seconds": resume_protocol.LEASE_SECONDS}
+    await _send(websocket, response)
+    if action == "resume" and peer["connection_id"]:
+        await _send_to_identity(peer_id, {"type": "call_peer_resumed", "call_id": cid,
+            "_resume_target_connection": peer["connection_id"]})
+
+
 async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
                            android_socket: Optional[WebSocket] = None,
                            web_connection_id: Optional[str] = None) -> None:
@@ -2664,6 +2707,15 @@ async def signaling_ws(
                 )
             )
 
+            if msg_type in {"call_resume", "call_resume_heartbeat"}:
+                try:
+                    if not negotiated_protocol or token_payload.get("purpose") != "trust_voice_session":
+                        raise HTTPException(403, detail={"error": "call_resume_rejected"})
+                    await _handle_resume_message(websocket, str(identity_id), message)
+                except HTTPException as exc:
+                    await _send(websocket, {"type": "error", "call_id": str(message.get("call_id") or ""), **exc.detail})
+                continue
+
             # Re-check blocks for already established call signaling, not just invitations.
             # Reject stale queued call messages after a new block has been recorded.
             if msg_type in {
@@ -2679,8 +2731,14 @@ async def signaling_ws(
                         str(pending_call.get("caller_id") or ""),
                         str(pending_call.get("callee_id") or ""),
                     }:
+                        if pending_call.get("resume_legs") and msg_type != "call_end":
+                            leg = resume_protocol.leg_for(pending_call, str(identity_id))
+                            if (not leg or resume_protocol.expired(pending_call, time.time())
+                                    or leg["connection_id"] != _connection_meta.get(id(websocket), {}).get("connection_id")):
+                                await _send(websocket, {"type": "error", "call_id": pending_call_id, "error": "call_resume_required"})
+                                continue
                         from trust_voice_blocking import identities_blocked
-                        if identities_blocked(
+                        if msg_type != "call_end" and identities_blocked(
                             str(pending_call.get("caller_id") or ""),
                             str(pending_call.get("callee_id") or ""),
                         ):
