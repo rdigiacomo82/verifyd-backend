@@ -1,0 +1,21 @@
+name: Isolated Chromium recovery media
+on:
+  push:
+    branches: [validation/pr221-browser-media-20261207]
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-audit --no-fund --no-save playwright@1.56.1
+        working-directory: ops/pr221-browser-media
+      - run: npx playwright install --with-deps chromium
+        working-directory: ops/pr221-browser-media
+      - run: node test.mjs
+        working-directory: ops/pr221-browser-media
