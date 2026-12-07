@@ -9,11 +9,11 @@ def require_enabled():
     if os.getenv("VERIFYD_DOCS_BULK_ENABLED","").strip().lower() not in {"1","true"}:
         raise HTTPException(404,detail="Docs bulk intake is not enabled.")
 
-def normalize(email):
+def normalize(email, *, pilot=True):
     email=email.strip().lower()
     if len(email)>254 or not is_valid_email(email):
         raise HTTPException(422,detail="Enter a valid email address.")
-    if os.getenv("VERIFYD_DOCS_BULK_PILOT_ONLY","").strip().lower() in {"1","true"}:
+    if pilot and os.getenv("VERIFYD_DOCS_BULK_PILOT_ONLY","").strip().lower() in {"1","true"}:
         allowed={v.strip().lower() for v in os.getenv("VERIFYD_DOCS_BULK_PILOT_EMAILS","").split(",") if v.strip()}
         if email not in allowed:
             raise HTTPException(403,detail="Bulk intake is restricted to approved test accounts.")
@@ -25,9 +25,9 @@ def setup(cur):
         email TEXT PRIMARY KEY, digest TEXT NOT NULL, sent_at TIMESTAMPTZ NOT NULL,
         attempts INT NOT NULL DEFAULT 0, consumed BOOLEAN NOT NULL DEFAULT FALSE)""")
 
-def request_code(email):
-    require_enabled()
-    email=normalize(email)
+def request_code(email, *, pilot=True):
+    if pilot: require_enabled()
+    email=normalize(email,pilot=pilot)
     code=generate_otp()
     with get_db() as conn:
         cur=conn.cursor()
@@ -44,9 +44,9 @@ def request_code(email):
         raise HTTPException(503,detail="Email delivery unavailable. Retry in one minute.")
     return {"sent":True,"expires_minutes":10}
 
-def consume_code(email,code):
-    require_enabled()
-    email=normalize(email)
+def consume_code(email,code, *, pilot=True):
+    if pilot: require_enabled()
+    email=normalize(email,pilot=pilot)
     if len(code)!=6 or not code.isascii() or not code.isdigit():
         raise HTTPException(400,detail="Enter the six-digit verification code.")
     valid=False
@@ -130,9 +130,9 @@ def recover_access(email, code, job_id):
     return {"job_id":job_id,"access_token":token}
 
 
-def my_packages(email, code):
-    """List only the verified mailbox's recoverable jobs; rotate job proofs."""
-    email=consume_code(email,code)
+def my_packages(email, code="", authorization=""):
+    """List only the verified mailbox\'s recoverable jobs; rotate job proofs."""
+    email=authorize_submission(email,code,authorization)
     packages=[]
     with get_db() as conn:
         cur=conn.cursor()
@@ -154,3 +154,57 @@ def my_packages(email, code):
                 "case_number":row["case_number"],"submitted_at":str(row["submitted_at"]),
                 "recover_until":str(row["recover_until"]),"access_token":token})
     return {"packages":packages,"has_more":len(rows)>100}
+
+
+def session_login(email, code):
+    """Only a consumed mailbox challenge can create a Docs session."""
+    email=consume_code(email,code,pilot=False)
+    from database import get_or_create_user
+    get_or_create_user(email)
+    token=secrets.token_urlsafe(32)
+    digest=hashlib.sha256(token.encode()).hexdigest()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_docs_session_schema_v1'))")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_docs_sessions (
+            token_digest TEXT PRIMARY KEY, owner_email TEXT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL)""")
+        cur.execute("DELETE FROM verifyd_docs_sessions WHERE expires_at<=NOW()")
+        cur.execute("UPDATE users SET email_verified=1 WHERE email_lower=%s",(email,))
+        cur.execute("INSERT INTO verifyd_docs_sessions VALUES (%s,%s,NOW()+interval '24 hours')",(digest,email))
+    return {"email":email,"session_token":token,"expires_in":86400,"verified":True}
+
+def session_owner(authorization):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401,detail="Sign in to VeriFYD Docs.")
+    token=authorization[7:]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}",token):
+        raise HTTPException(401,detail="Sign in to VeriFYD Docs.")
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('public.verifyd_docs_sessions') AS present")
+        if not cur.fetchone()["present"]:
+            raise HTTPException(401,detail="Sign in to VeriFYD Docs.")
+        cur.execute("SELECT owner_email FROM verifyd_docs_sessions WHERE token_digest=%s AND expires_at>NOW()",
+                    (hashlib.sha256(token.encode()).hexdigest(),))
+        row=cur.fetchone()
+    if not row:
+        raise HTTPException(401,detail="Docs session expired. Sign in again.")
+    return row["owner_email"]
+
+def session_logout(authorization):
+    owner=session_owner(authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("DELETE FROM verifyd_docs_sessions WHERE token_digest=%s AND owner_email=%s",
+                    (hashlib.sha256(authorization[7:].encode()).hexdigest(),owner))
+    return {"signed_out":True}
+
+def authorize_submission(email, code="", authorization=""):
+    require_enabled()
+    if authorization:
+        owner=session_owner(authorization)
+        if email and normalize(email,pilot=False)!=owner:
+            raise HTTPException(403,detail="Email does not match your signed-in Docs account.")
+        return normalize(owner)
+    return consume_code(email,code)
