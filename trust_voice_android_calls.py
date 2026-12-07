@@ -131,6 +131,8 @@ def ensure_schema() -> None:
               ADD COLUMN IF NOT EXISTS control_token_hash TEXT''')
             conn.cursor().execute('''ALTER TABLE verifyd_android_call_devices
               ADD COLUMN IF NOT EXISTS fcm_token_invalidated_at DOUBLE PRECISION''')
+            conn.cursor().execute('''ALTER TABLE verifyd_android_call_devices
+              ADD COLUMN IF NOT EXISTS bridge_key_digest TEXT''')
             conn.cursor().execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_android_call_control_token
               ON verifyd_android_call_devices(control_token_hash) WHERE control_token_hash IS NOT NULL''')
             conn.cursor().execute('''CREATE TABLE IF NOT EXISTS verifyd_android_call_pairings (
@@ -176,7 +178,7 @@ def _write_device(cur, body: AndroidDeviceRegistration, identity_id: str, sessio
       fcm_token_invalidated_at=CASE
         WHEN verifyd_android_call_devices.token_hash<>EXCLUDED.token_hash THEN NULL
         ELSE verifyd_android_call_devices.fcm_token_invalidated_at END,
-      control_token_hash=EXCLUDED.control_token_hash
+      control_token_hash=EXCLUDED.control_token_hash, bridge_key_digest=NULL
       WHERE verifyd_android_call_devices.identity_id=EXCLUDED.identity_id
       RETURNING installation_id''',
       (str(body.installation_id),body.package_name,identity_id,session_id,digest,encrypted,time.time(),control_token_hash))
