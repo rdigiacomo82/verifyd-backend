@@ -1,0 +1,32 @@
+name: Voice isolated Redis socket load
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_shared_state.py'
+      - 'tests/voice_redis_socket_load.py'
+      - '.github/workflows/voice-redis-socket-load.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      redis:
+        image: redis:7.4
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 10
+    env:
+      VOICE_LOAD_TEST_ISOLATED: '1'
+      VOICE_LOAD_TEST_REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'redis>=5.2,<7' 'websockets>=15,<16'
+      - run: |
+          ulimit -n 8192
+          PYTHONPATH=. python tests/voice_redis_socket_load.py
