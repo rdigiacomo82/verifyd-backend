@@ -67,3 +67,13 @@ for path in ["/trust-voice/push/health","/trust-voice/android-call-pairings","/t
         print(json.dumps({"delivery_gate":path,"http":e.code,"error_code":safe}),flush=True)
     except Exception as e:
         print(json.dumps({"delivery_gate":path,"error":str(e)}),flush=True)
+
+# Public Digital Asset Links only; fingerprints are counted, not assumed.
+try:
+    status,body=get("https://vfvid.com/.well-known/assetlinks.json",65536)
+    entries=json.loads(body)
+    circle=[x for x in entries if isinstance(x,dict) and x.get("target",{}).get("package_name")=="com.verifyd.circle"]
+    valid=[x for x in circle if "delegate_permission/common.use_as_origin" in x.get("relation",[]) and x.get("target",{}).get("sha256_cert_fingerprints")]
+    print(json.dumps({"circle_dal_http":status,"circle_entries":len(circle),"use_as_origin_entries":len(valid),"play_signing_match_verified":False}),flush=True)
+except Exception as e:
+    print(json.dumps({"circle_dal_error":type(e).__name__}),flush=True)
