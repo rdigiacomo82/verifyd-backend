@@ -35,10 +35,8 @@ def transition(call, now, identity_id, session_id, connection_id, action, secret
         candidate = binding(identity_id,session_id,connection_id,secret)
         if not candidate or not hmac.compare_digest(candidate["secret_hash"],leg["secret_hash"]):
             return None
-        # Only a disconnected leg may transfer ownership. Allow same owner
-        # to repeat a resume acknowledgement after a lost response.
-        if leg["connection_id"] not in ("",connection_id):
-            return None
+        # A valid recovery secret can fence a dead or partitioned socket,
+        # even if its process died before recording a disconnect.
         leg["connection_id"] = connection_id
     elif action in ("heartbeat","disconnect"):
         if leg["connection_id"] != connection_id:
