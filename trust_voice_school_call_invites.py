@@ -49,9 +49,25 @@ def check_participants(cur, school, caller, recipient, room):
     from trust_voice_school_live_comms import authorized
     first, _ = authorized(cur, school, caller)
     second, _ = role(cur, school, recipient)
-    if caller == recipient or first not in COMMAND_ROLES or second not in COMMAND_ROLES:
+    if caller == recipient:
         fail(403, "school_call_forbidden")
     if identities_blocked(caller, recipient):
+        fail(403, "school_call_forbidden")
+    if not room:
+        employees = COMMAND_ROLES | {"staff"}
+        if first in employees and second in employees:
+            return
+        if {first, second} == {"guardian", "admin"}:
+            return
+        if {first, second} == {"student", "guardian"}:
+            student, guardian = (caller, recipient) if first == "student" else (recipient, caller)
+            from trust_voice_school_safety_training import _verified_training_contact
+            _verified_training_contact(cur, school, student, guardian)
+            cur.execute("""SELECT 1 FROM verifyd_safety_training_contacts
+                WHERE school_id=%s AND student_id=%s AND (primary_id=%s OR backup_id=%s)""",
+                (school, student, guardian, guardian))
+            if cur.fetchone():
+                return
         fail(403, "school_call_forbidden")
     if room:
         cur.execute("""SELECT s.audience FROM verifyd_safety_live_comms_sessions s
@@ -119,3 +135,38 @@ def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"
         cur.execute("UPDATE verifyd_school_call_invites SET state=%s WHERE id=%s RETURNING *",
                     (state,str(call_id)))
         return public(cur.fetchone())
+
+
+@router.post("/schools/{school}/calls/{call_id}/media/connection")
+def media_connection(school: str, call_id: UUID, authorization: Optional[str] = Header(None)):
+    from database import get_db
+    from hashlib import sha256
+    from fastapi.responses import JSONResponse
+    from livekit import api
+    from trust_voice_group_video import _configured, _livekit_url, _livekit_key, _livekit_secret
+
+    identity = actor(school, authorization)
+    with get_db() as conn:
+        cur = conn.cursor()
+        schema(cur)
+        cur.execute("""SELECT * FROM verifyd_school_call_invites
+            WHERE id=%s AND school_id=%s AND (caller=%s OR recipient=%s)
+              AND state='accepted' AND expires_at + interval '1 hour' > now() FOR SHARE""",
+            (str(call_id), school, identity, identity))
+        row = cur.fetchone()
+        if not row:
+            fail(404, "active_school_call_required")
+        check_participants(cur, school, row["caller"], row["recipient"], row["response_room_id"])
+        if not _configured():
+            fail(503, "school_call_media_unavailable")
+        target = row["response_room_id"] or str(call_id)
+        room_name = "safety-" + sha256((school + "/" + target).encode()).hexdigest()
+        participant = sha256((room_name + "/" + identity).encode()).hexdigest()
+        sources = ["microphone", "camera"] if row["media"] == "video" else ["microphone"]
+        grants = api.VideoGrants(room_join=True, room=room_name, can_subscribe=True,
+                                 can_publish=True, can_publish_data=False, can_publish_sources=sources)
+        token = (api.AccessToken(_livekit_key(), _livekit_secret())
+                 .with_identity(participant).with_grants(grants)
+                 .with_ttl(timedelta(seconds=30)).to_jwt())
+        return JSONResponse({"server_url": _livekit_url(), "participant_token": token},
+                            headers={"Cache-Control": "no-store"})

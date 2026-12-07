@@ -25,10 +25,13 @@ class SchoolCalls(unittest.TestCase):
         self.enterContext(patch.dict('sys.modules',modules))
         cur = Mock()
         caller.return_value = ('admin', True)
-        for kind in ('student','guardian','staff'):
+        for kind in ('student','unknown'):
             callee.return_value = (kind,False)
             with self.assertRaises(HTTPException):
                 check_participants(cur,'school','a','b',None)
+        for kind in ('guardian','staff'):
+            callee.return_value = (kind,False)
+            check_participants(cur,'school','a','b',None)
         callee.return_value = ('response',False)
         check_participants(cur,'school','a','b',None)
         for row in (None,{'audience':'administrators'}):
@@ -40,3 +43,20 @@ class SchoolCalls(unittest.TestCase):
         blocked.return_value = True
         with self.assertRaises(HTTPException):
             check_participants(cur,'school','a','b',None)
+
+    def test_student_can_call_only_a_currently_routed_guardian(self):
+        cur, verified = Mock(), Mock()
+        roles = Mock(COMMAND_ROLES={'admin','response'}, role=Mock(return_value=('guardian',False)))
+        modules = {
+            'trust_voice_school_broadcasts': roles,
+            'trust_voice_school_live_comms': Mock(authorized=Mock(return_value=('student',False))),
+            'trust_voice_blocking': Mock(identities_blocked=Mock(return_value=False)),
+            'trust_voice_school_safety_training': Mock(_verified_training_contact=verified),
+        }
+        with patch.dict('sys.modules',modules):
+            cur.fetchone.return_value = None
+            with self.assertRaises(HTTPException):
+                check_participants(cur,'school','child','adult',None)
+            cur.fetchone.return_value = {'approved':1}
+            check_participants(cur,'school','child','adult',None)
+            verified.assert_called_with(cur,'school','child','adult')
