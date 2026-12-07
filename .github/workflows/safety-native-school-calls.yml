@@ -1,0 +1,29 @@
+name: Safety native call roles and delivery
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_school_call*.py'
+      - 'tests/test_school_call*.py'
+      - '.github/workflows/safety-native-school-calls.yml'
+permissions:
+  contents: read
+jobs:
+  school-calls:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: disposable
+          POSTGRES_DB: school_call_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'pydantic>=2,<3' 'fastapi>=0.115,<1' 'httpx>=0.27,<1' psycopg2-binary
+      - run: python -m unittest discover -v -s tests -p 'test_school_call*.py'
+        env:
+          SCHOOL_CALL_TEST_DATABASE: postgresql://postgres:disposable@localhost:5432/school_call_test

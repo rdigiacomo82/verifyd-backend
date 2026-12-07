@@ -11,6 +11,8 @@ from trust_voice_school_live_comms_store import (
     ensure_schema, create_session, open_sessions_for, close_session,
 )
 
+from trust_voice_school_call_invites import router as school_calls_router
+
 router = APIRouter(prefix="/trust-voice/school-safety", tags=["School communications sessions"])
 
 
@@ -107,3 +109,6 @@ def end_session(school_id: str, session_id: str, authorization: Optional[str] = 
             fail(404, "not_found")
         changed = close_session(cur, school_id, session_id, aid)
     return {"ok": True, "closed": True, "changed": changed, "incident_closed": False}
+
+import trust_voice_school_call_delivery  # Registers call-device routes before mounting.
+router.include_router(school_calls_router)

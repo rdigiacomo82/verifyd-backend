@@ -122,9 +122,9 @@ def _supervised(cur, school_id, student_id):
     return row
 
 
-def _session(x_safety_device_session: Optional[str]):
+def _session(x_safety_device_session: Optional[str], *, stored_session_hash: Optional[str] = None):
     _pilot()
-    if not x_safety_device_session or len(x_safety_device_session) > 180:
+    if stored_session_hash is None and (not x_safety_device_session or len(x_safety_device_session) > 180):
         raise HTTPException(401, detail={"error": "restricted_student_session_required"})
     _schema()
     with get_db() as conn:
@@ -132,7 +132,7 @@ def _session(x_safety_device_session: Optional[str]):
         cur.execute("""SELECT school_id,student_id,code_issued_by,expires_at,auth_method,bound_email,
           (expires_at='infinity'::timestamptz) AS persistent FROM verifyd_safety_student_device_sessions
           WHERE session_hash=%s AND revoked_at IS NULL AND expires_at>NOW()""",
-                    (_digest(x_safety_device_session),))
+                    (stored_session_hash or _digest(x_safety_device_session),))
         row = cur.fetchone()
         if not row:
             raise HTTPException(401, detail={"error": "restricted_student_session_expired"})
@@ -555,3 +555,8 @@ def revoke_student_sessions(school_id: str, payload: IssueCode,
         _audit(cur,school_id,str(actor["id"]),"supervised_student_device_access_revoked",payload.student_id)
     return {"ok": True, "test_only": True, "revoked": True}
 
+
+
+def _session_by_digest(session_hash: str):
+    """Internal lookup for native registrations previously bound to a verified device session."""
+    return _session(None, stored_session_hash=session_hash)

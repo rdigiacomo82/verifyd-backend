@@ -1,0 +1,259 @@
+"""School-scoped, short-lived invitations for genuine audio/video conversations."""
+import os
+from datetime import timedelta
+from hashlib import sha256
+from typing import Literal, Optional
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from trust_voice_school_live_comms_policy import AUDIENCES, enabled
+
+router = APIRouter()
+RING_SECONDS = 30
+
+
+class CallRequest(BaseModel, extra="forbid"):
+    request_id: UUID
+    recipient_id: str = Field(min_length=1, max_length=128)
+    media: Literal["audio", "video"]
+    # Omitting the room requests a private one-to-one call.
+    response_room_id: Optional[str] = Field(default=None, pattern=r"^scomms_[0-9a-f]{32}$")
+
+
+def fail(status, code):
+    raise HTTPException(status, detail={"error": code})
+
+
+def schema(cur):
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_school_call_invites_schema'))")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_invites (
+        id UUID PRIMARY KEY, school_id TEXT NOT NULL, request_id UUID NOT NULL,
+        caller TEXT NOT NULL, recipient TEXT NOT NULL, media TEXT NOT NULL,
+        response_room_id TEXT, state TEXT NOT NULL DEFAULT 'ringing',
+        expires_at TIMESTAMPTZ NOT NULL, UNIQUE(school_id,caller,request_id),
+        CHECK(caller<>recipient), CHECK(media IN ('audio','video')),
+        CHECK(state IN ('ringing','accepted','declined','ended')))""")
+
+
+def actor(school: str, authorization: Optional[str] = Header(None),
+          device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session")):
+    if os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
+        fail(404, "not_found")
+    if device:
+        if authorization:
+            fail(400, "ambiguous_session")
+        from trust_voice_school_student_device import _session
+        session = _session(device)
+        if session["school_id"] != school:
+            fail(403, "school_call_forbidden")
+        return str(session["student_id"])
+    from trust_voice_school_safety_training import _actor
+    from trust_voice_school_broadcasts import schema as ensure_memberships
+    identity = _actor(authorization)
+    ensure_memberships()
+    return str(identity["id"])
+
+
+def call_actor(school: str, authorization: Optional[str] = Header(None),
+               device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session"),
+               credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
+    if credential:
+        if authorization or device or os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
+            fail(403,"school_call_forbidden")
+        from trust_voice_school_call_delivery import device_identity
+        return device_identity(school, credential)
+    return actor(school, authorization, device)
+
+
+def authorized_call_role(cur, school, identity):
+    from trust_voice_school_broadcasts import role
+    cur.execute("SELECT active FROM verifyd_safety_live_school_activation WHERE school_id=%s", (school,))
+    approval = cur.fetchone()
+    if not approval or not approval["active"]:
+        fail(403,"live_school_authorization_required")
+    return role(cur,school,identity)
+
+
+def check_participants(cur, school, caller, recipient, room):
+    from trust_voice_school_broadcasts import COMMAND_ROLES, role
+    from trust_voice_blocking import identities_blocked
+    first, _ = authorized_call_role(cur,school,caller)
+    second, _ = role(cur, school, recipient)
+    if caller == recipient:
+        fail(403, "school_call_forbidden")
+    if identities_blocked(caller, recipient):
+        fail(403, "school_call_forbidden")
+    if not room:
+        employees = COMMAND_ROLES | {"staff"}
+        if first in employees and second in employees:
+            return
+        if {first, second} == {"guardian", "admin"}:
+            return
+        if {first, second} == {"student", "guardian"}:
+            student, guardian = (caller, recipient) if first == "student" else (recipient, caller)
+            from trust_voice_school_safety_training import _verified_training_contact
+            _verified_training_contact(cur, school, student, guardian)
+            cur.execute("""SELECT 1 FROM verifyd_safety_training_contacts
+                WHERE school_id=%s AND student_id=%s AND (primary_id=%s OR backup_id=%s)""",
+                (school, student, guardian, guardian))
+            if cur.fetchone():
+                return
+        fail(403, "school_call_forbidden")
+    if room:
+        if not enabled(school, "response_room"):
+            fail(403, "school_response_room_disabled")
+        cur.execute("""SELECT s.audience FROM verifyd_safety_live_comms_sessions s
+            JOIN verifyd_safety_live_comms_members a USING(school_id,session_id)
+            JOIN verifyd_safety_live_comms_members b USING(school_id,session_id)
+            WHERE s.school_id=%s AND s.session_id=%s AND s.mode='response_room'
+            AND s.closed_at IS NULL AND a.identity_id=%s AND b.identity_id=%s
+            AND a.revoked_at IS NULL AND b.revoked_at IS NULL FOR SHARE OF s,a,b""",
+            (school,room,caller,recipient))
+        record = cur.fetchone()
+        audience = AUDIENCES.get(record["audience"], ()) if record else ()
+        if first not in audience or second not in audience:
+            fail(403, "response_room_membership_required")
+
+
+def public(row):
+    return {k: row[k] for k in ("id","media","response_room_id","state","expires_at")}
+
+
+@router.post("/schools/{school}/calls")
+def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str = Depends(call_actor)):
+    from database import get_db
+    with get_db() as conn:
+        cur = conn.cursor()
+        recipient = body.recipient_id
+        if recipient.startswith("@"):
+            cur.execute("""SELECT i.id FROM verifyd_identities i JOIN verifyd_safety_training_members m
+                    ON i.id=m.identity_id WHERE m.school_id=%s AND i.handle_lower=lower(%s)
+                    AND i.status IN ('active','supervised_child') LIMIT 1""",(school,recipient.lstrip("@")))
+            result = cur.fetchone()
+            if not result:
+                fail(403,"school_call_forbidden")
+            recipient = str(result["id"])
+        check_participants(cur, school, caller, recipient, body.response_room_id)
+        schema(cur)
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (school + "/" + caller,))
+        cur.execute("""SELECT count(*) AS n FROM verifyd_school_call_invites
+            WHERE school_id=%s AND caller=%s AND expires_at > now()-interval '30 seconds' AND request_id<>%s""",
+            (school, caller, str(body.request_id)))
+        if cur.fetchone()["n"] >= 12:
+            fail(429, "too_many_school_calls")
+        cur.execute("""INSERT INTO verifyd_school_call_invites
+            (id,school_id,request_id,caller,recipient,media,response_room_id,expires_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,now() + %s) ON CONFLICT DO NOTHING""",
+            (str(uuid4()),school,str(body.request_id),caller,recipient,body.media,
+             body.response_room_id,timedelta(seconds=RING_SECONDS)))
+        created = cur.rowcount == 1
+        cur.execute("""SELECT * FROM verifyd_school_call_invites
+            WHERE school_id=%s AND caller=%s AND request_id=%s""",(school,caller,str(body.request_id)))
+        row = cur.fetchone()
+        if (row["recipient"],row["media"],row["response_room_id"]) != (
+                recipient,body.media,body.response_room_id):
+            fail(409, "request_id_conflict")
+        if created:
+            from trust_voice_school_call_delivery import deliver
+            tasks.add_task(deliver, school, row["id"])
+        return public(row)
+
+
+@router.post("/schools/{school}/calls/{call_id}/{action}")
+def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"], tasks: BackgroundTasks,
+            identity: str = Depends(call_actor)):
+    from database import get_db
+    with get_db() as conn:
+        cur = conn.cursor()
+        schema(cur)
+        cur.execute("""SELECT *,expires_at>clock_timestamp() AS fresh FROM verifyd_school_call_invites
+            WHERE school_id=%s AND id=%s AND (caller=%s OR recipient=%s) FOR UPDATE""",
+            (school,str(call_id),identity,identity))
+        row = cur.fetchone()
+        if not row:
+            fail(404, "not_found")
+        if action != "end" and identity != row["recipient"]:
+            fail(403, "callee_required")
+        state = {"accept":"accepted","decline":"declined","end":"ended"}[action]
+        if action == "accept":
+            check_participants(cur, school, row["caller"],row["recipient"],row["response_room_id"])
+        if row["state"] == state:
+            return public(row)
+        if action != "end" and (row["state"] != "ringing" or not row["fresh"]):
+            fail(409, "invite_unavailable")
+        cur.execute("UPDATE verifyd_school_call_invites SET state=%s WHERE id=%s RETURNING *",
+                    (state,str(call_id)))
+        updated = cur.fetchone()
+        if action == "end" and row["state"] == "accepted":
+            name = media_room_name(school, call_id, row["response_room_id"])
+            if not row["response_room_id"]:
+                from trust_voice_group_video import _delete_room_quietly
+                tasks.add_task(_delete_room_quietly,name)
+            else:
+                tasks.add_task(remove_participant,name,identity)
+        return public(updated)
+
+
+def media_room_name(school, call_id, response_room):
+    target = response_room or str(call_id)
+    return "safety-" + sha256((school + "/" + target).encode()).hexdigest()
+
+
+def media_identity(room, identity):
+    return sha256((room + "/" + identity).encode()).hexdigest()
+
+
+async def remove_participant(room, identity):
+    from livekit import api
+    from trust_voice_group_video import _livekit_api_url, _livekit_key, _livekit_secret
+    async with api.LiveKitAPI(_livekit_api_url(), api_key=_livekit_key(), api_secret=_livekit_secret()) as client:
+        await client.room.remove_participant(api.RoomParticipantIdentity(room=room,identity=media_identity(room,identity)))
+
+
+@router.post("/schools/{school}/calls/{call_id}/media/connection")
+def media_connection(school: str, call_id: UUID, identity: str = Depends(call_actor)):
+    from database import get_db
+    from fastapi.responses import JSONResponse
+    from livekit import api
+    from trust_voice_group_video import _configured, _livekit_url, _livekit_key, _livekit_secret
+
+    with get_db() as conn:
+        cur = conn.cursor()
+        schema(cur)
+        cur.execute("""SELECT * FROM verifyd_school_call_invites
+            WHERE id=%s AND school_id=%s AND (caller=%s OR recipient=%s)
+              AND state='accepted' AND expires_at + interval '1 hour' > now() FOR SHARE""",
+            (str(call_id), school, identity, identity))
+        row = cur.fetchone()
+        if not row:
+            fail(404, "active_school_call_required")
+        check_participants(cur, school, row["caller"], row["recipient"], row["response_room_id"])
+        if not _configured():
+            fail(503, "school_call_media_unavailable")
+        room_name = media_room_name(school,call_id,row["response_room_id"])
+        participant = media_identity(room_name,identity)
+        sources = ["microphone", "camera"] if row["media"] == "video" else ["microphone"]
+        grants = api.VideoGrants(room_join=True, room=room_name, can_subscribe=True,
+                                 can_publish=True, can_publish_data=False, can_publish_sources=sources)
+        token = (api.AccessToken(_livekit_key(), _livekit_secret())
+                 .with_identity(participant).with_grants(grants)
+                 .with_ttl(timedelta(seconds=30)).to_jwt())
+        return JSONResponse({"server_url": _livekit_url(), "participant_token": token},
+                            headers={"Cache-Control": "no-store"})
+
+
+@router.get("/schools/{school}/calls/{call_id}")
+def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
+    from database import get_db
+    with get_db() as conn:
+        cur = conn.cursor()
+        schema(cur)
+        cur.execute("""SELECT * FROM verifyd_school_call_invites WHERE school_id=%s AND id=%s
+            AND (caller=%s OR recipient=%s)""",(school,str(call_id),identity,identity))
+        row = cur.fetchone()
+        if not row:
+            fail(404,"not_found")
+        check_participants(cur,school,row["caller"],row["recipient"],row["response_room_id"])
+        return public(row)
