@@ -282,6 +282,7 @@ async def lifespan(app: FastAPI):
             log.info("Universal Handle Registry Phase 2 tables verified")
     except Exception:
         log.exception("Universal Handle Registry migration could not complete; other services remain available")
+    from scheduler_coordination import run_coordinated
     start_push_scheduler()
     log.info("VeriFYD startup complete")
 
@@ -318,19 +319,24 @@ async def lifespan(app: FastAPI):
         _time.sleep(60)  # Wait 1 minute after startup before first ping
         while True:
             try:
-                import redis as _redis
-                import rq as _rq
-                _r = _redis.from_url(
-                    os.environ.get("REDIS_URL", "redis://localhost:6379"),
-                    decode_responses=False
-                )
-                _q = _rq.Queue("verifyd", connection=_r)
-                from worker import keepalive_ping
-                _q.enqueue(keepalive_ping, job_timeout=60, result_ttl=60)
-                log.info("Keepalive: enqueued ping to keep worker warm")
+                def enqueue_ping():
+                    import redis as _redis
+                    import rq as _rq
+                    _r = _redis.from_url(
+                        os.environ.get("REDIS_URL", "redis://localhost:6379"),
+                        decode_responses=False, socket_connect_timeout=3, socket_timeout=3
+                    )
+                    try:
+                        _q = _rq.Queue("verifyd", connection=_r)
+                        from worker import keepalive_ping
+                        _q.enqueue(keepalive_ping, job_timeout=60, result_ttl=60)
+                        log.info("Keepalive: enqueued ping to keep worker warm")
+                    finally:
+                        _r.close()
+                run_coordinated("keepalive", enqueue_ping, min_interval=480)
             except Exception as _ke:
                 log.debug("Keepalive: enqueue failed (%s) — worker may be restarting", _ke)
-            _time.sleep(480)  # 8 minutes
+            _time.sleep(30)  # one globally reserved ping per 8 minutes
 
     _t = _threading.Thread(target=_keepalive_scheduler, daemon=True, name="keepalive")
     _t.start()
@@ -347,7 +353,7 @@ async def lifespan(app: FastAPI):
             if os.getenv("VERIFYD_SAFETY_MAIL_QUEUE_WORKER_ENABLED", "1").lower() in ("1", "true", "yes", "on"):
                 try:
                     from trust_voice_school_electronic_ack import dispatch_schoolwide_mail_once
-                    result=dispatch_schoolwide_mail_once(limit=10)
+                    result=run_coordinated("school-mail", lambda: dispatch_schoolwide_mail_once(limit=10)) or {}
                     if result.get("attempted") or result.get("failed_or_retrying"):
                         log.info("School mail queue tick: attempted=%d accepted=%d deferred=%d retrying=%d",
                             result.get("attempted",0),result.get("provider_accepted",0),
@@ -357,8 +363,8 @@ async def lifespan(app: FastAPI):
             if os.getenv("VERIFYD_SAFETY_INCIDENT_DELIVERY_WORKER_ENABLED", "0").lower() in ("1", "true", "yes", "on"):
                 try:
                     from trust_voice_school_incident_chat import dispatch_school_pending_once,dispatch_escalations_once
-                    escalations=dispatch_escalations_once()
-                    pushes=dispatch_school_pending_once()
+                    escalations=run_coordinated("school-escalation", dispatch_escalations_once) or {}
+                    pushes=run_coordinated("school-incident", dispatch_school_pending_once) or {}
                     if pushes.get("jobs") or escalations.get("escalation_jobs_queued"):
                         log.info("School incident delivery tick: jobs=%d provider_accepted=%d escalation_jobs=%d",
                             pushes.get("jobs",0),pushes.get("provider_accepted",0),
@@ -369,7 +375,7 @@ async def lifespan(app: FastAPI):
             if os.getenv("VERIFYD_SAFETY_PRINCIPAL_ALERTS_ENABLED", "0").lower() in ("1", "true", "yes", "on"):
                 try:
                     from trust_voice_school_principal_alerts import dispatch_principal_pending_once
-                    dispatch_principal_pending_once()
+                    run_coordinated("principal-alert", dispatch_principal_pending_once)
                 except Exception as _principal_alert_exc:
                     log.warning("Principal school alert delivery unavailable (%s)",type(_principal_alert_exc).__name__)
             _time.sleep(30)
@@ -388,7 +394,7 @@ async def lifespan(app: FastAPI):
             if os.getenv("VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED", "0").lower() in ("1", "true", "yes", "on"):
                 try:
                     from trust_voice_school_broadcasts import dispatch_pending as dispatch_school_broadcasts
-                    result=dispatch_school_broadcasts(limit=100)
+                    result=run_coordinated("school-broadcast", lambda: dispatch_school_broadcasts(limit=100)) or {}
                     if result.get("jobs"):
                         delay=1
                         log.info("School broadcast queue: jobs=%d provider_accepted=%d",result.get("jobs",0),result.get("provider_accepted",0))

@@ -1019,7 +1019,8 @@ def run_push_dispatch_once() -> dict:
     # values. Do not block existing voice calls, calendar, or meeting reminders.
     try:
         from trust_voice_school_incident_chat import dispatch_school_pending_once
-        result["school_safety_test_notifications"] = dispatch_school_pending_once()
+        from scheduler_coordination import run_coordinated
+        result["school_safety_test_notifications"] = run_coordinated("school-incident", dispatch_school_pending_once) or {}
     except Exception:
         log.warning("School Safety test push retry unavailable", exc_info=True)
     return result
@@ -1030,7 +1031,8 @@ def _scheduler_loop() -> None:
 
     while True:
         try:
-            run_push_dispatch_once()
+            from scheduler_coordination import run_coordinated
+            run_coordinated("voice-push", run_push_dispatch_once)
         except Exception:
             log.warning(
                 "Trust Voice push scheduler iteration failed",
