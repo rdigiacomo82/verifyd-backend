@@ -22,6 +22,7 @@ from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from database import get_db
+from trust_voice_safety_native_push import router as safety_native_router
 from trust_voice_signaling import (
     _identity_by_id,
     _secret,
@@ -43,6 +44,7 @@ router = APIRouter(
     prefix="/trust-voice",
     tags=["Trust Voice Push Notifications"],
 )
+router.include_router(safety_native_router)
 
 FEATURE_VERSION = "0.1.0"
 _schema_ready = False
@@ -403,22 +405,17 @@ def notify_identity_push(
     ttl: int = 600,
 ) -> dict:
     """Best-effort push delivery; never raises into product paths."""
-    if not _enabled() or not _configured():
-        return {
-            "configured": _configured(),
-            "attempted": 0,
-            "sent": 0,
-            "failed": 0,
-        }
-
-    subscriptions = _active_subscriptions(str(identity_id or ""))
+    from safety_notification_policy import notice_class
+    category = notice_class(notification_type, data)
+    attempted_native = sent_native = 0
+    if category:
+        from trust_voice_safety_native_push import deliver
+        attempted_native, sent_native = deliver(identity_id, category, tag, ttl)
+    web_available = _enabled() and _configured()
+    subscriptions = _active_subscriptions(str(identity_id or "")) if web_available else []
     if not subscriptions:
-        return {
-            "configured": True,
-            "attempted": 0,
-            "sent": 0,
-            "failed": 0,
-        }
+        return {"configured": bool(web_available or attempted_native), "attempted": attempted_native,
+                "sent": sent_native, "failed": attempted_native - sent_native}
 
     locale = preferred_locale_for_identity(str(identity_id or ""))
     title, body = localize_notification(
@@ -450,9 +447,7 @@ def notify_identity_push(
     sent = 0
     failed = 0
 
-    # A 30-second incoming call can expire while the handset is idle.
-    # RFC 8030 defines high urgency for incoming calls.
-    is_incoming_call = notification_type in {"call_incoming", "school_safety_test_alert", "school_safety_principal_alert"}
+    high_urgency = notification_type == "call_incoming" or category == "urgent"
 
     for subscription in subscriptions:
         subscription_id = str(
@@ -485,7 +480,7 @@ def notify_identity_push(
                 vapid_claims={"sub": _vapid_subject()},
                 ttl=max(0, min(int(ttl or 0), 86400)),
                 timeout=5,
-                headers={"Urgency": "high"} if is_incoming_call else None,
+                headers={"Urgency": "high"} if high_urgency else None,
             )
             sent += 1
             _mark_subscription_success(subscription_id)
@@ -524,14 +519,14 @@ def notify_identity_push(
     if trace_call:
         log.info(
             "call_trace event=web_push call_id=%s kind=%s urgency=%s accepted=%d failed=%d",
-            call_id, notification_type, "high" if is_incoming_call else "normal", sent, failed,
+            call_id, notification_type, "high" if high_urgency else "normal", sent, failed,
         )
 
     return {
         "configured": True,
-        "attempted": len(subscriptions),
-        "sent": sent,
-        "failed": failed,
+        "attempted": len(subscriptions) + attempted_native,
+        "sent": sent + sent_native,
+        "failed": failed + attempted_native - sent_native,
     }
 
 
