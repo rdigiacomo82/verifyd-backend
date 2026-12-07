@@ -110,8 +110,14 @@ class VoiceSharedState:
         while True:
             try:
                 await self._pubsub.subscribe(EVENT_CHANNEL)
-                async for message in self._pubsub.listen():
-                    if message.get("type") != "message":
+                # A blocking listen() inherits the command socket's 3s timeout,
+                # disconnecting healthy idle subscriptions. Bounded polling
+                # returns None on idle instead; keep command timeouts intact.
+                while True:
+                    message = await self._pubsub.get_message(
+                        ignore_subscribe_messages=True, timeout=1.0
+                    )
+                    if not message or message.get("type") != "message":
                         continue
                     try:
                         event = json.loads(message.get("data") or "{}")
