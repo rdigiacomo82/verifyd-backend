@@ -1,0 +1,42 @@
+name: Scheduler coordination and Redis recovery
+on:
+  pull_request:
+    paths:
+      - 'scheduler_coordination.py'
+      - 'main.py'
+      - 'trust_voice_push.py'
+      - 'trust_voice_shared_state.py'
+      - 'tests/scheduler_coordination_recovery.py'
+      - 'tests/voice_redis_recovery.py'
+      - '.github/workflows/scheduler-redis-recovery.yml'
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: recovery_ci
+          POSTGRES_PASSWORD: disposable_ci_only
+          POSTGRES_DB: verifyd_recovery_ci
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U recovery_ci -d verifyd_recovery_ci" --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      VERIFYD_RECOVERY_TEST_ISOLATED: '1'
+      DATABASE_URL: postgresql://recovery_ci:disposable_ci_only@127.0.0.1:5432/verifyd_recovery_ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'redis>=5.2,<7' psycopg2-binary
+      - run: command -v redis-server || (sudo apt-get update && sudo apt-get install -y redis-server)
+      - run: python -m py_compile scheduler_coordination.py main.py trust_voice_push.py trust_voice_shared_state.py tests/scheduler_coordination_recovery.py tests/voice_redis_recovery.py
+      - name: Scheduler exclusion and crash recovery
+        run: PYTHONPATH=. python tests/scheduler_coordination_recovery.py
+      - name: Stop and restart disposable Redis
+        run: PYTHONPATH=. python tests/voice_redis_recovery.py
