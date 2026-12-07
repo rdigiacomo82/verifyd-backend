@@ -14,6 +14,7 @@ import re
 import secrets
 import threading
 import time
+import uuid
 from typing import Literal, Optional
 from uuid import UUID
 
@@ -327,6 +328,23 @@ def device_resume_context(authorization: Optional[str], connection_id: str, *, c
     }
 
 
+def resume_binding_current(leg: dict) -> bool:
+    """Authoritative recheck of the exact registered control credential."""
+    from trust_voice_signaling import _identity_by_id
+    try:
+        _require_enabled()
+        ensure_schema()
+        with get_db() as conn:
+            device = _paired_device(conn.cursor(), leg["android_device_binding"])
+        identity = _identity_by_id(str(device["identity_id"]))
+        return bool(identity and pilot_allowed(identity)
+                    and device["package_name"] == PACKAGE
+                    and str(device["identity_id"]) == leg["identity_id"]
+                    and str(device["session_id"]) == leg["session_id"])
+    except HTTPException:
+        return False
+
+
 @router.get('/android-call-devices/current/readiness')
 def current_device_readiness(response: Response, authorization: Optional[str] = Header(default=None)):
     """Inspect only the enrolled phone authenticated by its control credential.
@@ -638,3 +656,121 @@ async def android_call_media(websocket: WebSocket, call_id: str):
                 await apply_call_action(call_id, identity_id, 'call_end', android_socket=websocket)
             except HTTPException:
                 pass
+
+
+@router.websocket('/android-calls/{call_id}/resume-media')
+async def android_resume_media(websocket: WebSocket, call_id: str):
+    """Opt-in scoped native callee; no legacy fallback or automatic answer."""
+    import trust_voice_signaling as voice
+    import trust_voice_call_resume as resume
+    if not resume.native_enabled() or not voice._shared_state_enabled() or not enabled() or os.getenv("VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED") != "1" or not CALL_ID_PATTERN.fullmatch(call_id):
+        await websocket.close(code=4404)
+        return
+    authorization = websocket.headers.get("authorization")
+    connection_id = uuid.uuid4().hex
+    ctx = None
+    state = None
+    try:
+        _require_enabled()
+        device = await asyncio.to_thread(_authorized_device, authorization)
+        if device["package_name"] != PACKAGE:
+            await websocket.close(code=4403)
+            return
+        ctx = dict(identity_id=str(device["identity_id"]),session_id=str(device["session_id"]),
+                   device_binding=device["control_token_hash"],connection_id=connection_id)
+        call = await voice._get_call_state(call_id)
+        if not call or call.get("callee_id") != ctx["identity_id"] or call.get("state") not in {"ringing","answered"} or (call.get("call_type") == "video" and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") != "1"):
+            await websocket.close(code=4404)
+            return
+        state = await voice._shared_state()
+        await websocket.accept()
+        initial = await asyncio.wait_for(websocket.receive_json(),timeout=5)
+        if not isinstance(initial,dict) or set(initial) != {"type","resume_key"}:
+            await websocket.close(code=4400)
+            return
+        proof = resume.binding(ctx["identity_id"],ctx["session_id"],connection_id,initial["resume_key"],device_binding=ctx["device_binding"])
+        if not proof:
+            await websocket.close(code=4403)
+            return
+        voice._android_resume_sockets[connection_id]=(ctx["identity_id"],call_id,websocket)
+
+        def change(record,now,action,secret=None):
+            return resume.transition(record,now,ctx["identity_id"],ctx["session_id"],
+                connection_id,action,secret,device_binding=ctx["device_binding"])
+
+        async def verified(action,secret=None):
+            record=await state.get_call(call_id)
+            import copy
+            if not record or not change(copy.deepcopy(record),time.time(),action,secret):
+                raise HTTPException(409,detail={"error":"call_resume_rejected"})
+            if not await asyncio.to_thread(voice._resume_sessions_valid,record):
+                raise HTTPException(403,detail={"error":"call_resume_rejected"})
+            updated=await state.update_call(call_id,expected_state="answered",transform=lambda r,n:change(r,n,action,secret))
+            if not updated:
+                raise HTTPException(409,detail={"error":"call_resume_rejected"})
+            return updated
+
+        if initial["type"] == "call_answer" and call["state"] == "ringing":
+            if not await asyncio.to_thread(resume_binding_current,proof):
+                raise HTTPException(403,detail={"error":"call_resume_rejected"})
+            await voice.apply_call_action(call_id,ctx["identity_id"],"call_answer",
+                                          transport="android_resume",resume_binding=proof)
+        elif initial["type"] == "call_resume" and call["state"] == "answered":
+            updated=await verified("resume",initial["resume_key"])
+            peer=resume.leg_for(updated,updated["caller_id"])
+            await websocket.send_json({"type":"call_resumed","call_id":call_id,
+                "peer_connected":bool(peer["connection_id"]),"lease_seconds":resume.LEASE_SECONDS})
+            if peer["connection_id"]:
+                await voice._send_to_identity(updated["caller_id"],{"type":"call_peer_resumed",
+                    "call_id":call_id,"_resume_target_connection":peer["connection_id"]})
+        else:
+            raise HTTPException(409,detail={"error":"call_resume_rejected"})
+        # Every subsequent message rechecks session/registration/block status.
+        while True:
+            message=await asyncio.wait_for(websocket.receive_json(),timeout=resume.LEASE_SECONDS)
+            if not isinstance(message,dict) or "call_id" in message:
+                await websocket.close(code=4400)
+                return
+            kind=message.get("type")
+            record=await state.get_call(call_id)
+            leg=resume.leg_for(record or {},ctx["identity_id"])
+            if not record or record.get("state")!="answered" or resume.expired(record,time.time()) or not leg or leg["connection_id"]!=connection_id:
+                raise HTTPException(409,detail={"error":"call_resume_rejected"})
+            if not await asyncio.to_thread(voice._resume_sessions_valid,record):
+                raise HTTPException(403,detail={"error":"call_resume_rejected"})
+            if kind=="call_resume_heartbeat":
+                updated=await verified("heartbeat")
+                peer=resume.leg_for(updated,updated["caller_id"])
+                await websocket.send_json({"type":"call_resume_alive","call_id":call_id,
+                    "peer_connected":bool(peer["connection_id"]),"lease_seconds":resume.LEASE_SECONDS})
+            elif kind in {"webrtc_answer","webrtc_ice"}:
+                await voice.relay_call_media(call_id,ctx["identity_id"],message,web_connection_id=connection_id)
+            elif kind=="call_end":
+                ended=await state.update_call(call_id,expected_state="answered",
+                    transform=lambda r,n: r if change(__import__("copy").deepcopy(r),n,"heartbeat") else None,
+                    changes={"state":"ended"},remove=True)
+                if not ended:
+                    raise HTTPException(409,detail={"error":"call_resume_rejected"})
+                await asyncio.to_thread(voice._record_call_terminal,call_id,"ended","ended")
+                for identity in (ended["caller_id"],ended["callee_id"]):
+                    await voice._send_to_identity(identity,{"type":"call_ended","call_id":call_id,"reason":"ended"})
+                return
+            else:
+                await websocket.close(code=4400)
+                return
+    except HTTPException as exc:
+        try: await websocket.close(code=4401 if exc.status_code==401 else 4403 if exc.status_code==403 else 4409)
+        except RuntimeError: pass
+    except (asyncio.TimeoutError,WebSocketDisconnect,ValueError,RuntimeError):
+        pass
+    finally:
+        voice._android_resume_sockets.pop(connection_id,None)
+        if state is not None and ctx is not None:
+            # A disconnect never terminates or extends the native leg; the
+            # existing shared reaper enforces the lease. A stale socket is fenced.
+            try:
+                await state.update_call(call_id,expected_state="answered",
+                    transform=lambda r,n:resume.transition(r,n,ctx["identity_id"],ctx["session_id"],
+                        connection_id,"disconnect",device_binding=ctx["device_binding"]))
+            except Exception:
+                log.warning("Native recovery disconnect reconciliation unavailable")
