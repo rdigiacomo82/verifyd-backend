@@ -152,5 +152,61 @@ def redeem(body: Redemption,response: Response):
             fcm_token=body.fcm_token,opted_in=True)
         android._write_device(cur,registration,str(session["identity_id"]),
                               str(session["session_id"]),android._digest(control))
+        cur.execute("""UPDATE verifyd_android_call_devices SET bridge_key_digest=%s
+            WHERE installation_id=%s AND package_name=%s AND identity_id=%s AND session_id=%s""",
+            (digest,str(body.installation_id),PACKAGE,str(session["identity_id"]),str(session["session_id"])))
     response.headers["Cache-Control"]="no-store"
     return {"schema":SCHEMA,"device_token":control}
+
+
+@router.post("/status")
+def status(body: EnrollmentRequest,response: Response,
+           authorization: Optional[str]=Header(default=None),
+           origin: Optional[str]=Header(default=None)):
+    """Authoritative account/session + installation-key-scoped readiness.
+    Does not reveal other installations or any push/control credentials.
+    """
+    android=_require()
+    if origin != ORIGIN:
+        raise HTTPException(403,detail={"error":"bridge_origin_required"})
+    identity,session=android._auth(authorization)
+    if session.get("purpose")!="trust_voice_session" or not session.get("session_id"):
+        raise HTTPException(401,detail={"error":"persistent_session_required"})
+    _,digest=_key(body.public_key_spki_b64)
+    android.ensure_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT d.fcm_token_invalidated_at FROM verifyd_android_call_devices d
+            JOIN verifyd_voice_sessions s ON s.session_id=d.session_id AND s.identity_id=d.identity_id
+            AND s.revoked_at IS NULL
+            WHERE d.installation_id=%s AND d.package_name=%s AND d.identity_id=%s
+            AND d.session_id=%s AND d.bridge_key_digest=%s AND d.disabled_at IS NULL
+            AND d.control_token_hash IS NOT NULL""",
+            (str(body.installation_id),PACKAGE,str(identity["id"]),str(session["session_id"]),digest))
+        row=cur.fetchone()
+    response.headers["Cache-Control"]="no-store"
+    return {"schema":SCHEMA,"registered":bool(row),"token_not_invalidated":bool(row and row["fcm_token_invalidated_at"] is None),
+            "physical_ringing_verified":False}
+
+
+@router.post("/cancel")
+def cancel(body: EnrollmentRequest,response: Response,
+           authorization: Optional[str]=Header(default=None),
+           origin: Optional[str]=Header(default=None)):
+    """Cancel pending challenge only; native device unlink stays credential-bound."""
+    android=_require()
+    if origin != ORIGIN:
+        raise HTTPException(403,detail={"error":"bridge_origin_required"})
+    identity,session=android._auth(authorization)
+    if session.get("purpose")!="trust_voice_session" or not session.get("session_id"):
+        raise HTTPException(401,detail={"error":"persistent_session_required"})
+    _,digest=_key(body.public_key_spki_b64)
+    android.ensure_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        _schema(cur)
+        cur.execute("""DELETE FROM verifyd_android_bridge_intents
+            WHERE session_id=%s AND identity_id=%s AND installation_id=%s AND key_digest=%s""",
+            (str(session["session_id"]),str(identity["id"]),str(body.installation_id),digest))
+    response.headers["Cache-Control"]="no-store"
+    return {"schema":SCHEMA,"ok":True}

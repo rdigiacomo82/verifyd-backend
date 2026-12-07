@@ -75,3 +75,24 @@ class BridgeTests(unittest.TestCase):
             other=ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)
             self.assertEqual(self.client.post(self.base+"/redeem",json=data|{"public_key_spki_b64":b64(other)}).status_code,401)
             self.assertEqual(self.client.post(self.base+"/redeem",json=data|{"package_name":"com.verifyd.circle.pilot.dev"}).status_code,422)
+
+    def test_status_is_session_installation_and_key_bound(self):
+        self.cur.fetchone.return_value={"fcm_token_invalidated_at":None}
+        with patch.dict(os.environ,self.env,clear=True),patch.object(android,"configured",return_value=True),patch.object(android,"_auth",return_value=({"id":"id"},{"purpose":"trust_voice_session","session_id":"session"})),patch.object(android,"ensure_schema"),patch.object(bridge,"get_db",self.db):
+            r=self.client.post("/trust-voice/native-bridge/android/status",json=self.body,headers=self.headers)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.json(),{"schema":bridge.SCHEMA,"registered":True,"token_not_invalidated":True,"physical_ringing_verified":False})
+            sql,args=self.cur.execute.call_args.args
+            self.assertIn("s.revoked_at IS NULL",sql)
+            self.assertEqual(args[2:4],("id","session"))
+            self.assertEqual(args[4],bridge._key(self.body["public_key_spki_b64"])[1])
+            self.cur.fetchone.return_value=None
+            self.assertFalse(self.client.post("/trust-voice/native-bridge/android/status",json=self.body,headers=self.headers).json()["registered"])
+            self.assertEqual(self.client.post("/trust-voice/native-bridge/android/status",json=self.body,headers=self.headers|{"Origin":"https://evil.example"}).status_code,403)
+    def test_cancel_is_scoped_to_current_session_and_key(self):
+        with patch.dict(os.environ,self.env,clear=True),patch.object(android,"configured",return_value=True),patch.object(android,"_auth",return_value=({"id":"id"},{"purpose":"trust_voice_session","session_id":"session"})),patch.object(android,"ensure_schema"),patch.object(bridge,"get_db",self.db):
+            r=self.client.post("/trust-voice/native-bridge/android/cancel",json=self.body,headers=self.headers)
+            self.assertEqual(r.status_code,200)
+            sql,args=self.cur.execute.call_args.args
+            self.assertIn("DELETE FROM verifyd_android_bridge_intents",sql)
+            self.assertEqual(args[:2],("session","id"))

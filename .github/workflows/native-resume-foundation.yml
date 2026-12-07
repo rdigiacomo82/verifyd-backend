@@ -13,7 +13,7 @@ on:
       - 'tests/test_native_resume_foundation.py'
       - '.github/workflows/native-resume-foundation.yml'
   push:
-    branches: [draft/native-resume-readiness-20261207]
+    branches: [draft/native-resume-readiness-20261207, draft/verified-bridge-status-20261207]
 permissions:
   contents: read
 jobs:
