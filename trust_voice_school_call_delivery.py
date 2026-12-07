@@ -7,7 +7,7 @@ from typing import Literal, Optional
 from uuid import UUID
 
 import httpx
-from fastapi import Depends, Header
+from fastapi import Depends, Header, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
 from trust_voice_school_call_invites import actor, check_participants, fail, router
@@ -113,6 +113,11 @@ def deliver(school, call_id):
             if ttl <= 0:
                 return
             try:
+                if device["student"]:
+                    from trust_voice_school_student_device import _session_by_digest
+                    ctx = _session_by_digest(device["session_ref"])
+                    if ctx["school_id"] != school or ctx["student_id"] != call["recipient"]:
+                        continue
                 token = _token_cipher().decrypt(device["ciphertext"].encode()).decode()
                 if device["transport"] == "fcm":
                     project = os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]
@@ -137,7 +142,7 @@ def device_identity(school, credential):
     with get_db() as conn:
         cur = conn.cursor()
         ensure_devices(cur)
-        cur.execute("""SELECT d.identity_id FROM verifyd_school_call_devices d
+        cur.execute("""SELECT d.identity_id,d.student,d.session_ref FROM verifyd_school_call_devices d
             WHERE d.school=%s AND d.credential_hash=%s AND
             ((NOT student AND EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.identity_id=d.identity_id
                 AND v.session_id=d.session_ref AND v.revoked_at IS NULL))
@@ -147,4 +152,9 @@ def device_identity(school, credential):
         row = cur.fetchone()
         if not row:
             fail(401, "invalid_call_device")
-        return str(row["identity_id"])
+    if row["student"]:
+        from trust_voice_school_student_device import _session_by_digest
+        session = _session_by_digest(row["session_ref"])
+        if session["school_id"] != school or session["student_id"] != row["identity_id"]:
+            fail(401,"invalid_call_device")
+    return str(row["identity_id"])

@@ -112,7 +112,16 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
     from database import get_db
     with get_db() as conn:
         cur = conn.cursor()
-        check_participants(cur, school, caller, body.recipient_id, body.response_room_id)
+        recipient = body.recipient_id
+        if recipient.startswith("@"):
+            cur.execute("""SELECT i.id FROM verifyd_identities i JOIN verifyd_safety_training_members m
+                    ON i.id=m.identity_id WHERE m.school_id=%s AND i.handle_lower=lower(%s)
+                    AND i.status IN ('active','supervised_child') LIMIT 1""",(school,recipient.lstrip("@")))
+            result = cur.fetchone()
+            if not result:
+                fail(403,"school_call_forbidden")
+            recipient = str(result["id"])
+        check_participants(cur, school, caller, recipient, body.response_room_id)
         schema(cur)
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (school + "/" + caller,))
         cur.execute("""SELECT count(*) AS n FROM verifyd_school_call_invites
@@ -123,14 +132,14 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
         cur.execute("""INSERT INTO verifyd_school_call_invites
             (id,school_id,request_id,caller,recipient,media,response_room_id,expires_at)
             VALUES (%s,%s,%s,%s,%s,%s,%s,now() + %s) ON CONFLICT DO NOTHING""",
-            (str(uuid4()),school,str(body.request_id),caller,body.recipient_id,body.media,
+            (str(uuid4()),school,str(body.request_id),caller,recipient,body.media,
              body.response_room_id,timedelta(seconds=RING_SECONDS)))
         created = cur.rowcount == 1
         cur.execute("""SELECT * FROM verifyd_school_call_invites
             WHERE school_id=%s AND caller=%s AND request_id=%s""",(school,caller,str(body.request_id)))
         row = cur.fetchone()
         if (row["recipient"],row["media"],row["response_room_id"]) != (
-                body.recipient_id,body.media,body.response_room_id):
+                recipient,body.media,body.response_room_id):
             fail(409, "request_id_conflict")
         if created:
             from trust_voice_school_call_delivery import deliver
