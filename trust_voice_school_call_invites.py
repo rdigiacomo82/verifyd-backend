@@ -1,6 +1,7 @@
 """School-scoped, short-lived invitations for genuine audio/video conversations."""
 import os
 from datetime import timedelta
+from hashlib import sha256
 from typing import Literal, Optional
 from uuid import UUID, uuid4
 
@@ -148,7 +149,7 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
 
 
 @router.post("/schools/{school}/calls/{call_id}/{action}")
-def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"],
+def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"], tasks: BackgroundTasks,
             identity: str = Depends(call_actor)):
     from database import get_db
     with get_db() as conn:
@@ -171,13 +172,36 @@ def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"
             fail(409, "invite_unavailable")
         cur.execute("UPDATE verifyd_school_call_invites SET state=%s WHERE id=%s RETURNING *",
                     (state,str(call_id)))
-        return public(cur.fetchone())
+        updated = cur.fetchone()
+        if action == "end" and row["state"] == "accepted":
+            name = media_room_name(school, call_id, row["response_room_id"])
+            if not row["response_room_id"]:
+                from trust_voice_group_video import _delete_room_quietly
+                tasks.add_task(_delete_room_quietly,name)
+            else:
+                tasks.add_task(remove_participant,name,identity)
+        return public(updated)
+
+
+def media_room_name(school, call_id, response_room):
+    target = response_room or str(call_id)
+    return "safety-" + sha256((school + "/" + target).encode()).hexdigest()
+
+
+def media_identity(room, identity):
+    return sha256((room + "/" + identity).encode()).hexdigest()
+
+
+async def remove_participant(room, identity):
+    from livekit import api
+    from trust_voice_group_video import _livekit_api_url, _livekit_key, _livekit_secret
+    async with api.LiveKitAPI(_livekit_api_url(), api_key=_livekit_key(), api_secret=_livekit_secret()) as client:
+        await client.room.remove_participant(api.RoomParticipantIdentity(room=room,identity=media_identity(room,identity)))
 
 
 @router.post("/schools/{school}/calls/{call_id}/media/connection")
 def media_connection(school: str, call_id: UUID, identity: str = Depends(call_actor)):
     from database import get_db
-    from hashlib import sha256
     from fastapi.responses import JSONResponse
     from livekit import api
     from trust_voice_group_video import _configured, _livekit_url, _livekit_key, _livekit_secret
@@ -195,9 +219,8 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
         check_participants(cur, school, row["caller"], row["recipient"], row["response_room_id"])
         if not _configured():
             fail(503, "school_call_media_unavailable")
-        target = row["response_room_id"] or str(call_id)
-        room_name = "safety-" + sha256((school + "/" + target).encode()).hexdigest()
-        participant = sha256((room_name + "/" + identity).encode()).hexdigest()
+        room_name = media_room_name(school,call_id,row["response_room_id"])
+        participant = media_identity(room_name,identity)
         sources = ["microphone", "camera"] if row["media"] == "video" else ["microphone"]
         grants = api.VideoGrants(room_join=True, room=room_name, can_subscribe=True,
                                  can_publish=True, can_publish_data=False, can_publish_sources=sources)
