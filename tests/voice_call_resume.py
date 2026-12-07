@@ -81,6 +81,13 @@ async def main():
         await reject(a3,cid,keys[0])
         first=cid
         await asyncio.sleep(3.2)
+        # Unmodified clients must retain immediate disconnect termination.
+        legacy=await call(a3,b,"loaduser1",[None,None])
+        await a3.close()
+        assert (await fixture.receive(b,"call_ended"))["reason"]=="peer_disconnected"
+        a3=await attach(tokens[0],0)
+        await reject(a3,legacy,keys[0])
+        await asyncio.sleep(3.2)
         cid=await call(a3,b,"loaduser1",keys)
         await a3.close()
         # Keep the other leg alive while the disconnected leg expires.
@@ -102,7 +109,7 @@ async def main():
             cur=conn.cursor()
             cur.execute("SELECT count(*) AS n FROM verifyd_voice_calls WHERE call_id=ANY(%s) AND status='ended'",([first,second,cid],))
             assert cur.fetchone()["n"]==3
-        print(json.dumps({"same_session_cross_node_resume":True,"wrong_secret_denied":True,"other_session_denied":True,"nonparticipant_denied":True,"old_socket_fenced":True,"explicit_end_terminal":True,"lease_expiry_terminal":True,"revoked_session_terminal":True,"durable_ended_rows":3,"native_media_tested":False}),flush=True)
+        print(json.dumps({"same_session_cross_node_resume":True,"wrong_secret_denied":True,"other_session_denied":True,"nonparticipant_denied":True,"old_socket_fenced":True,"explicit_end_terminal":True,"lease_expiry_terminal":True,"revoked_session_terminal":True,"durable_ended_rows":3,"legacy_disconnect_unchanged":True,"native_media_tested":False}),flush=True)
     finally:
         await asyncio.gather(*(ws.close() for ws in sockets),return_exceptions=True)
         for p in workers:p.terminate()
