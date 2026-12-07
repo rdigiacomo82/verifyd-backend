@@ -39,7 +39,7 @@ def schema(cur):
 
 def actor(school: str, authorization: Optional[str] = Header(None),
           device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session")):
-    if os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1" or not enabled(school, "response_room"):
+    if os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
         fail(404, "not_found")
     if device:
         if authorization:
@@ -49,26 +49,37 @@ def actor(school: str, authorization: Optional[str] = Header(None),
         if session["school_id"] != school:
             fail(403, "school_call_forbidden")
         return str(session["student_id"])
-    from trust_voice_school_live_comms import prepare
-    return prepare(school, authorization)
+    from trust_voice_school_safety_training import _actor
+    from trust_voice_school_broadcasts import schema as ensure_memberships
+    identity = _actor(authorization)
+    ensure_memberships()
+    return str(identity["id"])
 
 
 def call_actor(school: str, authorization: Optional[str] = Header(None),
                device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session"),
                credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
     if credential:
-        if authorization or device or os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1" or not enabled(school,"response_room"):
+        if authorization or device or os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
             fail(403,"school_call_forbidden")
         from trust_voice_school_call_delivery import device_identity
         return device_identity(school, credential)
     return actor(school, authorization, device)
 
 
+def authorized_call_role(cur, school, identity):
+    from trust_voice_school_broadcasts import role
+    cur.execute("SELECT active FROM verifyd_safety_live_school_activation WHERE school_id=%s", (school,))
+    approval = cur.fetchone()
+    if not approval or not approval["active"]:
+        fail(403,"live_school_authorization_required")
+    return role(cur,school,identity)
+
+
 def check_participants(cur, school, caller, recipient, room):
     from trust_voice_school_broadcasts import COMMAND_ROLES, role
     from trust_voice_blocking import identities_blocked
-    from trust_voice_school_live_comms import authorized
-    first, _ = authorized(cur, school, caller)
+    first, _ = authorized_call_role(cur,school,caller)
     second, _ = role(cur, school, recipient)
     if caller == recipient:
         fail(403, "school_call_forbidden")
@@ -91,6 +102,8 @@ def check_participants(cur, school, caller, recipient, room):
                 return
         fail(403, "school_call_forbidden")
     if room:
+        if not enabled(school, "response_room"):
+            fail(403, "school_response_room_disabled")
         cur.execute("""SELECT s.audience FROM verifyd_safety_live_comms_sessions s
             JOIN verifyd_safety_live_comms_members a USING(school_id,session_id)
             JOIN verifyd_safety_live_comms_members b USING(school_id,session_id)

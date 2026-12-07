@@ -23,6 +23,8 @@ class SchoolCalls(unittest.TestCase):
             'trust_voice_blocking': Mock(identities_blocked=blocked),
         }
         self.enterContext(patch.dict('sys.modules',modules))
+        self.enterContext(patch("trust_voice_school_call_invites.authorized_call_role",caller))
+        self.enterContext(patch("trust_voice_school_call_invites.enabled",return_value=True))
         cur = Mock()
         caller.return_value = ('admin', True)
         for kind in ('student','unknown'):
@@ -53,10 +55,18 @@ class SchoolCalls(unittest.TestCase):
             'trust_voice_blocking': Mock(identities_blocked=Mock(return_value=False)),
             'trust_voice_school_safety_training': Mock(_verified_training_contact=verified),
         }
-        with patch.dict('sys.modules',modules):
+        with patch.dict('sys.modules',modules), patch('trust_voice_school_call_invites.authorized_call_role',return_value=('student',False)):
             cur.fetchone.return_value = None
             with self.assertRaises(HTTPException):
                 check_participants(cur,'school','child','adult',None)
             cur.fetchone.return_value = {'approved':1}
             check_participants(cur,'school','child','adult',None)
             verified.assert_called_with(cur,'school','child','adult')
+
+    def test_inactive_school_cannot_enable_calling(self):
+        from trust_voice_school_call_invites import authorized_call_role
+        cur=Mock()
+        cur.fetchone.return_value={"active":False}
+        with patch.dict("sys.modules",{"trust_voice_school_broadcasts":Mock()}):
+            with self.assertRaises(HTTPException):
+                authorized_call_role(cur,"school","user")

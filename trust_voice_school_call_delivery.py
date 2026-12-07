@@ -47,7 +47,7 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
     from database import get_db
     from trust_voice_native_calls import _auth, _token_cipher
     from trust_voice_school_student_device import _digest
-    from trust_voice_school_live_comms import authorized
+    from trust_voice_school_call_invites import authorized_call_role
     session_ref = _digest(student) if student else _auth(authorization, require_pilot=False)[1]["session_id"]
     digest = hashlib.sha256(body.token.encode()).hexdigest()
     ciphertext = _token_cipher().encrypt(body.token.encode()).decode()
@@ -57,7 +57,7 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
     credential_hash = hashlib.sha256(credential.encode()).hexdigest()
     with get_db() as conn:
         cur = conn.cursor()
-        authorized(cur, school, identity)
+        authorized_call_role(cur, school, identity)
         ensure_devices(cur)
         cur.execute("""DELETE FROM verifyd_school_call_devices
             WHERE transport=%s AND (digest=%s OR installation=%s) AND identity_id<>%s""",
