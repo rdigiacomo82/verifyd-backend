@@ -79,9 +79,18 @@ class VoiceSharedState:
             socket_timeout=3,
             health_check_interval=20,
         )
-        await self._redis.ping()
-        self._pubsub = self._redis.pubsub(ignore_subscribe_messages=True)
-        await self._pubsub.subscribe(EVENT_CHANNEL)
+        try:
+            await self._redis.ping()
+            self._pubsub = self._redis.pubsub(ignore_subscribe_messages=True)
+            await self._pubsub.subscribe(EVENT_CHANNEL)
+        except BaseException:
+            # Failed cold starts must not leak connections on repeated retries.
+            if self._pubsub:
+                await self._pubsub.aclose()
+            await self._redis.aclose()
+            self._pubsub = None
+            self._redis = None
+            raise
         self._listener = asyncio.create_task(self._listen(), name="trust-voice-redis-events")
         self._heartbeat = asyncio.create_task(self._heartbeat_loop(), name="trust-voice-presence-heartbeat")
         self._reaper = asyncio.create_task(self._reaper_loop(), name="trust-voice-call-expiry-reaper")
@@ -147,8 +156,8 @@ class VoiceSharedState:
     async def add_connection(self, identity_id: str) -> None:
         await self.start()
         async with self._lock:
-            self._local_identity_counts[identity_id] = self._local_identity_counts.get(identity_id, 0) + 1
             await self._refresh_presence(identity_id)
+            self._local_identity_counts[identity_id] = self._local_identity_counts.get(identity_id, 0) + 1
 
     async def remove_connection(self, identity_id: str) -> None:
         if not self._redis:
@@ -167,15 +176,17 @@ class VoiceSharedState:
             try:
                 await asyncio.sleep(PRESENCE_HEARTBEAT_SECONDS)
                 async with self._lock:
+                    # Keep removal and heartbeat ordered: a disconnected identity
+                    # must not be reintroduced by a stale heartbeat snapshot.
                     identities = tuple(self._local_identity_counts)
-                if identities:
-                    pipe = self._redis.pipeline(transaction=False)
-                    expires_at = time.time() + PRESENCE_TTL_SECONDS
-                    for identity_id in identities:
-                        key = await self._presence_key(identity_id)
-                        pipe.zadd(key, {self.node_id: expires_at})
-                        pipe.expire(key, PRESENCE_TTL_SECONDS * 2)
-                    await pipe.execute()
+                    if identities:
+                        pipe = self._redis.pipeline(transaction=False)
+                        expires_at = time.time() + PRESENCE_TTL_SECONDS
+                        for identity_id in identities:
+                            key = await self._presence_key(identity_id)
+                            pipe.zadd(key, {self.node_id: expires_at})
+                            pipe.expire(key, PRESENCE_TTL_SECONDS * 2)
+                        await pipe.execute()
             except asyncio.CancelledError:
                 raise
             except Exception:
