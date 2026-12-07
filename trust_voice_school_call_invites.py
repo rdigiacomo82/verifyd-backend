@@ -1,0 +1,121 @@
+"""School-scoped, short-lived invitations for genuine audio/video conversations."""
+import os
+from datetime import timedelta
+from typing import Literal, Optional
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from trust_voice_school_live_comms_policy import AUDIENCES, enabled
+
+router = APIRouter()
+RING_SECONDS = 30
+
+
+class CallRequest(BaseModel, extra="forbid"):
+    request_id: UUID
+    recipient_id: str = Field(min_length=1, max_length=128)
+    media: Literal["audio", "video"]
+    # Omitting the room requests a private one-to-one call.
+    response_room_id: Optional[str] = Field(default=None, pattern=r"^scomms_[0-9a-f]{32}$")
+
+
+def fail(status, code):
+    raise HTTPException(status, detail={"error": code})
+
+
+def schema(cur):
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_school_call_invites_schema'))")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_invites (
+        id UUID PRIMARY KEY, school_id TEXT NOT NULL, request_id UUID NOT NULL,
+        caller TEXT NOT NULL, recipient TEXT NOT NULL, media TEXT NOT NULL,
+        response_room_id TEXT, state TEXT NOT NULL DEFAULT 'ringing',
+        expires_at TIMESTAMPTZ NOT NULL, UNIQUE(school_id,caller,request_id),
+        CHECK(caller<>recipient), CHECK(media IN ('audio','video')),
+        CHECK(state IN ('ringing','accepted','declined','ended')))""")
+
+
+def actor(school, authorization):
+    if os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1" or not enabled(school, "response_room"):
+        fail(404, "not_found")
+    from trust_voice_school_live_comms import prepare
+    return prepare(school, authorization)
+
+
+def check_participants(cur, school, caller, recipient, room):
+    from trust_voice_school_broadcasts import COMMAND_ROLES, role
+    from trust_voice_blocking import identities_blocked
+    from trust_voice_school_live_comms import authorized
+    first, _ = authorized(cur, school, caller)
+    second, _ = role(cur, school, recipient)
+    if caller == recipient or first not in COMMAND_ROLES or second not in COMMAND_ROLES:
+        fail(403, "school_call_forbidden")
+    if identities_blocked(caller, recipient):
+        fail(403, "school_call_forbidden")
+    if room:
+        cur.execute("""SELECT s.audience FROM verifyd_safety_live_comms_sessions s
+            JOIN verifyd_safety_live_comms_members a USING(school_id,session_id)
+            JOIN verifyd_safety_live_comms_members b USING(school_id,session_id)
+            WHERE s.school_id=%s AND s.session_id=%s AND s.mode='response_room'
+            AND s.closed_at IS NULL AND a.identity_id=%s AND b.identity_id=%s
+            AND a.revoked_at IS NULL AND b.revoked_at IS NULL FOR SHARE OF s,a,b""",
+            (school,room,caller,recipient))
+        record = cur.fetchone()
+        audience = AUDIENCES.get(record["audience"], ()) if record else ()
+        if first not in audience or second not in audience:
+            fail(403, "response_room_membership_required")
+
+
+def public(row):
+    return {k: row[k] for k in ("id","media","response_room_id","state","expires_at")}
+
+
+@router.post("/schools/{school}/calls")
+def invite(school: str, body: CallRequest, authorization: Optional[str] = Header(None)):
+    from database import get_db
+    caller = actor(school, authorization)
+    with get_db() as conn:
+        cur = conn.cursor()
+        check_participants(cur, school, caller, body.recipient_id, body.response_room_id)
+        schema(cur)
+        cur.execute("""INSERT INTO verifyd_school_call_invites
+            (id,school_id,request_id,caller,recipient,media,response_room_id,expires_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,now() + %s) ON CONFLICT DO NOTHING""",
+            (str(uuid4()),school,str(body.request_id),caller,body.recipient_id,body.media,
+             body.response_room_id,timedelta(seconds=RING_SECONDS)))
+        cur.execute("""SELECT * FROM verifyd_school_call_invites
+            WHERE school_id=%s AND caller=%s AND request_id=%s""",(school,caller,str(body.request_id)))
+        row = cur.fetchone()
+        if (row["recipient"],row["media"],row["response_room_id"]) != (
+                body.recipient_id,body.media,body.response_room_id):
+            fail(409, "request_id_conflict")
+        return public(row)
+
+
+@router.post("/schools/{school}/calls/{call_id}/{action}")
+def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"],
+            authorization: Optional[str] = Header(None)):
+    from database import get_db
+    identity = actor(school, authorization)
+    with get_db() as conn:
+        cur = conn.cursor()
+        schema(cur)
+        cur.execute("""SELECT *,expires_at>clock_timestamp() AS fresh FROM verifyd_school_call_invites
+            WHERE school_id=%s AND id=%s AND (caller=%s OR recipient=%s) FOR UPDATE""",
+            (school,str(call_id),identity,identity))
+        row = cur.fetchone()
+        if not row:
+            fail(404, "not_found")
+        if action != "end" and identity != row["recipient"]:
+            fail(403, "callee_required")
+        state = {"accept":"accepted","decline":"declined","end":"ended"}[action]
+        if action == "accept":
+            check_participants(cur, school, row["caller"],row["recipient"],row["response_room_id"])
+        if row["state"] == state:
+            return public(row)
+        if action != "end" and (row["state"] != "ringing" or not row["fresh"]):
+            fail(409, "invite_unavailable")
+        cur.execute("UPDATE verifyd_school_call_invites SET state=%s WHERE id=%s RETURNING *",
+                    (state,str(call_id)))
+        return public(cur.fetchone())
