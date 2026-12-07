@@ -1,0 +1,19 @@
+name: Voice audio diagnostics privacy and syntax
+on:
+  pull_request:
+    paths: ['trust_voice_signaling.py','trust_voice_audio_diagnostics.py','tests/test_trust_voice_audio_diagnostics.py','.github/workflows/voice-audio-diagnostics.yml']
+  push:
+    branches: [main, 'fix/voice-audio-diagnostics-20261207']
+    paths: ['trust_voice_signaling.py','trust_voice_audio_diagnostics.py','tests/test_trust_voice_audio_diagnostics.py','.github/workflows/voice-audio-diagnostics.yml']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m py_compile trust_voice_signaling.py trust_voice_audio_diagnostics.py
+      - run: python -m unittest discover -s tests -p test_trust_voice_audio_diagnostics.py -v
