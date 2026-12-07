@@ -2698,6 +2698,7 @@ async def signaling_ws(
                 "video",
             ],
             "call_resume": "session_bound_web_v1" if _shared_state_enabled() and resume_protocol.enabled() else "disabled",
+            "audio_diagnostics": "bounded_audio_counters_v1",
             "call_control_events": [
                 "call_media_state",
                 "recording_request",
@@ -2780,6 +2781,7 @@ async def signaling_ws(
             if msg_type in {
                 "call_answer", "call_decline", "call_end",
                 "webrtc_offer", "webrtc_answer", "webrtc_ice",
+                "call_audio_diagnostic",
                 "call_media_state", "recording_request", "recording_response",
                 "recording_started", "recording_stop", "recording_stopped",
             }:
