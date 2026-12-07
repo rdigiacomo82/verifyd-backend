@@ -11,10 +11,14 @@ KEY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 def enabled():
     return os.getenv("VERIFYD_TRUST_VOICE_CALL_RESUME_ENABLED", "").lower() in {"1","true","yes","on"}
 
-def native_enabled():
-    return enabled() and os.getenv('VERIFYD_NATIVE_CALL_RESUME_ENABLED', '').strip().lower() in {'1','true','yes','on'}
+def native_enabled(platform="android"):
+    flags = {'1','true','yes','on'}
+    if platform not in {"android","ios"}:
+        return False
+    return (enabled() and os.getenv('VERIFYD_NATIVE_CALL_RESUME_ENABLED','').strip().lower() in flags
+            and (platform == "android" or os.getenv('VERIFYD_IOS_NATIVE_CALL_RESUME_ENABLED','').strip().lower() in flags))
 
-def binding(identity_id, session_id, connection_id, secret, *, device_binding=None):
+def binding(identity_id, session_id, connection_id, secret, *, device_binding=None, platform="android"):
     if not session_id or not connection_id or not isinstance(secret,str) or not KEY_RE.fullmatch(secret):
         return None
     result = {"identity_id": str(identity_id), "session_id": str(session_id),
@@ -23,7 +27,9 @@ def binding(identity_id, session_id, connection_id, secret, *, device_binding=No
     if device_binding is not None:
         if not isinstance(device_binding,str) or not KEY_RE.fullmatch(device_binding):
             return None
-        result["android_device_binding"] = device_binding
+        if platform not in {"android","ios"}:
+            return None
+        result[platform+"_device_binding"] = device_binding
     return result
 
 def leg_for(call, identity_id):
@@ -32,17 +38,21 @@ def leg_for(call, identity_id):
 def expired(call, now):
     return bool(call.get("resume_legs")) and any(float(leg["deadline"]) <= now for leg in call["resume_legs"])
 
-def transition(call, now, identity_id, session_id, connection_id, action, secret=None, *, device_binding=None):
+def transition(call, now, identity_id, session_id, connection_id, action, secret=None, *, device_binding=None, platform="android"):
     """Pure compare-and-update callback; Redis WATCH retries on competing writes."""
     if call.get("state") != "answered" or expired(call,now):
         return None
     leg = leg_for(call,identity_id)
-    if not leg or leg["session_id"] != session_id or leg.get("android_device_binding") != device_binding:
+    if not leg or leg["session_id"] != session_id:
         return None
-    if device_binding is not None and not native_enabled():
+    if device_binding is None:
+        if leg.get("android_device_binding") or leg.get("ios_device_binding"):
+            return None
+    elif (platform not in {"android","ios"} or leg.get(platform+"_device_binding") != device_binding
+          or not native_enabled(platform)):
         return None
     if action == "resume":
-        candidate = binding(identity_id,session_id,connection_id,secret,device_binding=device_binding)
+        candidate = binding(identity_id,session_id,connection_id,secret,device_binding=device_binding,platform=platform)
         if not candidate or not hmac.compare_digest(candidate["secret_hash"],leg["secret_hash"]):
             return None
         # A valid recovery secret can fence a dead or partitioned socket,

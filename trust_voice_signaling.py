@@ -77,7 +77,7 @@ _connections: Dict[str, Set[WebSocket]] = defaultdict(set)
 _connection_meta: Dict[int, Dict[str, Any]] = {}
 _active_calls: Dict[str, Dict[str, Any]] = {}
 # Separate scoped sockets, keyed by server-generated connection ID; never stored in Redis.
-_android_resume_sockets = {}
+_native_resume_sockets = {}
 _last_invite_at: Dict[str, float] = {}
 _state_lock = asyncio.Lock()
 _persistent_session_schema_ready = False
@@ -98,7 +98,7 @@ async def _local_send_to_identity(identity_id: str, payload: dict) -> int:
     # Untargeted terminal events may close all scoped sockets for this call.
     cid = str(payload.get("call_id") or "")
     if target_connection:
-        scoped = _android_resume_sockets.get(target_connection)
+        scoped = _native_resume_sockets.get(target_connection)
         if scoped and scoped[0] == str(identity_id) and scoped[1] == cid:
             try:
                 await scoped[2].send_json(payload)
@@ -106,7 +106,7 @@ async def _local_send_to_identity(identity_id: str, payload: dict) -> int:
             except Exception:
                 pass
     elif cid and payload.get("type") == "call_ended" and payload.get("reason") != "answered_on_another_device":
-        for owner, scoped in list(_android_resume_sockets.items()):
+        for owner, scoped in list(_native_resume_sockets.items()):
             if scoped[0] == str(identity_id) and scoped[1] == cid:
                 try:
                     await scoped[2].send_json(payload)
@@ -2322,6 +2322,10 @@ def _resume_sessions_valid(call):
             from trust_voice_android_calls import resume_binding_current
             if not resume_protocol.native_enabled() or not resume_binding_current(leg):
                 return False
+        elif leg.get("ios_device_binding"):
+            from trust_voice_native_calls import resume_binding_current
+            if not resume_protocol.native_enabled("ios") or not resume_binding_current(leg):
+                return False
     return not identities_blocked(call["caller_id"], call["callee_id"])
 
 
@@ -2423,7 +2427,7 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
                 raise HTTPException(409, detail={"error": "webrtc_peer_reconnecting"})
             event["_resume_target_connection"] = peer_leg["connection_id"]
         sent = await _send_to_identity(peer_id, event)
-        if call.get("resume_legs") and peer_leg.get("android_device_binding"):
+        if call.get("resume_legs") and (peer_leg.get("android_device_binding") or peer_leg.get("ios_device_binding")):
             # Scoped native sockets aren't ordinary web presence. Redis fans out
             # to the owning process; heartbeat/lease is the routing hint.
             return
@@ -2498,13 +2502,13 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
     changes = {"state": target_state}
     if action == "call_answer":
         caller_binding = call.get("resume_caller_offer")
-        if transport == "android_resume" and (
-            not resume_protocol.native_enabled() or not _shared_state_enabled()
+        if transport in {"android_resume","ios_resume"} and (
+            not resume_protocol.native_enabled(transport.split("_")[0]) or not _shared_state_enabled()
             or not caller_binding or not resume_binding
-            or not resume_binding.get("android_device_binding")
+            or not resume_binding.get(transport.split("_")[0]+"_device_binding")
         ):
             raise HTTPException(409, detail={"error": "native_resume_not_negotiated"})
-        if (resume_protocol.enabled() and _shared_state_enabled() and transport in {"websocket","android_resume"}
+        if (resume_protocol.enabled() and _shared_state_enabled() and transport in {"websocket","android_resume","ios_resume"}
                 and android_socket is None and caller_binding and resume_binding
                 and caller_binding["identity_id"] == call["caller_id"]
                 and resume_binding["identity_id"] == call["callee_id"]):
@@ -2545,7 +2549,7 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
                  call_id, "caller" if identity_id == call["caller_id"] else "callee",
                  "android_media" if android_socket is not None else transport, old_state)
 
-    if transport == "android_resume" and action == "call_answer" and updated.get("resume_legs"):
+    if transport in {"android_resume","ios_resume"} and action == "call_answer" and updated.get("resume_legs"):
         await _send_to_identity(call["callee_id"], {
             "type": "call_ended", "call_id": call_id, "reason": "answered_on_another_device",
         })

@@ -1,0 +1,48 @@
+name: Native iOS scoped recovery transport
+on:
+  push:
+    branches: [draft/native-resume-readiness-20261207]
+  pull_request:
+    paths:
+      - 'trust_voice_android_calls.py'
+      - 'trust_voice_native_calls.py'
+      - 'trust_voice_call_resume.py'
+      - 'trust_voice_signaling.py'
+      - 'tests/native_ios_resume_transport.py'
+      - '.github/workflows/native-ios-resume.yml'
+permissions:
+  contents: read
+jobs:
+  authenticated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7.4
+        ports:
+          - 6379:6379
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 10
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: voice_load_ci
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 10
+    env:
+      VOICE_LOAD_TEST_ISOLATED: '1'
+      REDIS_URL: redis://127.0.0.1:6379/15
+      DATABASE_URL: postgresql://postgres:ci-only@127.0.0.1:5432/voice_load_ci
+      VERIFYD_DB_POOL_MAX: '16'
+      VERIFYD_DB_POOL_WAIT_SECONDS: '15'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi==0.165.1' 'opentelemetry-api==1.45.3' 'uvicorn>=0.30' 'redis>=5.2,<7' 'websockets>=15,<16' psycopg2-binary cryptography httpx python-multipart resend
+      - run: |
+          ulimit -n 8192
+          PYTHONPATH=. python tests/native_ios_resume_transport.py

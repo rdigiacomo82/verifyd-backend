@@ -23,7 +23,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, WebSocket
 from pydantic import BaseModel, Field
 
 from database import get_db
@@ -47,6 +47,7 @@ class DeviceRegistration(BaseModel):
     alert_token: Optional[str] = Field(default=None, min_length=32, max_length=512, pattern=r"^(?:[0-9a-f]{2})+$")
     critical_alerts_allowed: bool = False
     opted_in: Literal[True]
+    resume_credential: Optional[str] = Field(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
 def enabled() -> bool:
@@ -127,6 +128,11 @@ def ensure_schema() -> None:
                 ADD COLUMN IF NOT EXISTS alert_token_cipher TEXT,
                 ADD COLUMN IF NOT EXISTS alert_token_hash TEXT,
                 ADD COLUMN IF NOT EXISTS critical_allowed BOOLEAN NOT NULL DEFAULT FALSE""")
+            cur.execute("""ALTER TABLE verifyd_native_call_devices
+                ADD COLUMN IF NOT EXISTS resume_credential_hash TEXT""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS native_resume_credential_owner
+                ON verifyd_native_call_devices(identity_id,session_id,resume_credential_hash)
+                WHERE resume_credential_hash IS NOT NULL""")
             cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS native_alert_token_owner
                 ON verifyd_native_call_devices(environment,bundle_id,alert_token_hash)
                 WHERE alert_token_hash IS NOT NULL""")
@@ -139,6 +145,9 @@ def ensure_schema() -> None:
 def register_device(body: DeviceRegistration, authorization: Optional[str] = Header(default=None)):
     _require_enabled()
     identity, session = _auth(authorization)
+    from trust_voice_call_resume import native_enabled
+    if body.resume_credential and (not native_enabled("ios") or body.bundle_id != "com.verifyd.circle"):
+        raise HTTPException(422, detail={"error": "native_resume_unavailable"})
     if body.bundle_id not in allowed_bundle_ids():
         raise HTTPException(422, detail={"error": "unsupported_bundle_id"})
     if len(body.token) % 2:
@@ -185,6 +194,13 @@ def register_device(body: DeviceRegistration, authorization: Optional[str] = Hea
             critical_allowed=%s WHERE installation_id=%s AND environment=%s AND bundle_id=%s""",
             (digest, cipher.encrypt(body.alert_token.encode()).decode() if digest else None,
              bool(digest and body.critical_alerts_allowed), str(body.installation_id), body.environment, body.bundle_id))
+        if native_enabled("ios"):
+            # Preserve an existing registered device credential only when the
+            # new registration explicitly provides the same credential.
+            credential_hash = hashlib.sha256(body.resume_credential.encode("ascii")).hexdigest() if body.resume_credential else None
+            cur.execute("""UPDATE verifyd_native_call_devices SET resume_credential_hash=%s
+                WHERE installation_id=%s AND environment=%s AND bundle_id=%s AND identity_id=%s AND session_id=%s""",
+                (credential_hash,str(body.installation_id),body.environment,body.bundle_id,str(identity["id"]),session["session_id"]))
     return {"ok": True, "installation_id": str(body.installation_id)}
 
 
@@ -334,7 +350,13 @@ async def call_status(call_id: str, authorization: Optional[str] = Header(defaul
     _require_enabled()
     identity, _ = await asyncio.to_thread(_auth, authorization)
     from trust_voice_signaling import native_call_snapshot
-    return await native_call_snapshot(call_id, str(identity["id"]))
+    snapshot = await native_call_snapshot(call_id, str(identity["id"]))
+    from trust_voice_call_resume import native_enabled
+    from trust_voice_signaling import _shared_state_enabled, _get_call_state
+    if native_enabled("ios") and _shared_state_enabled() and snapshot["is_callee"] and snapshot["state"]=="ringing":
+        record=await _get_call_state(call_id)
+        snapshot["native_resume_available"]=bool(record.get("resume_caller_offer") and record.get("state")=="ringing")
+    return snapshot
 
 
 @router.post("/native-calls/{call_id}/{action}")
@@ -344,3 +366,45 @@ async def call_action(call_id: str, action: Literal["answer", "decline", "end"],
     identity, _ = await asyncio.to_thread(_auth, authorization)
     from trust_voice_signaling import apply_call_action
     return await apply_call_action(call_id, str(identity["id"]), "call_" + action)
+
+
+def _resume_device(identity_id,session_id,credential_hash):
+    """Exact session-bound, registered Circle installation; no client selector."""
+    ensure_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT d.installation_id FROM verifyd_native_call_devices d
+            JOIN verifyd_voice_sessions s ON s.session_id=d.session_id AND s.identity_id=d.identity_id
+              AND s.revoked_at IS NULL WHERE d.identity_id=%s AND d.session_id=%s
+              AND d.resume_credential_hash=%s AND d.disabled_at IS NULL AND d.bundle_id=%s
+              LIMIT 2""",(identity_id,session_id,credential_hash,"com.verifyd.circle"))
+        rows=cur.fetchall()
+    return len(rows)==1
+
+def device_resume_context(authorization,credential,connection_id):
+    _require_enabled()
+    from trust_voice_call_resume import native_enabled
+    if not native_enabled("ios") or "com.verifyd.circle" not in allowed_bundle_ids():
+        raise HTTPException(404,detail={"error":"not_found"})
+    identity,session=_auth(authorization)
+    if session.get("purpose")!="trust_voice_session" or not isinstance(credential,str) or not re.fullmatch(r"[0-9a-f]{64}",credential):
+        raise HTTPException(401,detail={"error":"invalid_native_device"})
+    digest=hashlib.sha256(credential.encode("ascii")).hexdigest()
+    if not _resume_device(str(identity["id"]),str(session["session_id"]),digest):
+        raise HTTPException(401,detail={"error":"invalid_native_device"})
+    return dict(identity_id=str(identity["id"]),session_id=str(session["session_id"]),device_binding=digest,connection_id=connection_id)
+
+def resume_binding_current(leg):
+    from trust_voice_signaling import _identity_by_id
+    try:
+        _require_enabled()
+        identity=_identity_by_id(leg["identity_id"])
+        return bool(identity and pilot_allowed(identity) and "com.verifyd.circle" in allowed_bundle_ids()
+                    and _resume_device(leg["identity_id"],leg["session_id"],leg["ios_device_binding"]))
+    except HTTPException:
+        return False
+
+@router.websocket("/native-calls/{call_id}/resume-media")
+async def ios_resume_media(websocket: WebSocket,call_id: str):
+    from trust_voice_android_calls import scoped_native_resume_media
+    await scoped_native_resume_media(websocket,call_id,"ios")

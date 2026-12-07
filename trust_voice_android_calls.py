@@ -668,10 +668,21 @@ async def android_call_media(websocket: WebSocket, call_id: str):
 
 @router.websocket('/android-calls/{call_id}/resume-media')
 async def android_resume_media(websocket: WebSocket, call_id: str):
+    await scoped_native_resume_media(websocket,call_id,"android")
+
+
+async def scoped_native_resume_media(websocket: WebSocket, call_id: str, platform: str):
     """Opt-in scoped native callee; no legacy fallback or automatic answer."""
     import trust_voice_signaling as voice
     import trust_voice_call_resume as resume
-    if not resume.native_enabled() or not voice._shared_state_enabled() or not enabled() or os.getenv("VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED") != "1" or not CALL_ID_PATTERN.fullmatch(call_id):
+    if platform == "ios":
+        import trust_voice_native_calls as ios
+        platform_ready = ios.enabled()
+        current_binding = ios.resume_binding_current
+    else:
+        platform_ready = enabled() and os.getenv("VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED") == "1"
+        current_binding = resume_binding_current
+    if not resume.native_enabled(platform) or not voice._shared_state_enabled() or not platform_ready or not CALL_ID_PATTERN.fullmatch(call_id):
         await websocket.close(code=4404)
         return
     authorization = websocket.headers.get("authorization")
@@ -679,15 +690,19 @@ async def android_resume_media(websocket: WebSocket, call_id: str):
     ctx = None
     state = None
     try:
-        _require_enabled()
-        device = await asyncio.to_thread(_authorized_device, authorization)
-        if device["package_name"] != PACKAGE:
-            await websocket.close(code=4403)
-            return
-        ctx = dict(identity_id=str(device["identity_id"]),session_id=str(device["session_id"]),
-                   device_binding=device["control_token_hash"],connection_id=connection_id)
+        if platform == "ios":
+            ctx = await asyncio.to_thread(ios.device_resume_context,authorization,
+                websocket.headers.get("x-verifyd-device-proof"),connection_id)
+        else:
+            _require_enabled()
+            device = await asyncio.to_thread(_authorized_device, authorization)
+            if device["package_name"] != PACKAGE:
+                await websocket.close(code=4403)
+                return
+            ctx = dict(identity_id=str(device["identity_id"]),session_id=str(device["session_id"]),
+                       device_binding=device["control_token_hash"],connection_id=connection_id)
         call = await voice._get_call_state(call_id)
-        if not call or call.get("callee_id") != ctx["identity_id"] or call.get("state") not in {"ringing","answered"} or (call.get("call_type") == "video" and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") != "1"):
+        if not call or call.get("callee_id") != ctx["identity_id"] or call.get("state") not in {"ringing","answered"} or (platform == "android" and call.get("call_type") == "video" and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") != "1"):
             await websocket.close(code=4404)
             return
         state = await voice._shared_state()
@@ -696,15 +711,15 @@ async def android_resume_media(websocket: WebSocket, call_id: str):
         if not isinstance(initial,dict) or set(initial) != {"type","resume_key"}:
             await websocket.close(code=4400)
             return
-        proof = resume.binding(ctx["identity_id"],ctx["session_id"],connection_id,initial["resume_key"],device_binding=ctx["device_binding"])
+        proof = resume.binding(ctx["identity_id"],ctx["session_id"],connection_id,initial["resume_key"],device_binding=ctx["device_binding"],platform=platform)
         if not proof:
             await websocket.close(code=4403)
             return
-        voice._android_resume_sockets[connection_id]=(ctx["identity_id"],call_id,websocket)
+        voice._native_resume_sockets[connection_id]=(ctx["identity_id"],call_id,websocket)
 
         def change(record,now,action,secret=None):
             return resume.transition(record,now,ctx["identity_id"],ctx["session_id"],
-                connection_id,action,secret,device_binding=ctx["device_binding"])
+                connection_id,action,secret,device_binding=ctx["device_binding"],platform=platform)
 
         async def verified(action,secret=None):
             record=await state.get_call(call_id)
@@ -719,10 +734,10 @@ async def android_resume_media(websocket: WebSocket, call_id: str):
             return updated
 
         if initial["type"] == "call_answer" and call["state"] == "ringing":
-            if not await asyncio.to_thread(resume_binding_current,proof):
+            if not await asyncio.to_thread(current_binding,proof):
                 raise HTTPException(403,detail={"error":"call_resume_rejected"})
             await voice.apply_call_action(call_id,ctx["identity_id"],"call_answer",
-                                          transport="android_resume",resume_binding=proof)
+                                          transport=platform+"_resume",resume_binding=proof)
         elif initial["type"] == "call_resume" and call["state"] == "answered":
             updated=await verified("resume",initial["resume_key"])
             peer=resume.leg_for(updated,updated["caller_id"])
@@ -772,13 +787,13 @@ async def android_resume_media(websocket: WebSocket, call_id: str):
     except (asyncio.TimeoutError,WebSocketDisconnect,ValueError,RuntimeError):
         pass
     finally:
-        voice._android_resume_sockets.pop(connection_id,None)
+        voice._native_resume_sockets.pop(connection_id,None)
         if state is not None and ctx is not None:
             # A disconnect never terminates or extends the native leg; the
             # existing shared reaper enforces the lease. A stale socket is fenced.
             try:
                 await state.update_call(call_id,expected_state="answered",
                     transform=lambda r,n:resume.transition(r,n,ctx["identity_id"],ctx["session_id"],
-                        connection_id,"disconnect",device_binding=ctx["device_binding"]))
+                        connection_id,"disconnect",device_binding=ctx["device_binding"],platform=platform))
             except Exception:
                 log.warning("Native recovery disconnect reconciliation unavailable")
