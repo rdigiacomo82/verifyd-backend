@@ -1605,15 +1605,35 @@ async def upload_trust_desk_zip(
     return await _upload_trust_desk_zip(file, email, organization, organization_name,
                                        submitter_name, case_number, notes)
 
+@app.post("/docs/session/request-code")
+def docs_session_request_code(email: str = Form(...)):
+    from docs_bulk_auth import request_code
+    return JSONResponse(request_code(email,pilot=False), headers={"Cache-Control":"no-store"})
+
+@app.post("/docs/session/verify")
+def docs_session_verify(email: str = Form(...), code: str = Form(...)):
+    from docs_bulk_auth import session_login
+    return JSONResponse(session_login(email,code), headers={"Cache-Control":"no-store"})
+
+@app.get("/docs/session")
+def docs_session_status(authorization: str = Header(default="")):
+    from docs_bulk_auth import session_owner
+    return JSONResponse({"email":session_owner(authorization),"verified":True}, headers={"Cache-Control":"no-store"})
+
+@app.post("/docs/session/logout")
+def docs_session_logout(authorization: str = Header(default="")):
+    from docs_bulk_auth import session_logout
+    return JSONResponse(session_logout(authorization), headers={"Cache-Control":"no-store"})
+
 @app.post("/docs/bulk/request-code")
 def docs_bulk_request_code(email: str = Form(...)):
     from docs_bulk_auth import request_code
     return request_code(email)
 
 @app.post("/docs/bulk/my-packages")
-def docs_bulk_my_packages(email: str = Form(...), code: str = Form(...)):
+def docs_bulk_my_packages(email: str = Form(""), code: str = Form(""), authorization: str = Header(default="")):
     from docs_bulk_auth import my_packages
-    return JSONResponse(my_packages(email, code), headers={"Cache-Control":"no-store"})
+    return JSONResponse(my_packages(email, code, authorization), headers={"Cache-Control":"no-store"})
 
 @app.post("/docs/bulk/recover")
 def docs_bulk_recover(email: str = Form(...), code: str = Form(...), job_id: str = Form(...)):
@@ -1621,13 +1641,13 @@ def docs_bulk_recover(email: str = Form(...), code: str = Form(...), job_id: str
     return JSONResponse(recover_access(email, code, job_id), headers={"Cache-Control":"no-store"})
 
 @app.post("/docs/bulk/upload")
-async def docs_bulk_upload(file: UploadFile = File(...), email: str = Form(...),
-                           code: str = Form(...), organization_name: str = Form(""),
+async def docs_bulk_upload(file: UploadFile = File(...), email: str = Form(""),
+                           code: str = Form(""), organization_name: str = Form(""),
                            submitter_name: str = Form(""), case_number: str = Form(""),
-                           notes: str = Form("")):
-    from docs_bulk_auth import consume_code
+                           notes: str = Form(""), authorization: str = Header(default="")):
+    from docs_bulk_auth import authorize_submission
     from starlette.concurrency import run_in_threadpool
-    verified_email = await run_in_threadpool(consume_code, email, code)
+    verified_email = await run_in_threadpool(authorize_submission, email, code, authorization)
     return await _upload_trust_desk_zip(file, verified_email, "", organization_name,
                                        submitter_name, case_number, notes,
                                        fresh_email_proof=True)
