@@ -208,3 +208,38 @@ def authorize_submission(email, code="", authorization=""):
             raise HTTPException(403,detail="Email does not match your signed-in Docs account.")
         return normalize(owner)
     return consume_code(email,code)
+
+
+def document_history(authorization, before_id=None, limit=50):
+    """Mailbox-authenticated history of individual document certificates.
+
+    Legacy records are email-associated, not evidence of authorship or upload
+    ownership. Private ZIP children are retrieved through their parent package.
+    No storage keys, signed URLs, other user details or source bytes are returned.
+    """
+    owner=session_owner(authorization)
+    limit=max(1,min(int(limit),100))
+    from trust_desk import DOCUMENT_EXTENSIONS
+    extensions=sorted(ext.lstrip(".") for ext in DOCUMENT_EXTENSIONS)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT id,cert_id,original_file,upload_time,label,
+                  certified_document_sha256
+            FROM certificates
+            WHERE lower(trim(email))=%s
+              AND cert_id NOT LIKE 'docs-%%' AND cert_id NOT LIKE 'docschild-%%'
+              AND COALESCE(certified_document_sha256,'') <> ''
+              AND lower(original_file) NOT LIKE 'trustmail:%%'
+              AND lower(original_file) NOT LIKE 'http:%%'
+              AND lower(original_file) NOT LIKE 'https:%%'
+              AND lower(regexp_replace(original_file,'^.*\\.',''))=ANY(%s)
+              AND (%s IS NULL OR id < %s)
+            ORDER BY id DESC LIMIT %s""",
+            (owner,extensions,before_id,before_id,limit+1))
+        rows=cur.fetchall()
+    return {"documents":[{"certificate_id":r["cert_id"],
+        "filename":str(r["original_file"] or "").replace(chr(92),"/").rsplit("/",1)[-1],
+        "certified_at":r["upload_time"],"result_label":r["label"],
+        "certified_sha256":r["certified_document_sha256"],
+        "record_scope":"email_associated"} for r in rows[:limit]],
+        "next_before_id":rows[limit-1]["id"] if len(rows)>limit else None}
