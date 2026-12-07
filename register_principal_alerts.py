@@ -33,6 +33,10 @@ def patch_main(s):
 
 
 def patch_push(s):
+    if ('category = notice_class(notification_type, data)' in s
+            and 'high_urgency = notification_type == "call_incoming" or category == "urgent"' in s):
+        ast.parse(s)
+        return s
     if s.count(NEW_PUSH)==1 and OLD_PUSH not in s:
         ast.parse(s);return s
     if s.count(OLD_PUSH)!=1 or NEW_PUSH in s:

@@ -420,6 +420,7 @@ def _dispatch(report_id, event_key):
                       else "A school safety report needs your attention. Open VeriFYD Safety." if live
                       else "An initial test school incident needs your attention."),
                 url="/Safety",
+                data={"safety_notice": "reply"} if school_reply else {},
                 tag="verifyd-school-"+report_id+("-closed" if closure else "-family" if private_reply else "-school" if school_reply else ""),
                 ttl=600)
         except Exception:
