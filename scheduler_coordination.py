@@ -29,7 +29,7 @@ def run_coordinated(name, callback, *, min_interval=0):
         raise ValueError("Only keepalive may reserve a durable interval")
     with get_db() as conn:
         cur = conn.cursor()
-        acquired = False
+        acquired = None
         try:
             cur.execute("SELECT pg_try_advisory_lock(%s) AS acquired", (key,))
             acquired = bool(cur.fetchone()["acquired"])
@@ -54,7 +54,11 @@ def run_coordinated(name, callback, *, min_interval=0):
             # Never return a pooled session with a held advisory lock, even
             # when a provider callback or SQL command raises.
             try:
-                conn.rollback()
+                if acquired is None:
+                    # Ambiguous acquisition (e.g. lost response): discard session.
+                    conn.close()
+                else:
+                    conn.rollback()
                 if acquired:
                     cur.execute("SELECT pg_advisory_unlock(%s) AS released", (key,))
                     if not cur.fetchone()["released"]:
