@@ -1,5 +1,7 @@
 name: Web active call resumption
 on:
+  push:
+    branches: [codex/voice-call-resume-20261207]
   pull_request:
     paths:
       - 'tests/voice_call_resume.py'
