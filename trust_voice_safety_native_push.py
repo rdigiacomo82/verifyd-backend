@@ -7,14 +7,11 @@ import time
 from typing import Literal, Optional
 from uuid import UUID
 
-import httpx
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from database import get_db
 from safety_notification_policy import native_payloads
-from trust_voice_native_calls import _auth, _provider_token, _token_cipher
-from trust_voice_android_calls import _access_token, _fcm_error_code
 
 router = APIRouter(prefix="/safety-native")
 log = logging.getLogger(__name__)
@@ -43,6 +40,7 @@ def schema(cur):
 def register(body: Registration, authorization: Optional[str] = Header(None)):
     if not enabled():
         raise HTTPException(503, "Safety push enrollment unavailable")
+    from trust_voice_native_calls import _auth, _token_cipher
     identity, session = _auth(authorization, require_pilot=False)
     token = body.token
     if body.transport.startswith("apns"):
@@ -80,6 +78,9 @@ def deliver(identity_id, category, tag, ttl):
         return 0, 0
     accepted = attempted = 0
     try:
+        import httpx
+        from trust_voice_native_calls import _provider_token, _token_cipher
+        from trust_voice_android_calls import _access_token, _fcm_error_code
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("SELECT to_regclass('verifyd_safety_native_devices') AS devices")
@@ -125,6 +126,7 @@ def deliver(identity_id, category, tag, ttl):
 
 @router.delete("/devices/{installation}")
 def unregister(installation: UUID, authorization: Optional[str] = Header(None)):
+    from trust_voice_native_calls import _auth
     identity, session = _auth(authorization, require_pilot=False)
     with get_db() as conn:
         cur = conn.cursor()
