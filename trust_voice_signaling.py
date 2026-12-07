@@ -1110,10 +1110,16 @@ async def notify_message_created(
         "created_at": created_at,
     }
 
-    sent = await _send_to_identity(
-        recipient_identity_id,
-        event_payload,
-    )
+    sent = 0
+    try:
+        sent = await _send_to_identity(
+            recipient_identity_id,
+            event_payload,
+        )
+    except Exception:
+        # The stored message remains authoritative; a failed realtime hint
+        # must not prevent the independent push attempt or HTTP reconciliation.
+        log.warning("Trust Voice message realtime hint unavailable", exc_info=True)
 
     try:
         from trust_voice_push import dispatch_push_for_event
@@ -2313,8 +2319,13 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
             await native.send_json(event)
         except Exception:
             raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"}) from None
-    elif not await _send_to_identity(callee_id if identity_id == caller_id else caller_id, event):
-        raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"})
+    else:
+        peer_id = callee_id if identity_id == caller_id else caller_id
+        sent = await _send_to_identity(peer_id, event)
+        # Local socket count does not include remote nodes. Presence is a
+        # routing hint, not an acknowledgement of remote delivery.
+        if not sent and not (_shared_state_enabled() and await _presence(peer_id)):
+            raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"})
 
 
 async def apply_call_action(call_id: str, identity_id: str, action: str, *,

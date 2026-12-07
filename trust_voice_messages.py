@@ -69,6 +69,7 @@ class DirectConversationCreate(BaseModel):
 
 class TextMessageCreate(BaseModel):
     body: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
+    client_message_id: Optional[uuid.UUID] = None
 
 
 class MessageSettingsUpdate(BaseModel):
@@ -1729,7 +1730,9 @@ def send_text_message(
     )
 
     body = _clean_message_body(payload.body)
-    message_id = "tvmsg_" + uuid.uuid4().hex
+    message_id = "tvmsg_" + (uuid.uuid5(uuid.NAMESPACE_URL,
+        f"verifyd:direct-message:v1:{conversation_id}:{identity['id']}:{payload.client_message_id}").hex
+        if payload.client_message_id else uuid.uuid4().hex)
     now = _now_iso()
 
     with get_db() as conn:
@@ -1748,6 +1751,7 @@ def send_text_message(
                 deleted_at
             )
             VALUES (%s, %s, %s, 'text', %s, %s, NULL, NULL)
+            ON CONFLICT (message_id) DO NOTHING
             """,
             (
                 message_id,
@@ -1758,17 +1762,19 @@ def send_text_message(
             ),
         )
 
-        cur.execute(
-            """
-            UPDATE verifyd_voice_conversations
-            SET updated_at = %s
-            WHERE conversation_id = %s
-            """,
-            (
-                now,
-                conversation_id,
-            ),
-        )
+        inserted = cur.rowcount == 1
+        if inserted:
+            cur.execute(
+                """
+                UPDATE verifyd_voice_conversations
+                SET updated_at = %s
+                WHERE conversation_id = %s
+                """,
+                (
+                    now,
+                    conversation_id,
+                ),
+            )
 
         cur.execute(
             """
@@ -1780,6 +1786,9 @@ def send_text_message(
             (message_id,),
         )
         row = dict(cur.fetchone())
+        if (row['conversation_id'] != conversation_id or row['sender_identity_id'] != identity['id']
+                or row['message_type'] != 'text' or row['body'] != body or row.get('deleted_at')):
+            raise HTTPException(409, detail={'error': 'message_retry_conflict'})
 
     message_payload = _message_payload(
         row,
@@ -1791,18 +1800,20 @@ def send_text_message(
     # is authoritative; an offline recipient receives the message on the next
     # HTTP inbox refresh. Starlette runs this async BackgroundTask after the
     # response path completes, keeping WebSocket delivery off the sync DB path.
-    background_tasks.add_task(
-        notify_message_created,
-        recipient_identity_id=str(other_identity["id"]),
-        conversation_id=conversation_id,
-        message_id=message_id,
-        sender=_public_contact(identity),
-        created_at=now,
-    )
+    if inserted:
+        background_tasks.add_task(
+            notify_message_created,
+            recipient_identity_id=str(other_identity["id"]),
+            conversation_id=conversation_id,
+            message_id=message_id,
+            sender=_public_contact(identity),
+            created_at=now,
+        )
 
     return {
         "ok": True,
         "message": message_payload,
+        "replayed": not inserted,
     }
 
 
