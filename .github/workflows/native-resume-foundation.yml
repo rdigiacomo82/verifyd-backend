@@ -6,6 +6,8 @@ on:
       - 'trust_voice_call_readiness.py'
       - 'trust_voice_push.py'
       - 'trust_voice_android_calls.py'
+      - 'trust_voice_android_enrollment.py'
+      - 'tests/test_native_call_android_enrollment.py'
       - 'tests/test_native_call_readiness_routes.py'
       - 'tests/native_resume_redis_isolated.py'
       - 'tests/test_native_resume_foundation.py'

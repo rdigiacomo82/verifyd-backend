@@ -18,6 +18,7 @@ from typing import Literal, Optional
 from uuid import UUID
 
 import httpx
+from trust_voice_android_enrollment import router as enrollment_router
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
@@ -27,6 +28,7 @@ from native_call_contract import CALL_ID_PATTERN, build_invite, fcm_data
 
 log = logging.getLogger('verifyd.android_calls')
 router = APIRouter(prefix='/trust-voice', tags=['Android Native Calls'])
+router.include_router(enrollment_router)
 _schema_lock = threading.Lock()
 _schema_ready = False
 PAIRING_TTL_SECONDS = 120
