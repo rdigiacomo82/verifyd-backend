@@ -1,4 +1,4 @@
-name: Redis production activation verification
+name: Redis two-instance post-scaling verification
 on:
   push:
     branches: [codex/redis-health-probe-20261207]
@@ -15,7 +15,7 @@ jobs:
           python3 - <<'PY'
           import json, time, urllib.request
           fields = ['status','version','shared_state_enabled','shared_state_available','presence_store','active_call_store','cross_instance_websocket_fanout','ring_timeout_seconds','session_mode']
-          deadline = time.monotonic() + 720
+          deadline = time.monotonic() + 60
           consecutive = 0
           while time.monotonic() < deadline:
               healthy = True
@@ -31,10 +31,10 @@ jobs:
                       healthy = False
                       print(name, type(exc).__name__, flush=True)
               consecutive = consecutive + 1 if healthy else 0
-              if consecutive >= 2:
-                  print('PASS: both endpoints healthy with shared state enabled on two successive checks', flush=True)
+              if consecutive >= 3:
+                  print('PASS: both endpoints healthy with shared state enabled on three successive checks', flush=True)
                   break
-              time.sleep(20)
+              time.sleep(5)
           else:
               raise SystemExit('Activation verification did not pass within the bounded check window')
           PY
