@@ -1620,6 +1620,13 @@ def docs_session_status(authorization: str = Header(default="")):
     from docs_bulk_auth import session_owner
     return JSONResponse({"email":session_owner(authorization),"verified":True}, headers={"Cache-Control":"no-store"})
 
+@app.get("/docs/records/documents")
+def docs_document_history(authorization: str = Header(default=""),
+                          before_id: int = None, limit: int = 50):
+    from docs_bulk_auth import document_history
+    return JSONResponse(document_history(authorization,before_id,limit),
+                        headers={"Cache-Control":"no-store"})
+
 @app.post("/docs/session/logout")
 def docs_session_logout(authorization: str = Header(default="")):
     from docs_bulk_auth import session_logout
