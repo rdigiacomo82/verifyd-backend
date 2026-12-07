@@ -1,0 +1,13 @@
+name: PR 221 read-only production smoke
+on:
+  push:
+    branches: [validation/pr221-production-readonly-20261207]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 ops/pr221_production_probe.py
