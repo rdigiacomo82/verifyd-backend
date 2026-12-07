@@ -28,6 +28,7 @@ CALL_STATE_TTL_SECONDS = 6 * 60 * 60
 PRESENCE_HEARTBEAT_SECONDS = 15
 RING_TTL_SECONDS = 30
 EVENT_CHANNEL = "verifyd:trust-voice:events:v1"
+RESUME_EXPIRY = "verifyd:trust-voice:resume-expiry:v1"
 
 EventHandler = Callable[[str, dict], Awaitable[None]]
 
@@ -264,7 +265,8 @@ class VoiceSharedState:
         return [r for r in records if r]
 
     async def update_call(self, call_id: str, *, expected_state: Optional[str] = None,
-                          changes: Optional[dict] = None, remove: bool = False) -> Optional[dict]:
+                          changes: Optional[dict] = None, remove: bool = False,
+                          transform=None) -> Optional[dict]:
         """Optimistically update a call record; competing transitions retry safely."""
         await self.start()
         try:
@@ -285,6 +287,11 @@ class VoiceSharedState:
                         await pipe.unwatch()
                         return None
                     updated = dict(record)
+                    if transform is not None:
+                        updated = transform(updated, time.time())
+                        if updated is None:
+                            await pipe.unwatch()
+                            return None
                     if changes:
                         updated.update(changes)
                     caller_id = str(updated.get("caller_id") or "")
@@ -297,10 +304,13 @@ class VoiceSharedState:
                         if callee_id:
                             pipe.zrem(self._identity_call_index(callee_id), call_id)
                         pipe.zrem("verifyd:trust-voice:ringing-expiry", call_id)
+                        pipe.zrem(RESUME_EXPIRY, call_id)
                     else:
                         pipe.set(key, json.dumps(updated, separators=(",", ":"), ensure_ascii=False), ex=CALL_STATE_TTL_SECONDS)
                         if updated.get("state") != "ringing":
                             pipe.zrem("verifyd:trust-voice:ringing-expiry", call_id)
+                        if updated.get("resume_legs") and updated.get("state") == "answered":
+                            pipe.zadd(RESUME_EXPIRY, {call_id: min(leg["deadline"] for leg in updated["resume_legs"])})
                     await pipe.execute()
                     return updated
                 except WatchError:
@@ -330,6 +340,18 @@ class VoiceSharedState:
                             log.exception("Trust Voice distributed call expiry handler failed")
                     else:
                         await self._redis.zrem("verifyd:trust-voice:ringing-expiry", call_id)
+                from trust_voice_call_resume import expired
+                due = await self._redis.zrangebyscore(RESUME_EXPIRY, "-inf", time.time(), start=0, num=100)
+                for call_id in due:
+                    call = await self.update_call(
+                        str(call_id), expected_state="answered",
+                        transform=lambda record, now: record if expired(record, now) else None,
+                        changes={"state": "ended", "resume_expired": True}, remove=True,
+                    )
+                    if call:
+                        await self.expiry_handler(str(call_id), call)
+                    elif not await self.get_call(str(call_id)):
+                        await self._redis.zrem(RESUME_EXPIRY, call_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
