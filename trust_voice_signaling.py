@@ -2417,6 +2417,9 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
     if identity_id == caller_id and native is not None:
         try:
             await native.send_json(event)
+            if kind != "webrtc_ice":
+                log.info("call_trace event=media_relay call_id=%s kind=%s route=android_media result=accepted",
+                         call_id, kind)
         except Exception:
             raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"}) from None
     else:
@@ -2427,6 +2430,10 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
                 raise HTTPException(409, detail={"error": "webrtc_peer_reconnecting"})
             event["_resume_target_connection"] = peer_leg["connection_id"]
         sent = await _send_to_identity(peer_id, event)
+        if kind != "webrtc_ice":
+            log.info("call_trace event=media_relay call_id=%s kind=%s route=%s local_sockets=%d shared=%s",
+                     call_id, kind, "scoped" if call.get("resume_legs") else "web",
+                     sent, _shared_state_enabled())
         if call.get("resume_legs") and (peer_leg.get("android_device_binding") or peer_leg.get("ios_device_binding")):
             # Scoped native sockets aren't ordinary web presence. Redis fans out
             # to the owning process; heartbeat/lease is the routing hint.
@@ -2531,6 +2538,9 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
     _cancel_call_expiry(call_id)
     if action == "call_answer":
         _record_call_answered(call_id)
+        log.info("call_trace event=answer call_id=%s transport=%s resume=%s",
+                 call_id, "android_media" if android_socket is not None else transport,
+                 bool(updated.get("resume_legs")))
         event = {"type": "call_answered", "call_id": call_id}
         if updated.get("resume_legs"):
             event["resume_enabled"] = True
@@ -2688,6 +2698,7 @@ async def signaling_ws(
                 "video",
             ],
             "call_resume": "session_bound_web_v1" if _shared_state_enabled() and resume_protocol.enabled() else "disabled",
+            "audio_diagnostics": "bounded_audio_counters_v1",
             "call_control_events": [
                 "call_media_state",
                 "recording_request",
@@ -2705,6 +2716,8 @@ async def signaling_ws(
     from trust_voice_android_calls import pilot_allowed as android_pilot_allowed
     from trust_voice_native_calls import pilot_allowed as native_pilot_allowed
     replayed_call_ids = set()
+    audio_diagnostic_count = 0
+    last_audio_diagnostic = -100.0
     if (
         _incoming_call_push_pilot_enabled(identity)
         or native_pilot_allowed(identity)
@@ -2768,6 +2781,7 @@ async def signaling_ws(
             if msg_type in {
                 "call_answer", "call_decline", "call_end",
                 "webrtc_offer", "webrtc_answer", "webrtc_ice",
+                "call_audio_diagnostic",
                 "call_media_state", "recording_request", "recording_response",
                 "recording_started", "recording_stop", "recording_stopped",
             }:
@@ -3170,7 +3184,40 @@ async def signaling_ws(
                 try:
                     await relay_call_media(call_id, identity_id, message, web_connection_id=_connection_meta.get(id(websocket), {}).get("connection_id"))
                 except HTTPException as exc:
-                    await _send(websocket, {"type": "error", **exc.detail})
+                    detail = exc.detail if isinstance(exc.detail, dict) else {"error": "media_relay_failed"}
+                    if msg_type != "webrtc_ice":
+                        from trust_voice_audio_diagnostics import valid_call_id
+                        if valid_call_id(call_id):
+                            rejected_call = await _get_call_state(call_id)
+                            if rejected_call and identity_id in {rejected_call.get("caller_id"), rejected_call.get("callee_id")}:
+                                log.info("call_trace event=media_relay_rejected call_id=%s kind=%s status=%d",
+                                         call_id, msg_type, exc.status_code)
+                    await _send(websocket, {"type": "error", "call_id": call_id, **detail})
+                continue
+
+            if msg_type == "call_audio_diagnostic":
+                from trust_voice_audio_diagnostics import parse_report
+                report = parse_report(message)
+                if report is None:
+                    continue
+                cid, summary = report
+                if audio_diagnostic_count >= 40 or time.monotonic() - last_audio_diagnostic < 2:
+                    continue
+                audio_diagnostic_count += 1
+                last_audio_diagnostic = time.monotonic()
+                current = await _get_call_state(cid)
+                if not current or current.get("state") != "answered" or identity_id not in {
+                        current.get("caller_id"), current.get("callee_id")}:
+                    continue
+                if current.get("resume_legs"):
+                    leg = resume_protocol.leg_for(current, str(identity_id))
+                    if not leg or resume_protocol.expired(current, time.time()) or leg["connection_id"] != _connection_meta.get(id(websocket), {}).get("connection_id"):
+                        continue
+                if current.get("android_media_socket") is not None and identity_id == current.get("callee_id"):
+                    continue
+                log.info("call_trace event=audio_diagnostic call_id=%s role=%s %s",
+                         cid, "caller" if identity_id == current["caller_id"] else "callee",
+                         summary)
                 continue
 
             if msg_type in {
