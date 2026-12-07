@@ -21,7 +21,7 @@ from trust_voice_handle_registration import router as registration_router
 
 router = APIRouter(prefix="/trust-voice/handle-app", tags=["VeriFYD Handle"])
 router.include_router(registration_router)
-from trust_voice_handle_certificates import router as certificate_router, issue
+from trust_voice_handle_certificates import router as certificate_router, issue, enabled as certificates_enabled
 router.include_router(certificate_router)
 VERSION = "1.0.0"
 _TRUE = {"1", "true", "yes", "on"}
@@ -46,25 +46,46 @@ class Registration(BaseModel):
     confirm_registration: bool = False
 
 
-def _personal_owner(identity):
-    """School-managed identities stay under their existing school workflow."""
-    from trust_voice_identity import _school_managed_handle_reserved
+def _personal_identity(identity):
     identity_id, handle = _normalize_existing(identity)
     email = str(identity.get("email_lower") or "").strip().lower()
     if not identity.get("email_verified") or not email or email in _RESERVED_REVIEW_EMAILS:
         raise HTTPException(403, detail={"error": "personal_verified_account_required"})
+    return identity_id, handle, email
+
+
+def _check_personal_namespace(cur, identity_id, handle):
+    from trust_voice_identity import _school_managed_handle_reserved
+    cur.execute("SELECT to_regclass('public.verifyd_safety_training_members') AS members")
+    row = cur.fetchone()
+    if row and row["members"]:
+        cur.execute("""SELECT 1 FROM verifyd_safety_training_members
+            WHERE identity_id=%s AND role='student' LIMIT 1""", (identity_id,))
+        if cur.fetchone():
+            raise HTTPException(403, detail={"error": "school_managed_account"})
+    if _school_managed_handle_reserved(cur, handle):
+        raise HTTPException(403, detail={"error": "school_managed_account"})
+
+
+def _personal_certificate(identity):
+    """Certificate-only recovery; no registry seeding or account permissions."""
+    identity_id, handle, _ = _personal_identity(identity)
+    with get_db() as conn:
+        cur = conn.cursor()
+        _check_personal_namespace(cur, identity_id, handle)
+        certificate = issue(cur, identity_id)
+        if not certificate:
+            raise HTTPException(503, detail={"error": "certificate_unavailable"})
+    return {"certificate": certificate, "handle": "@" + str(identity.get("handle") or handle)}
+
+
+def _personal_owner(identity):
+    """School-managed identities stay under their existing school workflow."""
+    identity_id, handle, email = _personal_identity(identity)
     ensure_schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT to_regclass('public.verifyd_safety_training_members') AS members")
-        row = cur.fetchone()
-        if row and row["members"]:
-            cur.execute("""SELECT 1 FROM verifyd_safety_training_members
-                WHERE identity_id=%s AND role='student' LIMIT 1""", (identity_id,))
-            if cur.fetchone():
-                raise HTTPException(403, detail={"error": "school_managed_account"})
-        if _school_managed_handle_reserved(cur, handle):
-            raise HTTPException(403, detail={"error": "school_managed_account"})
+        _check_personal_namespace(cur, identity_id, handle)
         _seed_identity(cur, identity_id, handle, "authenticated_owner")
         certificate = issue(cur, identity_id)
     return {
@@ -118,7 +139,9 @@ def register(payload: Registration, response: Response):
 
 @router.post("/owner")
 def owner(response: Response, authorization: Optional[str] = Header(default=None)):
-    _require_enabled()
+    full_owner_enabled = enabled()
+    if not full_owner_enabled and not certificates_enabled():
+        raise HTTPException(404, detail={"error": "handle_app_unavailable"})
     response.headers["Cache-Control"] = "no-store"
     from trust_voice_signaling import _token_from_authorization, _verify_token, _identity_by_id
     claims = _verify_token(_token_from_authorization(authorization))
@@ -127,4 +150,4 @@ def owner(response: Response, authorization: Optional[str] = Header(default=None
     identity = _identity_by_id(str(claims.get("identity_id") or ""))
     if not identity:
         raise HTTPException(401, detail={"error": "invalid_session"})
-    return {"record": _personal_owner(identity)}
+    return {"record": _personal_owner(identity) if full_owner_enabled else _personal_certificate(identity)}
