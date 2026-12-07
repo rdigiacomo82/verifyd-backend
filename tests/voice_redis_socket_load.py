@@ -6,6 +6,7 @@ atomic call transitions and invite cooldown. This is not a full app/media test.
 """
 import asyncio
 import json
+import logging
 import os
 import statistics
 import time
@@ -22,7 +23,18 @@ assert os.environ.get("VOICE_LOAD_TEST_ISOLATED") == "1"
 assert urlparse(URL).hostname in ("localhost", "127.0.0.1", "::1")
 assert urlparse(URL).path == "/15"
 
+class ListenerWarnings(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.interruptions = 0
+    def emit(self, record):
+        if "event listener interrupted" in record.getMessage():
+            self.interruptions += 1
+
 async def main():
+    warnings = ListenerWarnings()
+    logger = logging.getLogger("verifyd.trust_voice.shared_state")
+    logger.addHandler(warnings)
     admin = Redis.from_url(URL)
     assert await admin.dbsize() == 0, "Use an empty disposable Redis DB"
     await admin.aclose()
@@ -81,6 +93,9 @@ async def main():
             timings=await asyncio.gather(*(exchange(i) for i in range(N)))
             # Keep all 1,200 sockets present across a heartbeat interval.
             await asyncio.sleep(16)
+            after_idle = await asyncio.gather(*(exchange(i) for i in range(N)))
+            assert len(after_idle)==N
+            assert warnings.interruptions==0, 'Healthy idle Redis listener disconnected'
             for offset in range(0,N,100):
                 assert all(await asyncio.gather(*(online(i) for i in range(offset,min(offset+100,N)))))
             async def race(i):
@@ -95,12 +110,13 @@ async def main():
                 await nodes[0].update_call(cid,expected_state="answered",remove=True)
             for offset in range(0,N//2,30):
                 await asyncio.gather(*(race(i) for i in range(offset,min(offset+30,N//2))))
-            print(json.dumps({"synthetic_websockets":N,"independent_redis_nodes":2,"cross_node_events_received":len(timings),"atomic_call_races_passed":N//2,"connect_seconds":round(connect_seconds,3),"event_p50_ms":round(statistics.median(timings),2),"event_p95_ms":round(sorted(timings)[int(.95*N)-1],2),"event_p99_ms":round(sorted(timings)[int(.99*N)-1],2),"heartbeat_verified":True}),flush=True)
+            print(json.dumps({"synthetic_websockets":N,"independent_redis_nodes":2,"cross_node_events_received":len(timings),"atomic_call_races_passed":N//2,"connect_seconds":round(connect_seconds,3),"event_p50_ms":round(statistics.median(timings),2),"event_p95_ms":round(sorted(timings)[int(.95*N)-1],2),"event_p99_ms":round(sorted(timings)[int(.99*N)-1],2),"heartbeat_verified":True,"post_idle_events_received":len(after_idle),"idle_listener_interruptions":warnings.interruptions}),flush=True)
             await asyncio.gather(*(ws.close() for _,ws in clients))
         assert not sockets[0] and not sockets[1]
     finally:
         await asyncio.gather(*(ws.close() for _,ws in clients),return_exceptions=True)
         await asyncio.gather(*(node.close() for node in nodes))
+        logger.removeHandler(warnings)
 
 if __name__=="__main__":
     asyncio.run(asyncio.wait_for(main(),timeout=180))
