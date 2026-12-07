@@ -1376,14 +1376,15 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
         await state.remove_connection(identity_id)
         identity_still_online = await _presence(identity_id)
         # Only the bound leg may enter grace; unrelated tabs do not extend it.
-        for record in await _list_call_states(identity_id):
+        records = await _list_call_states(identity_id)
+        for record in records:
             if record.get("resume_legs"):
                 await state.update_call(record["call_id"], expected_state="answered",
                     transform=lambda current, now: resume_protocol.transition(current, now,
                         str(identity_id), disconnected_meta.get("session_id"),
                         disconnected_meta.get("connection_id"), "disconnect"))
         if not identity_still_online:
-            for call in await _list_call_states(identity_id):
+            for call in records:
                 call_id = str(call.get("call_id") or "")
                 if not call_id or call.get("resume_legs"):
                     continue
@@ -2738,7 +2739,7 @@ async def signaling_ws(
                                 await _send(websocket, {"type": "error", "call_id": pending_call_id, "error": "call_resume_required"})
                                 continue
                         from trust_voice_blocking import identities_blocked
-                        if msg_type != "call_end" and identities_blocked(
+                        if (msg_type != "call_end" or not pending_call.get("resume_legs")) and identities_blocked(
                             str(pending_call.get("caller_id") or ""),
                             str(pending_call.get("callee_id") or ""),
                         ):

@@ -9,7 +9,8 @@ from database import get_db
 assert os.environ.get("VOICE_LOAD_TEST_ISOLATED")=="1"
 assert urlparse(os.environ["DATABASE_URL"]).hostname=="127.0.0.1"
 assert urlparse(os.environ["REDIS_URL"]).hostname=="127.0.0.1"
-os.environ["VERIFYD_TRUST_VOICE_CALL_RESUME_ENABLED"]="1"
+RESUME_ENABLED = os.environ.get("VOICE_RESUME_TEST_MODE", "enabled") == "enabled"
+os.environ["VERIFYD_TRUST_VOICE_CALL_RESUME_ENABLED"]="1" if RESUME_ENABLED else "0"
 from trust_voice_signaling import _sign, _now_iso
 PORTS=[18761,18762]
 
@@ -25,7 +26,7 @@ async def main():
         ws=await connect(f"ws://127.0.0.1:{PORTS[node]}/trust-voice/ws",subprotocols=["verifyd-auth-v1","verifyd-session."+token],ping_interval=None)
         sockets.append(ws)
         ready=await fixture.receive(ws,"session_ready")
-        assert ready["call_resume"]=="session_bound_web_v1"
+        assert ready["call_resume"]==("session_bound_web_v1" if RESUME_ENABLED else "disabled")
         return ws
     async def send(ws,kind,**kw):
         await ws.send(json.dumps({"type":kind,**kw}))
@@ -35,7 +36,7 @@ async def main():
         cid=incoming["call_id"]; assert ring["call_id"]==cid
         await send(b,"call_answer",call_id=cid,resume_key=keys[1])
         answers=await asyncio.gather(fixture.receive(a,"call_answered"),fixture.receive(b,"call_answered"))
-        assert all(r.get("resume_enabled") for r in answers)==bool(keys[0] and keys[1])
+        assert all(bool(r.get("resume_enabled")) == (RESUME_ENABLED and bool(keys[0] and keys[1])) for r in answers)
         return cid
     async def heartbeat(ws,cid):
         await send(ws,"call_resume_heartbeat",call_id=cid)
@@ -59,6 +60,19 @@ async def main():
                 else:raise AssertionError("node not ready")
         a,b=await attach(tokens[0],0),await attach(tokens[1],1)
         keys=[secrets.token_hex(32),secrets.token_hex(32)]
+        if not RESUME_ENABLED:
+            cid=await call(a,b,"loaduser1",keys)
+            await send(a,"call_resume",call_id=cid,resume_key=keys[0])
+            assert (await fixture.receive(a,"error"))["error"]=="call_resume_disabled"
+            await send(a,"webrtc_offer",call_id=cid,sdp={"type":"offer","sdp":"v=0 synthetic"})
+            assert (await fixture.receive(b,"webrtc_offer"))["call_id"]==cid
+            await a.close()
+            assert (await fixture.receive(b,"call_ended"))["reason"]=="peer_disconnected"
+            print(json.dumps({"feature_disabled_legacy_media":True,"feature_disabled_resume_rejected":True,"feature_disabled_legacy_disconnect":True}),flush=True)
+            return
+        from trust_voice_call_resume import binding
+        assert binding("id","session","socket","a"*32) is None
+        assert binding("id","session","socket",keys[0]) is not None
         cid=await call(a,b,"loaduser1",keys)
         await heartbeat(a,cid);await heartbeat(b,cid)
         stranger=await attach(tokens[2],0); await reject(stranger,cid,keys[0])
@@ -68,6 +82,8 @@ async def main():
         await resume(a2,cid,keys[0],b)
         await send(a,"call_resume_heartbeat",call_id=cid)
         assert (await fixture.receive(a,"error"))["error"]=="call_resume_rejected"
+        await send(a,"webrtc_offer",call_id=cid,sdp={"type":"offer","sdp":"v=0 stale"})
+        assert (await fixture.receive(a,"error"))["error"]=="call_resume_required"
         await a.close() # stale disconnect cannot clear the new binding
         await heartbeat(a2,cid)
         await a2.close()

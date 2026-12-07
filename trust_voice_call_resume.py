@@ -6,7 +6,7 @@ import re
 
 HEARTBEAT_SECONDS = 5
 LEASE_SECONDS = 20
-KEY_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
+KEY_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 def enabled():
     return os.getenv("VERIFYD_TRUST_VOICE_CALL_RESUME_ENABLED", "").lower() in {"1","true","yes","on"}
