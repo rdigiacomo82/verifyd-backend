@@ -17,12 +17,17 @@ ADD_WORKER = '''            # Separate operational principal-alert delivery; no 
                     dispatch_principal_pending_once()
                 except Exception as _principal_alert_exc:
                     log.warning("Principal school alert delivery unavailable (%s)",type(_principal_alert_exc).__name__)'''
+COORDINATED_WORKER = ADD_WORKER.replace(
+    "                    dispatch_principal_pending_once()",
+    '                    run_coordinated("principal-alert", dispatch_principal_pending_once)',
+)
 OLD_PUSH = 'is_incoming_call = notification_type in {"call_incoming", "school_safety_test_alert"}'
 NEW_PUSH = 'is_incoming_call = notification_type in {"call_incoming", "school_safety_test_alert", "school_safety_principal_alert"}'
 
 
 def patch_main(s):
-    existing = [s.count(x) for x in (ADD_IMPORT, ADD_INCLUDE, ADD_WORKER)]
+    existing = [s.count(ADD_IMPORT), s.count(ADD_INCLUDE),
+                s.count(ADD_WORKER) + s.count(COORDINATED_WORKER)]
     if existing == [1,1,1]:
         ast.parse(s);return s
     if any(existing) or any(s.count(x)!=1 for x in (IMPORT,INCLUDE,WORKER)):
