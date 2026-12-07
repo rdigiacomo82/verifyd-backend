@@ -146,8 +146,11 @@ def register_device(body: DeviceRegistration, authorization: Optional[str] = Hea
     _require_enabled()
     identity, session = _auth(authorization)
     from trust_voice_call_resume import native_enabled
-    if body.resume_credential and (not native_enabled("ios") or body.bundle_id != "com.verifyd.circle"):
+    # Candidate clients may be installed before server activation. Preserve
+    # ordinary VoIP registration while scoped recovery is off.
+    if body.resume_credential and body.bundle_id != "com.verifyd.circle":
         raise HTTPException(422, detail={"error": "native_resume_unavailable"})
+    scoped_credential = bool(body.resume_credential and native_enabled("ios"))
     if body.bundle_id not in allowed_bundle_ids():
         raise HTTPException(422, detail={"error": "unsupported_bundle_id"})
     if len(body.token) % 2:
@@ -181,7 +184,8 @@ def register_device(body: DeviceRegistration, authorization: Optional[str] = Hea
             ON CONFLICT(installation_id,environment,bundle_id) DO UPDATE SET
                 identity_id=EXCLUDED.identity_id, session_id=EXCLUDED.session_id,
                 token_hash=EXCLUDED.token_hash, token_ciphertext=EXCLUDED.token_ciphertext,
-                updated_at=EXCLUDED.updated_at, disabled_at=NULL""",
+                updated_at=EXCLUDED.updated_at, disabled_at=NULL,
+                resume_credential_hash=NULL""",
                     (str(body.installation_id), body.environment, body.bundle_id,
                      str(identity["id"]), session["session_id"], token_hash, encrypted, time.time()))
         digest = hashlib.sha256(body.alert_token.encode()).hexdigest() if body.alert_token else None
@@ -194,14 +198,15 @@ def register_device(body: DeviceRegistration, authorization: Optional[str] = Hea
             critical_allowed=%s WHERE installation_id=%s AND environment=%s AND bundle_id=%s""",
             (digest, cipher.encrypt(body.alert_token.encode()).decode() if digest else None,
              bool(digest and body.critical_alerts_allowed), str(body.installation_id), body.environment, body.bundle_id))
-        if native_enabled("ios"):
-            # Preserve an existing registered device credential only when the
-            # new registration explicitly provides the same credential.
-            credential_hash = hashlib.sha256(body.resume_credential.encode("ascii")).hexdigest() if body.resume_credential else None
+        if scoped_credential:
+            credential_hash = hashlib.sha256(body.resume_credential.encode("ascii")).hexdigest()
             cur.execute("""UPDATE verifyd_native_call_devices SET resume_credential_hash=%s
                 WHERE installation_id=%s AND environment=%s AND bundle_id=%s AND identity_id=%s AND session_id=%s""",
                 (credential_hash,str(body.installation_id),body.environment,body.bundle_id,str(identity["id"]),session["session_id"]))
-    return {"ok": True, "installation_id": str(body.installation_id)}
+    result = {"ok": True, "installation_id": str(body.installation_id)}
+    if body.resume_credential:
+        result["native_resume_registered"] = scoped_credential
+    return result
 
 
 @router.delete("/native-call-devices/{installation_id}")

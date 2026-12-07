@@ -56,6 +56,7 @@ async def main():
                         "token":chr(97+i)*64,"opted_in":True,"resume_credential":key})
                 assert r.status_code==200,(r.status_code,r.text)
                 assert key not in r.text
+                assert r.json()["native_resume_registered"] is True
         a,b=await web(0,0),await web(1,1)
         ka,kb=secrets.token_hex(32),secrets.token_hex(32)
         await send(a,"call_invite",target_handle="loaduser1",call_type="video",resume_key=ka)
