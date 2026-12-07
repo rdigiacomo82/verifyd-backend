@@ -560,6 +560,14 @@ async def call_status(call_id:str,authorization:Optional[str]=Header(default=Non
     snapshot = await native_call_snapshot(call_id, identity_id)
     if not snapshot['is_callee']:
         raise HTTPException(404, detail={'error': 'call_not_found'})
+    from trust_voice_call_resume import native_enabled
+    from trust_voice_signaling import _shared_state_enabled, _get_call_state
+    if native_enabled() and _shared_state_enabled() and snapshot['state'] == 'ringing':
+        record = await _get_call_state(call_id)
+        snapshot["native_resume_available"] = bool(record.get("resume_caller_offer")
+            and record.get("state") == "ringing"
+            and os.getenv("VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED") == "1"
+            and (snapshot["call_type"] == "audio" or os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") == "1"))
     return snapshot
 
 
