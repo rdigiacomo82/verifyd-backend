@@ -81,7 +81,10 @@ class AndroidMediaTests(unittest.TestCase):
         devices = [{'package_name': 'com.verifyd.app.pilot.dev'}, {'package_name': 'com.verifyd.circle'}]
         with patch.object(android, 'active_devices', return_value=devices):
             self.assertEqual(android._devices_for_call('callee', 'audio'), devices)
-            self.assertEqual(android._devices_for_call('callee', 'video'), devices[1:])
+            with patch.dict(os.environ, {'VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED': '0'}):
+                self.assertEqual(android._devices_for_call('callee', 'video'), [])
+            with patch.dict(os.environ, {'VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED': '1'}):
+                self.assertEqual(android._devices_for_call('callee', 'video'), devices[1:])
 
 
 class MediaOwnershipTests(unittest.IsolatedAsyncioTestCase):

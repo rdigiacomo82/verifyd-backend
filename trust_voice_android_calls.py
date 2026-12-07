@@ -386,8 +386,11 @@ def configured() -> bool:
 
 
 def _devices_for_call(identity_id: str, call_type: str) -> list[dict]:
-    return [device for device in active_devices(identity_id)
-            if call_type == 'audio' or device['package_name'] != DETECTOR_PILOT_PACKAGE]
+    if call_type == 'audio':
+        return active_devices(identity_id)
+    if call_type == 'video' and os.getenv('VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED') == '1':
+        return [d for d in active_devices(identity_id) if d['package_name'] in CIRCLE_PACKAGES]
+    return []
 
 
 def reachable(identity:dict, call_type: str = 'audio') -> bool:
