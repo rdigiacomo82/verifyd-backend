@@ -50,3 +50,20 @@ try:
                 queue.update(set(refs)-seen)
     print(json.dumps({"frontend_http":status,"scripts_scanned":len(seen),"fetch_failures":failures,"remaining":len(queue-seen),"markers":found}),flush=True)
 except Exception as e:print(json.dumps({"frontend_error":str(e)}),flush=True)
+
+# Check configuration gates only. No account authentication or real call creation.
+for path in ["/trust-voice/push/health","/trust-voice/android-call-pairings","/trust-voice/native-calls/tvcall_00000000000000000000000000000000"]:
+    try:
+        status,body=get("https://verifyd-backend.onrender.com"+path,65536)
+        d=json.loads(body)
+        safe={k:v for k,v in d.items() if k in {"status","enabled","configured","vapid_configured","scheduler_started","available"} and isinstance(v,(str,bool,int))}
+        print(json.dumps({"delivery_gate":path,"http":status,"fields":safe}),flush=True)
+    except urllib.error.HTTPError as e:
+        try:
+            d=json.loads(e.read(16384))
+            error=d.get("detail",{})
+            safe=error.get("error","") if isinstance(error,dict) else ""
+        except Exception:safe=""
+        print(json.dumps({"delivery_gate":path,"http":e.code,"error_code":safe}),flush=True)
+    except Exception as e:
+        print(json.dumps({"delivery_gate":path,"error":str(e)}),flush=True)
