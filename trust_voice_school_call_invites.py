@@ -4,7 +4,7 @@ from datetime import timedelta
 from typing import Literal, Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from trust_voice_school_live_comms_policy import AUDIENCES, enabled
@@ -52,6 +52,17 @@ def actor(school: str, authorization: Optional[str] = Header(None),
     return prepare(school, authorization)
 
 
+def call_actor(school: str, authorization: Optional[str] = Header(None),
+               device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session"),
+               credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
+    if credential:
+        if authorization or device or os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1" or not enabled(school,"response_room"):
+            fail(403,"school_call_forbidden")
+        from trust_voice_school_call_delivery import device_identity
+        return device_identity(school, credential)
+    return actor(school, authorization, device)
+
+
 def check_participants(cur, school, caller, recipient, room):
     from trust_voice_school_broadcasts import COMMAND_ROLES, role
     from trust_voice_blocking import identities_blocked
@@ -97,29 +108,39 @@ def public(row):
 
 
 @router.post("/schools/{school}/calls")
-def invite(school: str, body: CallRequest, caller: str = Depends(actor)):
+def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str = Depends(call_actor)):
     from database import get_db
     with get_db() as conn:
         cur = conn.cursor()
         check_participants(cur, school, caller, body.recipient_id, body.response_room_id)
         schema(cur)
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (school + "/" + caller,))
+        cur.execute("""SELECT count(*) AS n FROM verifyd_school_call_invites
+            WHERE school_id=%s AND caller=%s AND expires_at > now()-interval '30 seconds' AND request_id<>%s""",
+            (school, caller, str(body.request_id)))
+        if cur.fetchone()["n"] >= 12:
+            fail(429, "too_many_school_calls")
         cur.execute("""INSERT INTO verifyd_school_call_invites
             (id,school_id,request_id,caller,recipient,media,response_room_id,expires_at)
             VALUES (%s,%s,%s,%s,%s,%s,%s,now() + %s) ON CONFLICT DO NOTHING""",
             (str(uuid4()),school,str(body.request_id),caller,body.recipient_id,body.media,
              body.response_room_id,timedelta(seconds=RING_SECONDS)))
+        created = cur.rowcount == 1
         cur.execute("""SELECT * FROM verifyd_school_call_invites
             WHERE school_id=%s AND caller=%s AND request_id=%s""",(school,caller,str(body.request_id)))
         row = cur.fetchone()
         if (row["recipient"],row["media"],row["response_room_id"]) != (
                 body.recipient_id,body.media,body.response_room_id):
             fail(409, "request_id_conflict")
+        if created:
+            from trust_voice_school_call_delivery import deliver
+            tasks.add_task(deliver, school, row["id"])
         return public(row)
 
 
 @router.post("/schools/{school}/calls/{call_id}/{action}")
 def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"],
-            identity: str = Depends(actor)):
+            identity: str = Depends(call_actor)):
     from database import get_db
     with get_db() as conn:
         cur = conn.cursor()
@@ -145,7 +166,7 @@ def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"
 
 
 @router.post("/schools/{school}/calls/{call_id}/media/connection")
-def media_connection(school: str, call_id: UUID, identity: str = Depends(actor)):
+def media_connection(school: str, call_id: UUID, identity: str = Depends(call_actor)):
     from database import get_db
     from hashlib import sha256
     from fastapi.responses import JSONResponse
@@ -176,3 +197,18 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(actor))
                  .with_ttl(timedelta(seconds=30)).to_jwt())
         return JSONResponse({"server_url": _livekit_url(), "participant_token": token},
                             headers={"Cache-Control": "no-store"})
+
+
+@router.get("/schools/{school}/calls/{call_id}")
+def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
+    from database import get_db
+    with get_db() as conn:
+        cur = conn.cursor()
+        schema(cur)
+        cur.execute("""SELECT * FROM verifyd_school_call_invites WHERE school_id=%s AND id=%s
+            AND (caller=%s OR recipient=%s)""",(school,str(call_id),identity,identity))
+        row = cur.fetchone()
+        if not row:
+            fail(404,"not_found")
+        check_participants(cur,school,row["caller"],row["recipient"],row["response_room_id"])
+        return public(row)

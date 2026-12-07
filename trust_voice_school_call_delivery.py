@@ -1,0 +1,150 @@
+"""Device registrations for Safety conversations. Ordinary school alerts use a different registry."""
+import hashlib
+import hmac
+import os
+from datetime import datetime, timezone
+from typing import Literal, Optional
+from uuid import UUID
+
+import httpx
+from fastapi import Depends, Header
+from pydantic import BaseModel, Field, model_validator
+
+from trust_voice_school_call_invites import actor, check_participants, fail, router
+
+
+class CallDevice(BaseModel, extra="forbid"):
+    transport: Literal["fcm", "voip-production", "voip-sandbox"]
+    token: str = Field(min_length=32, max_length=4096, pattern=r"^[A-Za-z0-9_:.-]+$")
+
+    @model_validator(mode="after")
+    def validate_apns(self):
+        if self.transport.startswith("voip-"):
+            try:
+                decoded = bytes.fromhex(self.token)
+            except ValueError:
+                fail(422, "invalid_voip_token")
+            if not 16 <= len(decoded) <= 128:
+                fail(422, "invalid_voip_token")
+            self.token = self.token.lower()
+        return self
+
+
+def ensure_devices(cur):
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('school_call_devices_1'))")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_devices (
+        school TEXT NOT NULL, installation UUID NOT NULL, transport TEXT NOT NULL,
+        identity_id TEXT NOT NULL, session_ref TEXT NOT NULL, student BOOLEAN NOT NULL,
+        digest TEXT NOT NULL, ciphertext TEXT NOT NULL,
+        credential_hash TEXT NOT NULL UNIQUE,
+        PRIMARY KEY(school, installation, transport), UNIQUE(school, transport, digest))""")
+
+
+@router.put("/schools/{school}/call-devices/{installation}")
+def enroll(school: str, installation: UUID, body: CallDevice, identity: str = Depends(actor),
+           authorization: Optional[str] = Header(None),
+           student: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session")):
+    from database import get_db
+    from trust_voice_native_calls import _auth, _token_cipher
+    from trust_voice_school_student_device import _digest
+    from trust_voice_school_live_comms import authorized
+    session_ref = _digest(student) if student else _auth(authorization, require_pilot=False)[1]["session_id"]
+    digest = hashlib.sha256(body.token.encode()).hexdigest()
+    ciphertext = _token_cipher().encrypt(body.token.encode()).decode()
+    message = "\x00".join((school, str(installation), body.transport, identity, str(session_ref), digest))
+    key = os.environ["VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY"].encode()
+    credential = hmac.new(key, b"safety-call-device-v1\0" + message.encode(), hashlib.sha256).hexdigest()
+    credential_hash = hashlib.sha256(credential.encode()).hexdigest()
+    with get_db() as conn:
+        cur = conn.cursor()
+        authorized(cur, school, identity)
+        ensure_devices(cur)
+        cur.execute("""DELETE FROM verifyd_school_call_devices
+            WHERE transport=%s AND (digest=%s OR installation=%s) AND identity_id<>%s""",
+            (body.transport,digest,str(installation),identity))
+        cur.execute("""DELETE FROM verifyd_school_call_devices
+            WHERE school=%s AND transport=%s AND digest=%s AND installation<>%s""",
+            (school,body.transport,digest,str(installation)))
+        cur.execute("""INSERT INTO verifyd_school_call_devices VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(school,installation,transport) DO UPDATE SET identity_id=EXCLUDED.identity_id,
+            session_ref=EXCLUDED.session_ref,student=EXCLUDED.student,digest=EXCLUDED.digest,ciphertext=EXCLUDED.ciphertext,credential_hash=EXCLUDED.credential_hash""",
+            (school,str(installation),body.transport,identity,session_ref,bool(student),digest,ciphertext,credential_hash))
+    from fastapi.responses import JSONResponse
+    return JSONResponse({"registered": True, "call_device": credential},headers={"Cache-Control":"no-store"})
+
+
+@router.delete("/schools/{school}/call-devices/{installation}")
+def unregister(school: str, installation: UUID, identity: str = Depends(actor)):
+    from database import get_db
+    with get_db() as conn:
+        cur = conn.cursor()
+        ensure_devices(cur)
+        cur.execute("DELETE FROM verifyd_school_call_devices WHERE school=%s AND installation=%s AND identity_id=%s",
+                    (school,str(installation),identity))
+    return {"registered":False}
+
+
+def deliver(school, call_id):
+    from database import get_db
+    from trust_voice_native_calls import _provider_token, _token_cipher
+    from trust_voice_android_calls import _access_token
+    with get_db() as conn:
+        cur = conn.cursor()
+        ensure_devices(cur)
+        cur.execute("""SELECT * FROM verifyd_school_call_invites WHERE school_id=%s AND id=%s
+            AND state='ringing' AND expires_at>now()""",(school,str(call_id)))
+        call = cur.fetchone()
+        if not call:
+            return
+        check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
+        cur.execute("""SELECT d.* FROM verifyd_school_call_devices d WHERE school=%s AND identity_id=%s AND
+            ((NOT student AND EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.identity_id=d.identity_id
+                AND v.session_id=d.session_ref AND v.revoked_at IS NULL))
+            OR (student AND EXISTS(SELECT 1 FROM verifyd_safety_student_device_sessions s WHERE s.school_id=d.school
+                AND s.student_id=d.identity_id AND s.session_hash=d.session_ref AND s.revoked_at IS NULL AND s.expires_at>now())))""",
+            (school,call["recipient"]))
+        devices = cur.fetchall()
+    expires = int(call["expires_at"].timestamp())
+    data = {"type":"school_call","school":school,"call_id":str(call_id),"media":call["media"],"expires_at":str(expires)}
+    import logging
+    with httpx.Client(http2=True,timeout=3) as client:
+        for device in devices:
+            ttl = expires - int(datetime.now(timezone.utc).timestamp())
+            if ttl <= 0:
+                return
+            try:
+                token = _token_cipher().decrypt(device["ciphertext"].encode()).decode()
+                if device["transport"] == "fcm":
+                    project = os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]
+                    response = client.post(f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
+                        headers={"Authorization":"Bearer "+_access_token()},
+                        json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s"},"data":data}})
+                else:
+                    host = "api.sandbox.push.apple.com" if device["transport"]=="voip-sandbox" else "api.push.apple.com"
+                    response = client.post(f"https://{host}/3/device/{token}",
+                        headers={"authorization":"bearer "+_provider_token(),"apns-push-type":"voip",
+                                 "apns-topic":"com.verifyd.safety.voip","apns-priority":"10","apns-expiration":"0"},
+                        json={"aps":{},**data})
+                if not response.is_success:
+                    logging.getLogger(__name__).warning("Safety call provider rejected invitation (%s)", response.status_code)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Safety call provider unavailable (%s)",type(exc).__name__)
+
+def device_identity(school, credential):
+    from database import get_db
+    if not credential or len(credential) != 64:
+        fail(401, "invalid_call_device")
+    with get_db() as conn:
+        cur = conn.cursor()
+        ensure_devices(cur)
+        cur.execute("""SELECT d.identity_id FROM verifyd_school_call_devices d
+            WHERE d.school=%s AND d.credential_hash=%s AND
+            ((NOT student AND EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.identity_id=d.identity_id
+                AND v.session_id=d.session_ref AND v.revoked_at IS NULL))
+            OR (student AND EXISTS(SELECT 1 FROM verifyd_safety_student_device_sessions s WHERE s.school_id=d.school
+                AND s.student_id=d.identity_id AND s.session_hash=d.session_ref AND s.revoked_at IS NULL AND s.expires_at>now())))""",
+            (school,hashlib.sha256(credential.encode()).hexdigest()))
+        row = cur.fetchone()
+        if not row:
+            fail(401, "invalid_call_device")
+        return str(row["identity_id"])

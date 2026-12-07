@@ -110,4 +110,5 @@ def end_session(school_id: str, session_id: str, authorization: Optional[str] = 
         changed = close_session(cur, school_id, session_id, aid)
     return {"ok": True, "closed": True, "changed": changed, "incident_closed": False}
 
+import trust_voice_school_call_delivery  # Registers call-device routes before mounting.
 router.include_router(school_calls_router)
