@@ -5,6 +5,9 @@ on:
       - 'trust_voice_native_resume.py'
       - 'trust_voice_call_readiness.py'
       - 'trust_voice_push.py'
+      - 'trust_voice_android_calls.py'
+      - 'tests/test_native_call_readiness_routes.py'
+      - 'tests/native_resume_redis_isolated.py'
       - 'tests/test_native_resume_foundation.py'
       - '.github/workflows/native-resume-foundation.yml'
   push:
@@ -14,6 +17,11 @@ permissions:
 jobs:
   proof:
     runs-on: ubuntu-24.04
+    services:
+      redis:
+        image: redis:7
+        ports: ['6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 10s --health-timeout 5s --health-retries 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,3 +29,11 @@ jobs:
           python-version: '3.11'
       - run: python -m py_compile trust_voice_native_resume.py trust_voice_call_readiness.py trust_voice_push.py
       - run: python -m unittest discover -s tests -p test_native_resume_foundation.py -v
+
+      - run: pip install -r requirements-native-calls.txt 'redis>=5,<7'
+      - run: python -m unittest discover -s tests -p test_native_call_readiness_routes.py -v
+      - run: python -m unittest discover -s tests -p 'test_native_call_android*.py' -v
+      - run: python tests/native_resume_redis_isolated.py
+        env:
+          PYTHONPATH: .
+          NATIVE_RESUME_TEST_REDIS_URL: redis://127.0.0.1:6379/0

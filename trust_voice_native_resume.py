@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import math
 import re
+import time
 
 LEASE_SECONDS = 20
 HEARTBEAT_SECONDS = 5
@@ -70,3 +71,39 @@ def transition(call, ctx, action, now, secret=None, *, authorization_current=Fal
     else:
         return None
     return result
+
+def _ownership(call):
+    """Immutable authorization scope; a CAS retry may change sockets, never participants."""
+    return (call.get("call_id"), call.get("caller_id"), call.get("callee_id"),
+            tuple((leg["identity_id"], leg["session_id"], leg["device_binding"],
+                   leg["transport"], leg["secret_hash"])
+                  for leg in call.get("native_resume_legs", [])))
+
+
+async def atomic_transition(store, call_id, ctx, action, authorize, secret=None):
+    """Draft integration adapter using the existing shared-state WATCH transaction.
+
+    The caller MUST supply a server-authenticated ctx and an authoritative async
+    authorize(call) that checks all participants, their device/session revocations
+    and current blocks. No endpoint is wired to this adapter yet. Authorization
+    and Redis are separate systems: revocation may race a successful Redis commit,
+    so future transport handlers must also fence media and recheck on heartbeat.
+    """
+    current = await store.get_call(call_id)
+    if not current or current.get("call_id") != call_id:
+        return None
+    if transition(current, ctx, action, time.time(), secret,
+                  authorization_current=True) is None:
+        return None
+    # Prove the current caller's ownership before checking peer authorization.
+    if not await authorize(copy.deepcopy(current)):
+        return None
+    scope = _ownership(current)
+
+    def change(record, now):
+        if _ownership(record) != scope:
+            return None
+        return transition(record, ctx, action, now, secret,
+                          authorization_current=True)
+
+    return await store.update_call(call_id, expected_state="answered", transform=change)
