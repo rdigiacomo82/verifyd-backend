@@ -24,7 +24,7 @@ class Scripts(HTMLParser):
 root="https://vfvid.com/voice"
 markers=["session_bound_web_v1","resume_key","call_resume_heartbeat","call_resumed","call_peer_resumed","restartIce","iceRestart","client_message_id","voice_resume_pilot","call_resume_alive","call_resume_required"]
 try:
-    status,html=get(root+"?voice_resume_pilot=1&release_check=20261207T205600",2000000)
+    status,html=get(root+"?voice_resume_pilot=1&release_check=20261207T210100",2000000)
     p=Scripts();p.feed(html)
     origin=urllib.parse.urlparse(root).netloc
     def normalize(base,u):
