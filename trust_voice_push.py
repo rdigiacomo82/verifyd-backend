@@ -1137,6 +1137,15 @@ def push_status(
     }
 
 
+@router.get("/push/call-readiness")
+def call_delivery_readiness(response: Response, authorization: Optional[str] = Header(default=None)):
+    # Identity is derived exclusively from the verified session, not an input handle.
+    identity, _payload = _auth_context(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    from trust_voice_call_readiness import for_identity
+    return for_identity(identity)
+
+
 @router.post("/push/subscriptions")
 def register_push_subscription(
     payload: PushSubscriptionPayload,
