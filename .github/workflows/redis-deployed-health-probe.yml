@@ -1,4 +1,4 @@
-name: Redis deployed health probe
+name: Redis production activation verification
 on:
   push:
     branches: [codex/redis-health-probe-20261207]
@@ -8,26 +8,33 @@ permissions:
 jobs:
   health:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 15
     steps:
-      - name: Read public signaling health (no credentials, no calls)
+      - name: Verify both deployed signaling endpoints after activation
         run: |
           python3 - <<'PY'
-          import json, urllib.request
-          fields = ['status','version','shared_state_enabled','shared_state_available','presence_store','active_call_store','cross_instance_websocket_fanout','ring_timeout_seconds','session_mode','shared_state_error']
-          failures = []
-          for name in ('verifyd-safety-staging','verifyd-backend'):
-              try:
-                  with urllib.request.urlopen('https://' + name + '.onrender.com/trust-voice/signaling/health', timeout=15) as response:
-                      data = json.load(response)
-                  safe = {key:data.get(key) for key in fields if key != 'shared_state_error'}
-                  safe['shared_state_error_present'] = bool(data.get('shared_state_error'))
-                  print(name, json.dumps(safe), flush=True)
-                  if data.get('status') != 'ok' or (name == 'verifyd-safety-staging' and not (data.get('shared_state_enabled') is True and data.get('shared_state_available') is True)):
-                      failures.append(name)
-              except Exception as exc:
-                  print(name, type(exc).__name__, flush=True)
-                  failures.append(name)
-          if failures:
-              raise SystemExit('Health check failed: ' + ', '.join(failures))
+          import json, time, urllib.request
+          fields = ['status','version','shared_state_enabled','shared_state_available','presence_store','active_call_store','cross_instance_websocket_fanout','ring_timeout_seconds','session_mode']
+          deadline = time.monotonic() + 720
+          consecutive = 0
+          while time.monotonic() < deadline:
+              healthy = True
+              for name in ('verifyd-safety-staging','verifyd-backend'):
+                  try:
+                      with urllib.request.urlopen('https://' + name + '.onrender.com/trust-voice/signaling/health', timeout=10) as response:
+                          data = json.load(response)
+                      safe = {key:data.get(key) for key in fields}
+                      safe['shared_state_error_present'] = bool(data.get('shared_state_error'))
+                      print(name, json.dumps(safe), flush=True)
+                      healthy &= (data.get('status') == 'ok' and data.get('shared_state_enabled') is True and data.get('shared_state_available') is True and data.get('presence_store') == 'redis_shared_v1' and data.get('active_call_store') == 'redis_shared_v1' and data.get('cross_instance_websocket_fanout') == 'redis_pubsub_v1' and data.get('ring_timeout_seconds') == 30 and data.get('session_mode') == 'persistent_revocable' and not data.get('shared_state_error'))
+                  except Exception as exc:
+                      healthy = False
+                      print(name, type(exc).__name__, flush=True)
+              consecutive = consecutive + 1 if healthy else 0
+              if consecutive >= 2:
+                  print('PASS: both endpoints healthy with shared state enabled on two successive checks', flush=True)
+                  break
+              time.sleep(20)
+          else:
+              raise SystemExit('Activation verification did not pass within the bounded check window')
           PY
