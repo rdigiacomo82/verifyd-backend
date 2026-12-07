@@ -1,0 +1,33 @@
+name: Redis deployed health probe
+on:
+  push:
+    branches: [codex/redis-health-probe-20261207]
+    paths: ['.github/workflows/redis-deployed-health-probe.yml']
+permissions:
+  contents: read
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read public signaling health (no credentials, no calls)
+        run: |
+          python3 - <<'PY'
+          import json, urllib.request
+          fields = ['status','version','shared_state_enabled','shared_state_available','presence_store','active_call_store','cross_instance_websocket_fanout','ring_timeout_seconds','session_mode','shared_state_error']
+          failures = []
+          for name in ('verifyd-safety-staging','verifyd-backend'):
+              try:
+                  with urllib.request.urlopen('https://' + name + '.onrender.com/trust-voice/signaling/health', timeout=15) as response:
+                      data = json.load(response)
+                  safe = {key:data.get(key) for key in fields if key != 'shared_state_error'}
+                  safe['shared_state_error_present'] = bool(data.get('shared_state_error'))
+                  print(name, json.dumps(safe), flush=True)
+                  if data.get('status') != 'ok' or (name == 'verifyd-safety-staging' and not (data.get('shared_state_enabled') is True and data.get('shared_state_available') is True)):
+                      failures.append(name)
+              except Exception as exc:
+                  print(name, type(exc).__name__, flush=True)
+                  failures.append(name)
+          if failures:
+              raise SystemExit('Health check failed: ' + ', '.join(failures))
+          PY
