@@ -107,3 +107,43 @@ def test_restricted_pilot_mailboxes(monkeypatch):
     monkeypatch.setenv("VERIFYD_DOCS_BULK_PILOT_EMAILS","")
     with pytest.raises(HTTPException):
         bulk.normalize("pilot@example.test")
+
+
+def test_shared_session_reuse_owner_binding_and_revocation(monkeypatch):
+    from database import init_db
+    init_db()
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_ENABLED","true")
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_PILOT_ONLY","true")
+    monkeypatch.setenv("VERIFYD_DOCS_BULK_PILOT_EMAILS","session-owner@example.test")
+    sent={}
+    monkeypatch.setattr(bulk,"send_otp_email",lambda email,code:(sent.update({email:code}) or True))
+    owner="session-owner@example.test"
+    other="session-other@example.test"
+    bulk.request_code(owner,pilot=False)
+    auth="Bearer "+bulk.session_login(owner,sent[owner])["session_token"]
+    assert bulk.session_owner(auth)==owner
+    assert bulk.authorize_submission(owner,"",auth)==owner
+    assert bulk.authorize_submission(owner,"",auth)==owner
+    assert bulk.my_packages(owner,"",auth)["packages"]==[]
+    for fn in (lambda:bulk.authorize_submission(other,"",auth),
+               lambda:bulk.session_login(owner,sent[owner]),
+               lambda:bulk.session_owner("Bearer "+"z"*43)):
+        with pytest.raises(HTTPException):
+            fn()
+    bulk.request_code(other,pilot=False)
+    other_auth="Bearer "+bulk.session_login(other,sent[other])["session_token"]
+    assert bulk.session_owner(other_auth)==other
+    with pytest.raises(HTTPException):
+        bulk.authorize_submission(other,"",other_auth)
+    bulk.session_logout(auth)
+    with pytest.raises(HTTPException):
+        bulk.session_owner(auth)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("UPDATE verifyd_docs_sessions SET expires_at=NOW()-interval '1 second' WHERE owner_email=%s",(other,))
+    with pytest.raises(HTTPException):
+        bulk.session_owner(other_auth)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("DELETE FROM verifyd_docs_sessions WHERE owner_email IN (%s,%s)",(owner,other))
+        cur.execute("DELETE FROM verifyd_docs_bulk_challenges WHERE email IN (%s,%s)",(owner,other))
