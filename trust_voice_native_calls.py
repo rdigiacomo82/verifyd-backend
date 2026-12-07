@@ -44,6 +44,8 @@ class DeviceRegistration(BaseModel):
     environment: Literal["sandbox", "production"]
     bundle_id: str = Field(min_length=3, max_length=255,
                            pattern=r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+    alert_token: Optional[str] = Field(default=None, min_length=32, max_length=512, pattern=r"^(?:[0-9a-f]{2})+$")
+    critical_alerts_allowed: bool = False
     opted_in: Literal[True]
 
 
@@ -121,6 +123,13 @@ def ensure_schema() -> None:
                 PRIMARY KEY(installation_id, environment, bundle_id),
                 UNIQUE(token_hash, environment, bundle_id)
             )""")
+            cur.execute("""ALTER TABLE verifyd_native_call_devices
+                ADD COLUMN IF NOT EXISTS alert_token_cipher TEXT,
+                ADD COLUMN IF NOT EXISTS alert_token_hash TEXT,
+                ADD COLUMN IF NOT EXISTS critical_allowed BOOLEAN NOT NULL DEFAULT FALSE""")
+            cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS native_alert_token_owner
+                ON verifyd_native_call_devices(environment,bundle_id,alert_token_hash)
+                WHERE alert_token_hash IS NOT NULL""")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_native_call_identity
                 ON verifyd_native_call_devices(identity_id, disabled_at)""")
         _schema_ready = True
@@ -134,6 +143,8 @@ def register_device(body: DeviceRegistration, authorization: Optional[str] = Hea
         raise HTTPException(422, detail={"error": "unsupported_bundle_id"})
     if len(body.token) % 2:
         raise HTTPException(422, detail={"error": "invalid_token"})
+    if body.alert_token and (body.bundle_id != "com.verifyd.circle" or body.alert_token == body.token):
+        raise HTTPException(422, detail={"error": "invalid_alert_registration"})
     cipher = _token_cipher()
     token_hash = hashlib.sha256(body.token.encode()).hexdigest()
     encrypted = cipher.encrypt(body.token.encode()).decode()
@@ -164,6 +175,16 @@ def register_device(body: DeviceRegistration, authorization: Optional[str] = Hea
                 updated_at=EXCLUDED.updated_at, disabled_at=NULL""",
                     (str(body.installation_id), body.environment, body.bundle_id,
                      str(identity["id"]), session["session_id"], token_hash, encrypted, time.time()))
+        digest = hashlib.sha256(body.alert_token.encode()).hexdigest() if body.alert_token else None
+        if digest:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("circle-alert:" + digest,))
+            cur.execute("""UPDATE verifyd_native_call_devices SET alert_token_hash=NULL, alert_token_cipher=NULL,
+                critical_allowed=FALSE WHERE bundle_id=%s AND environment=%s AND alert_token_hash=%s
+                AND installation_id<>%s""", (body.bundle_id, body.environment, digest, str(body.installation_id)))
+        cur.execute("""UPDATE verifyd_native_call_devices SET alert_token_hash=%s, alert_token_cipher=%s,
+            critical_allowed=%s WHERE installation_id=%s AND environment=%s AND bundle_id=%s""",
+            (digest, cipher.encrypt(body.alert_token.encode()).decode() if digest else None,
+             bool(digest and body.critical_alerts_allowed), str(body.installation_id), body.environment, body.bundle_id))
     return {"ok": True, "installation_id": str(body.installation_id)}
 
 

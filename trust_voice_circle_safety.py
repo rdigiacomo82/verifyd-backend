@@ -256,7 +256,7 @@ def _safety_push_authorized(identity_id, kind, event_id):
     return False
 
 
-def _push(identity_id, *, kind, title, body, event_id):
+def _push(identity_id, *, kind, title, body, event_id, reminder=False):
     """Queue bounded best-effort push without blocking calls or location updates."""
     if not _PUSH_SLOTS.acquire(blocking=False):
         log.warning("Circle Safety push capacity reached; recipient can still view the incident in app")
@@ -266,6 +266,12 @@ def _push(identity_id, *, kind, title, body, event_id):
         try:
             if not _safety_push_authorized(identity_id, kind, event_id):
                 return
+            if kind in {"circle_distress", "circle_distress_clear"}:
+                from circle_distress_push import deliver
+                deliver(identity_id, kind, event_id, reminder,
+                        lambda: _safety_push_authorized(identity_id, kind, event_id))
+                if not _safety_push_authorized(identity_id, kind, event_id):
+                    return
             from trust_voice_push import notify_identity_push
             notify_identity_push(identity_id, notification_type=kind, title=title,
                                  body=body, url="/voice", tag=f"circle-safety-{event_id}",
@@ -750,5 +756,5 @@ def run_safety_dispatch_once():
         for rid in ids:
             if trust_circle_contains(str(sender_id), rid) and not identities_blocked(str(sender_id), rid):
                 _push(rid, kind="circle_distress", title="DISTRESS — VeriFYD Circle",
-                      body=f"@{sender['handle']} still has an active distress alert. Open Circle for last location.", event_id=incident_id)
+                      body=f"@{sender['handle']} still has an active distress alert. Open Circle for last location.", event_id=incident_id, reminder=True)
     return len(due)
