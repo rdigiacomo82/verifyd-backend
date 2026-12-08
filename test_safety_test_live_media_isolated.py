@@ -1,0 +1,106 @@
+"""Isolated policy and route tests; no real school data or media connections."""
+import os
+import sys
+import types
+import unittest
+from unittest.mock import MagicMock, patch
+from fastapi import HTTPException
+
+# Load the real pilot module while isolating production database and identity adapters.
+database=types.ModuleType("database")
+database.get_db=MagicMock()
+calls=types.ModuleType("trust_voice_school_call_invites")
+def fail(status, code):
+    raise HTTPException(status, detail={"error":code})
+calls.fail=fail
+calls.actor=MagicMock(return_value="synthetic-admin")
+calls.authorized_call_role=MagicMock(return_value=("admin",False))
+calls.test_call_school=lambda school: school=="synthetic-school"
+broadcasts=types.ModuleType("trust_voice_school_broadcasts")
+broadcasts.ROLE_SQL="SELECT identity_id, kind FROM fake_roles"
+broadcasts.POLICY_VERSION="synthetic"
+with patch.dict(sys.modules,{"database":database,
+    "trust_voice_school_call_invites":calls,"trust_voice_school_broadcasts":broadcasts}):
+    import trust_voice_school_test_live_media as pilot
+
+
+class PilotPolicy(unittest.TestCase):
+    def setUp(self):
+        calls.actor.reset_mock()
+        calls.authorized_call_role.reset_mock()
+        calls.authorized_call_role.return_value=("admin",False)
+
+    def test_disabled_by_default(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(pilot.pilot_enabled("synthetic-school"))
+            with self.assertRaises(HTTPException) as exc:
+                pilot.prepare("synthetic-school","Bearer synthetic")
+            self.assertEqual(exc.exception.status_code,404)
+            calls.actor.assert_not_called()
+
+    def test_explicit_allowlist(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"},clear=True):
+            self.assertTrue(pilot.pilot_enabled("synthetic-school"))
+            self.assertFalse(pilot.pilot_enabled("another-school"))
+            self.assertEqual(pilot.prepare("synthetic-school","Bearer synthetic"),"synthetic-admin")
+            calls.actor.assert_called_once_with("synthetic-school","Bearer synthetic",None)
+
+    def test_exact_synthetic_school(self):
+        cur=MagicMock()
+        cur.fetchone.return_value={"school_name":"Real School"}
+        with self.assertRaises(HTTPException) as exc:
+            pilot.authorize(cur,"synthetic-school","synthetic-admin")
+        self.assertEqual(exc.exception.status_code,403)
+        calls.authorized_call_role.assert_not_called()
+
+    def test_nonadministrators_denied(self):
+        cur=MagicMock()
+        cur.fetchone.return_value={"school_name":"Test School"}
+        for role in ("student","guardian","staff","response"):
+            calls.authorized_call_role.return_value=(role,False)
+            with self.subTest(role=role), self.assertRaises(HTTPException) as exc:
+                pilot.authorize(cur,"synthetic-school","synthetic-id")
+            self.assertEqual(exc.exception.status_code,403)
+
+    def test_announcement_recipient_cannot_publish(self):
+        rights=pilot.permissions("announcement",False)
+        self.assertTrue(rights["can_subscribe"])
+        self.assertFalse(rights["can_publish"])
+        self.assertFalse(rights["can_publish_data"])
+        self.assertEqual(rights["can_publish_sources"],[])
+
+    def test_announcement_creator_audio_only(self):
+        self.assertEqual(pilot.permissions("announcement",True)["can_publish_sources"],["microphone"])
+
+    def test_room_camera_and_microphone_only(self):
+        rights=pilot.permissions("response_room",False)
+        self.assertEqual(rights["can_publish_sources"],["microphone","camera"])
+        self.assertFalse(rights["can_publish_data"])
+
+    def test_unknown_mode_denied(self):
+        with self.assertRaises(HTTPException):
+            pilot.permissions("radio",True)
+
+    def test_room_names_isolated(self):
+        self.assertNotEqual(pilot.room_name("a","x"),pilot.room_name("b","x"))
+        self.assertNotEqual(pilot.room_name("a","x"),pilot.room_name("a","y"))
+        self.assertTrue(pilot.room_name("a","x").startswith("safety-test-live-"))
+
+    def test_no_session_or_expired_session(self):
+        cur=MagicMock()
+        cur.fetchone.return_value=None
+        with self.assertRaises(HTTPException) as exc:
+            pilot.member_session(cur,"synthetic-school","fake-session","synthetic-id")
+        self.assertEqual(exc.exception.status_code,404)
+        self.assertIn("s.expires_at>clock_timestamp()",cur.execute.call_args.args[0])
+
+    def test_request_rejects_radio_and_empty_instruction(self):
+        import uuid
+        from pydantic import ValidationError
+        for mode in ("announcement","radio"):
+            with self.subTest(mode=mode), self.assertRaises(ValidationError):
+                pilot.PilotRequest(mode=mode,client_id=uuid.uuid4())
+
+
+if __name__=="__main__":
+    unittest.main()
