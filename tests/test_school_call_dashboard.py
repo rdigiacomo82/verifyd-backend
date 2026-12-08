@@ -23,20 +23,21 @@ class DirectDashboardReadiness(unittest.TestCase):
         self.enterContext(patch.dict("os.environ",{"VERIFYD_SAFETY_FCM_PROJECT_ID":"synthetic"}))
     def test_registration_not_delivery_and_excludes_forbidden_peers(self):
         self.cur.fetchall.side_effect=[
-            [{"identity_id":"a","kind":"staff","handle":"stafftest"},{"identity_id":"b","kind":"guardian","handle":"blocked"}],
+            [{"identity_id":"a","kind":"admin","handle":"stafftest"},{"identity_id":"b","kind":"guardian","handle":"blocked"}],
             [{"transport":"fcm"}]]
-        self.participants.side_effect=[None,HTTPException(403)]
+        self.participants.side_effect=[None]
         response=direct_call_readiness("school","principal")
         body=json.loads(response.body)
         self.assertTrue(body["media_configured"])
         self.assertFalse(body["physical_delivery_verified"])
-        self.assertEqual(body["contacts"],[{"handle":"stafftest","role":"staff","native_registered":True,"provider_configuration_present":True}])
+        self.assertEqual(body["contacts"],[{"handle":"stafftest","role":"admin","native_registered":True,"provider_configuration_present":True}])
         self.assertEqual(response.headers["cache-control"],"no-store")
-    def test_student_cannot_enumerate_school_contacts(self):
-        self.allowed.return_value=("student",False)
-        with self.assertRaises(HTTPException) as exc:
-            direct_call_readiness("school","child")
-        self.assertEqual(exc.exception.status_code,403)
+    def test_nonadministrators_cannot_enumerate_school_contacts(self):
+        for kind in ("student","guardian","staff","response"):
+            self.allowed.return_value=(kind,False)
+            with self.assertRaises(HTTPException) as exc:
+                direct_call_readiness("school","identity")
+            self.assertEqual(exc.exception.status_code,403)
         self.cur.execute.assert_not_called()
     def test_school_authorization_is_required(self):
         self.allowed.side_effect=HTTPException(403)
@@ -46,7 +47,7 @@ class DirectDashboardReadiness(unittest.TestCase):
 
     def test_missing_registration_table_does_not_create_schema(self):
         self.cur.fetchone.return_value={"registry":None}
-        self.cur.fetchall.return_value=[{"identity_id":"a","kind":"staff","handle":"stafftest"}]
+        self.cur.fetchall.return_value=[{"identity_id":"a","kind":"admin","handle":"stafftest"}]
         body=json.loads(direct_call_readiness("school","principal").body)
         self.assertFalse(body["contacts"][0]["native_registered"])
         self.assertEqual(self.cur.execute.call_count,2)

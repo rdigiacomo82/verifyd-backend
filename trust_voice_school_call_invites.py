@@ -37,9 +37,21 @@ def schema(cur):
         CHECK(state IN ('ringing','accepted','declined','ended')))""")
 
 
+def test_call_school(school: str) -> bool:
+    """Explicit operator allowlist for synthetic direct-call demonstrations only."""
+    return bool(school and school in {
+        value.strip() for value in os.getenv("VERIFYD_SAFETY_TEST_CALL_SCHOOL_IDS", "").split(",")
+        if value.strip()
+    })
+
+
+def native_call_enabled(school: str) -> bool:
+    return os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") == "1" or test_call_school(school)
+
+
 def actor(school: str, authorization: Optional[str] = Header(None),
           device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session")):
-    if os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
+    if not native_call_enabled(school):
         fail(404, "not_found")
     if device:
         if authorization:
@@ -60,7 +72,7 @@ def call_actor(school: str, authorization: Optional[str] = Header(None),
                device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session"),
                credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
     if credential:
-        if authorization or device or os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
+        if authorization or device or not native_call_enabled(school):
             fail(403,"school_call_forbidden")
         from trust_voice_school_call_delivery import device_identity
         return device_identity(school, credential)
@@ -72,36 +84,39 @@ def authorized_call_role(cur, school, identity):
     cur.execute("SELECT active FROM verifyd_safety_live_school_activation WHERE school_id=%s", (school,))
     approval = cur.fetchone()
     if not approval or not approval["active"]:
-        fail(403,"live_school_authorization_required")
+        if not test_call_school(school):
+            fail(403,"live_school_authorization_required")
+        # Never use the test allowlist to activate general school service.
+        # The exact school ID AND its designated synthetic-school name must
+        # match; role() below still verifies current membership/signoff.
+        cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s", (school,))
+        record = cur.fetchone()
+        if not record or record["school_name"].strip().casefold() != "test school":
+            fail(403,"live_school_authorization_required")
+    # Native device enrollment and membership validation are separate from
+    # conversation permission. All current authorized school roles retain
+    # device registration; check_participants enforces administrator-only
+    # interactive calls and readiness restricts the callable directory.
     return role(cur,school,identity)
 
 
 def check_participants(cur, school, caller, recipient, room):
-    from trust_voice_school_broadcasts import COMMAND_ROLES, role
+    from trust_voice_school_broadcasts import role
     from trust_voice_blocking import identities_blocked
     first, _ = authorized_call_role(cur,school,caller)
     second, _ = role(cur, school, recipient)
-    if caller == recipient:
+    # Safety is a closed school leadership channel, not general family calling.
+    # Apply on invite, status, accept, delivery and media grants; a school
+    # role or existing device registration alone is not an authorization.
+    if first != "admin" or second != "admin" or caller == recipient:
         fail(403, "school_call_forbidden")
     if identities_blocked(caller, recipient):
         fail(403, "school_call_forbidden")
     if not room:
-        employees = COMMAND_ROLES | {"staff"}
-        if first in employees and second in employees:
-            return
-        if {first, second} == {"guardian", "admin"}:
-            return
-        if {first, second} == {"student", "guardian"}:
-            student, guardian = (caller, recipient) if first == "student" else (recipient, caller)
-            from trust_voice_school_safety_training import _verified_training_contact
-            _verified_training_contact(cur, school, student, guardian)
-            cur.execute("""SELECT 1 FROM verifyd_safety_training_contacts
-                WHERE school_id=%s AND student_id=%s AND (primary_id=%s OR backup_id=%s)""",
-                (school, student, guardian, guardian))
-            if cur.fetchone():
-                return
-        fail(403, "school_call_forbidden")
+        return
     if room:
+        if test_call_school(school):
+            fail(403, "test_school_direct_calls_only")
         if not enabled(school, "response_room"):
             fail(403, "school_response_room_disabled")
         cur.execute("""SELECT s.audience FROM verifyd_safety_live_comms_sessions s
@@ -132,17 +147,19 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
     with get_db() as conn:
         cur = conn.cursor()
         kind, _ = authorized_call_role(cur, school, caller)
-        if kind not in {"admin", "response", "staff"}:
-            fail(403, "school_staff_required")
+        if kind != "admin":
+            fail(403, "school_administrator_calling_required")
         cur.execute("SELECT to_regclass('verifyd_school_call_devices') AS registry")
         registry_exists = bool((cur.fetchone() or {}).get("registry"))
         cur.execute("SELECT q.identity_id,q.kind,i.handle FROM (" + ROLE_SQL + ") q "
                     "JOIN verifyd_identities i ON i.id=q.identity_id "
-                    "WHERE q.identity_id<>%s AND q.kind IN ('admin','response','staff','guardian') "
+                    "WHERE q.identity_id<>%s AND q.kind='admin' "
                     "ORDER BY i.handle LIMIT 250",
                     (POLICY_VERSION, POLICY_VERSION, school, caller))
         candidates = cur.fetchall()
         for person in candidates:
+            if person["kind"] != "admin":
+                continue
             peer = str(person["identity_id"])
             try:
                 check_participants(cur, school, caller, peer, None)
@@ -166,7 +183,7 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
                                  ("fcm" in transports and fcm) or
                                  ({"voip-production", "voip-sandbox"} & transports and apns))})
     return JSONResponse({"ok": True, "school_id": school, "media_configured": bool(_configured()),
-                         "contacts": contacts, "physical_delivery_verified": False},
+                         "contacts": contacts, "test_call_scope": test_call_school(school), "physical_delivery_verified": False},
                         headers={"Cache-Control": "no-store"})
 
 
@@ -291,6 +308,36 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
                  .with_ttl(timedelta(seconds=30)).to_jwt())
         return JSONResponse({"server_url": _livekit_url(), "participant_token": token},
                             headers={"Cache-Control": "no-store"})
+
+
+@router.get("/schools/{school}/calls/incoming")
+def incoming_calls(school: str, identity: str = Depends(actor)):
+    """Read-only foreground browser discovery; not a push delivery receipt."""
+    from database import get_db
+    from fastapi.responses import JSONResponse
+    from fastapi.encoders import jsonable_encoder
+    invitations = []
+    with get_db() as conn:
+        cur = conn.cursor()
+        kind, _ = authorized_call_role(cur, school, identity)
+        if kind != "admin":
+            fail(403, "school_administrator_calling_required")
+        cur.execute("SELECT to_regclass('verifyd_school_call_invites') AS registry")
+        if (cur.fetchone() or {}).get("registry"):
+            cur.execute("""SELECT * FROM verifyd_school_call_invites
+                WHERE school_id=%s AND recipient=%s AND state='ringing'
+                AND response_room_id IS NULL AND expires_at>clock_timestamp()
+                ORDER BY expires_at ASC LIMIT 20""", (school, identity))
+            for row in cur.fetchall():
+                try:
+                    check_participants(cur, school, row["caller"], identity, None)
+                except HTTPException as exc:
+                    if exc.status_code == 403:
+                        continue
+                    raise
+                invitations.append(public(row))
+    return JSONResponse(jsonable_encoder({"ok": True, "invitations": invitations}),
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/schools/{school}/calls/{call_id}")
