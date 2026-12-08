@@ -373,8 +373,10 @@ def _dispatch(report_id, event_key):
                     _authorize(conn.cursor(),report_id,str(job["recipient_id"]))
             except HTTPException:continue
         recipient=str(job["recipient_id"])
-        # Keep unsent notification queued until a device has opted into push.
-        if not _active_subscriptions(recipient):continue
+        # The authorized recipient can use a native-only Safety installation.
+        # Do not require a separate browser subscription for that recipient.
+        from trust_voice_safety_native_push import has_active_registration
+        if not _active_subscriptions(recipient) and not has_active_registration(recipient):continue
         with get_db() as conn:
             cur=conn.cursor()
             cur.execute("""UPDATE verifyd_safety_incident_outbox

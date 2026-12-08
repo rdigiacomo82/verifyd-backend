@@ -123,14 +123,17 @@ def deliver(school, call_id):
                     project = os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]
                     response = client.post(f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
                         headers={"Authorization":"Bearer "+_access_token()},
-                        json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s"},"data":data}})
+                        json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s","restricted_package_name":"com.verifyd.safety"},"data":data}})
                 else:
                     host = "api.sandbox.push.apple.com" if device["transport"]=="voip-sandbox" else "api.push.apple.com"
                     response = client.post(f"https://{host}/3/device/{token}",
                         headers={"authorization":"bearer "+_provider_token(),"apns-push-type":"voip",
                                  "apns-topic":"com.verifyd.safety.voip","apns-priority":"10","apns-expiration":"0"},
                         json={"aps":{},**data})
-                if not response.is_success:
+                if response.is_success:
+                    logging.getLogger(__name__).info("safety_call_trace call_id=%s transport=%s provider_accepted=true",
+                        str(call_id), device["transport"])
+                else:
                     logging.getLogger(__name__).warning("Safety call provider rejected invitation (%s)", response.status_code)
             except Exception as exc:
                 logging.getLogger(__name__).warning("Safety call provider unavailable (%s)",type(exc).__name__)

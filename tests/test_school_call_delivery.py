@@ -42,6 +42,7 @@ class SchoolCallDeliveryTests(TestCase):
         self.assertEqual(len(calls),3)
         android = calls[0].kwargs["json"]["message"]
         self.assertEqual(android["data"]["type"],"school_call")
+        self.assertEqual(android["android"]["restricted_package_name"],"com.verifyd.safety")
         for index,host in [(1,"api.push.apple.com"),(2,"api.sandbox.push.apple.com")]:
             self.assertIn(host,calls[index].args[0])
             self.assertEqual(calls[index].kwargs["headers"]["apns-push-type"],"voip")
