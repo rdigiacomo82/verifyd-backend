@@ -18,6 +18,7 @@ import os
 import re
 import ssl
 import sys
+import time
 from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr
@@ -653,10 +654,33 @@ def _probe_private_attachment_storage() -> None:
     log.info("Circle public-email private R2 verified=%s", passed)
 
 
+def _initial_batch_with_retry() -> dict:
+    """Retry a single initial IMAP transport timeout before any UID work.
+
+    A failed ingest releases its advisory lock before returning here. Never
+    retry authentication rejection, TLS validation, database errors or any
+    timeout during UID search, message writes, checkpointing or recovery.
+    Leave those failures visible and let the next scheduled run recover.
+    """
+    for attempt in range(2):
+        _stage("startup")
+        try:
+            result = ingest_batch()
+        except TimeoutError:
+            if attempt != 0 or _STAGE not in {"imap_connect", "imap_login"}:
+                raise
+            log.warning("Hostinger initial IMAP timeout stage=%s; retrying once after 3 seconds", _STAGE)
+            time.sleep(3)
+        else:
+            if attempt:
+                log.info("Hostinger initial IMAP retry completed status=%s", result["status"])
+            return result
+
+
 def main() -> int:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper())
     try:
-        result = ingest_batch()
+        result = _initial_batch_with_retry()
         _probe_private_attachment_storage()
         # No addresses, bodies, authentication secrets or message headers in logs.
         log.info("Apex mail batch status=%s imported=%d quarantined=%d skipped=%d",

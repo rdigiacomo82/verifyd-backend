@@ -11,6 +11,7 @@ on:
       - 'trust_voice_circle_email_transport.py'
       - 'requirements-circle-mail.txt'
       - 'tests/test_circle_email_fast_ingress.py'
+      - 'tests/test_circle_email_apex_timeout_retry.py'
       - 'tests/test_circle_email_worker_blueprint.py'
       - 'render-circle-mail-idle.yaml'
       - '.github/workflows/circle-mail-fast-ingress.yml'
@@ -26,6 +27,7 @@ on:
       - 'trust_voice_circle_email_transport.py'
       - 'requirements-circle-mail.txt'
       - 'tests/test_circle_email_fast_ingress.py'
+      - 'tests/test_circle_email_apex_timeout_retry.py'
       - 'tests/test_circle_email_worker_blueprint.py'
       - 'render-circle-mail-idle.yaml'
 permissions:
@@ -48,3 +50,7 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_circle_email_apex_gateway.py' -v
       - run: python -m unittest discover -s tests -p 'test_circle_email_apex_import_counts.py' -v
       - run: python -m unittest discover -s tests -p 'test_circle_email_sender_cap_recovery.py' -v
+      - run: python -m unittest discover -s tests -p 'test_circle_email_apex_timeout_retry.py' -v
+      - run: python -m unittest discover -s tests -p 'test_circle_email_apex_diagnostics.py' -v
+      - run: python -m unittest discover -s tests -p 'test_circle_email_apex_imap_uids.py' -v
+      - run: python -m unittest discover -s tests -p 'test_circle_email_apex_recovery.py' -v
