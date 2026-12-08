@@ -112,3 +112,39 @@ class SchoolCalls(unittest.TestCase):
                 check_participants(cur,"synthetic","principal","admin","room")
             self.assertEqual(err.exception.detail["error"],"test_school_direct_calls_only")
             cur.execute.assert_not_called()
+
+    def test_incoming_discovery_requires_current_admin_and_filters_blocked_calls(self):
+        import json
+        from datetime import datetime, timezone
+        from trust_voice_school_call_invites import incoming_calls
+        cur = Mock()
+        db = Mock()
+        db.__enter__ = Mock(return_value=Mock(cursor=Mock(return_value=cur)))
+        db.__exit__ = Mock(return_value=False)
+        base = dict(media="audio", response_room_id=None, state="ringing",
+                    expires_at=datetime.now(timezone.utc), recipient="delegate")
+        allowed = dict(base, id=uuid4(), caller="principal")
+        blocked = dict(base, id=uuid4(), caller="revoked")
+        with patch.dict("sys.modules", {"database": Mock(get_db=Mock(return_value=db))}), \
+             patch("trust_voice_school_call_invites.authorized_call_role") as role, \
+             patch("trust_voice_school_call_invites.check_participants") as participants:
+            for kind in ("student", "guardian", "staff", "response"):
+                role.return_value = (kind, False)
+                with self.assertRaises(HTTPException) as exc:
+                    incoming_calls("school", "delegate")
+                self.assertEqual(exc.exception.status_code, 403)
+            cur.execute.assert_not_called()
+            role.return_value = ("admin", False)
+            cur.fetchone.return_value = {"registry": None}
+            self.assertEqual(json.loads(incoming_calls("school", "delegate").body)["invitations"], [])
+            cur.fetchone.return_value = {"registry": "verifyd_school_call_invites"}
+            cur.fetchall.return_value = [allowed, blocked]
+            participants.side_effect = [None, HTTPException(403)]
+            response = incoming_calls("school", "delegate")
+            result = json.loads(response.body)
+            self.assertEqual([item["id"] for item in result["invitations"]], [str(allowed["id"])])
+            self.assertNotIn("caller", result["invitations"][0])
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(cur.execute.call_args.args[1], ("school", "delegate"))
+            self.assertIn("recipient=%s", cur.execute.call_args.args[0])
+            self.assertIn("expires_at>clock_timestamp()", cur.execute.call_args.args[0])
