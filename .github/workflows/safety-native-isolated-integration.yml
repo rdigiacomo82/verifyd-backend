@@ -1,0 +1,30 @@
+name: Safety isolated Postgres native integration
+on:
+  push:
+    branches: ['draft/safety-native-message-routing-20261207']
+  pull_request:
+    paths: ['tests/test_safety_native_isolated_postgres.py','.github/workflows/safety-native-isolated-integration.yml','trust_voice_school_incident_chat.py','trust_voice_safety_native_push.py','safety_notification_policy.py']
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: disposable
+          POSTGRES_DB: safety_isolated
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      SAFETY_ISOLATED_DB: postgresql://postgres:disposable@127.0.0.1:5432/safety_isolated
+      SCHOOL_CALL_TEST_DATABASE: postgresql://postgres:disposable@127.0.0.1:5432/safety_isolated
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi>=0.115,<1' 'pydantic>=2,<3' psycopg2-binary 'httpx[http2]>=0.27,<1' python-multipart python-docx pypdf reportlab
+      - run: python -m unittest discover -s tests -p 'test_safety_native_isolated_postgres.py' -v
+      - run: python -m unittest discover -s tests -p 'test_school_call*.py' -v
