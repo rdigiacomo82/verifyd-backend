@@ -104,6 +104,8 @@ def deliver(school, call_id):
                 AND s.student_id=d.identity_id AND s.session_hash=d.session_ref AND s.revoked_at IS NULL AND s.expires_at>now())))""",
             (school,call["recipient"]))
         devices = cur.fetchall()
+    import logging
+    logging.getLogger(__name__).info("safety_call_trace call_id=%s stage=eligible_native_devices count=%d", str(call_id), len(devices))
     expires = int(call["expires_at"].timestamp())
     data = {"type":"school_call","school":school,"call_id":str(call_id),"media":call["media"],"expires_at":str(expires)}
     import logging
@@ -134,9 +136,9 @@ def deliver(school, call_id):
                     logging.getLogger(__name__).info("safety_call_trace call_id=%s transport=%s provider_accepted=true",
                         str(call_id), device["transport"])
                 else:
-                    logging.getLogger(__name__).warning("Safety call provider rejected invitation (%s)", response.status_code)
+                    logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_accepted=false status=%s", str(call_id), device["transport"], response.status_code)
             except Exception as exc:
-                logging.getLogger(__name__).warning("Safety call provider unavailable (%s)",type(exc).__name__)
+                logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_error=%s", str(call_id), device["transport"], type(exc).__name__)
 
 def device_identity(school, credential):
     from database import get_db
