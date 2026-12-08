@@ -73,34 +73,26 @@ def authorized_call_role(cur, school, identity):
     approval = cur.fetchone()
     if not approval or not approval["active"]:
         fail(403,"live_school_authorization_required")
-    return role(cur,school,identity)
+    kind, principal = role(cur,school,identity)
+    if kind != "admin":
+        fail(403,"school_administrator_calling_required")
+    return kind, principal
 
 
 def check_participants(cur, school, caller, recipient, room):
-    from trust_voice_school_broadcasts import COMMAND_ROLES, role
+    from trust_voice_school_broadcasts import role
     from trust_voice_blocking import identities_blocked
     first, _ = authorized_call_role(cur,school,caller)
     second, _ = role(cur, school, recipient)
-    if caller == recipient:
+    # Safety is a closed school leadership channel, not general family calling.
+    # Apply on invite, status, accept, delivery and media grants; a school
+    # role or existing device registration alone is not an authorization.
+    if first != "admin" or second != "admin" or caller == recipient:
         fail(403, "school_call_forbidden")
     if identities_blocked(caller, recipient):
         fail(403, "school_call_forbidden")
     if not room:
-        employees = COMMAND_ROLES | {"staff"}
-        if first in employees and second in employees:
-            return
-        if {first, second} == {"guardian", "admin"}:
-            return
-        if {first, second} == {"student", "guardian"}:
-            student, guardian = (caller, recipient) if first == "student" else (recipient, caller)
-            from trust_voice_school_safety_training import _verified_training_contact
-            _verified_training_contact(cur, school, student, guardian)
-            cur.execute("""SELECT 1 FROM verifyd_safety_training_contacts
-                WHERE school_id=%s AND student_id=%s AND (primary_id=%s OR backup_id=%s)""",
-                (school, student, guardian, guardian))
-            if cur.fetchone():
-                return
-        fail(403, "school_call_forbidden")
+        return
     if room:
         if not enabled(school, "response_room"):
             fail(403, "school_response_room_disabled")
@@ -132,17 +124,19 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
     with get_db() as conn:
         cur = conn.cursor()
         kind, _ = authorized_call_role(cur, school, caller)
-        if kind not in {"admin", "response", "staff"}:
-            fail(403, "school_staff_required")
+        if kind != "admin":
+            fail(403, "school_administrator_calling_required")
         cur.execute("SELECT to_regclass('verifyd_school_call_devices') AS registry")
         registry_exists = bool((cur.fetchone() or {}).get("registry"))
         cur.execute("SELECT q.identity_id,q.kind,i.handle FROM (" + ROLE_SQL + ") q "
                     "JOIN verifyd_identities i ON i.id=q.identity_id "
-                    "WHERE q.identity_id<>%s AND q.kind IN ('admin','response','staff','guardian') "
+                    "WHERE q.identity_id<>%s AND q.kind='admin' "
                     "ORDER BY i.handle LIMIT 250",
                     (POLICY_VERSION, POLICY_VERSION, school, caller))
         candidates = cur.fetchall()
         for person in candidates:
+            if person["kind"] != "admin":
+                continue
             peer = str(person["identity_id"])
             try:
                 check_participants(cur, school, caller, peer, None)

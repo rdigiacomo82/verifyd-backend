@@ -16,52 +16,49 @@ class SchoolCalls(unittest.TestCase):
                 CallRequest(**args, **extra)
 
     def test_participant_roles_and_room_membership(self):
-        caller, callee, blocked = Mock(), Mock(), Mock(return_value=False)
-        modules = {
-            'trust_voice_school_broadcasts': Mock(COMMAND_ROLES={'admin','response'},role=callee),
-            'trust_voice_school_live_comms': Mock(authorized=caller),
+        caller, callee, blocked = Mock(return_value=('admin',True)), Mock(return_value=('admin',False)), Mock(return_value=False)
+        self.enterContext(patch.dict('sys.modules',{
+            'trust_voice_school_broadcasts': Mock(role=callee),
             'trust_voice_blocking': Mock(identities_blocked=blocked),
-        }
-        self.enterContext(patch.dict('sys.modules',modules))
+        }))
         self.enterContext(patch("trust_voice_school_call_invites.authorized_call_role",caller))
         self.enterContext(patch("trust_voice_school_call_invites.enabled",return_value=True))
-        cur = Mock()
-        caller.return_value = ('admin', True)
-        for kind in ('student','unknown'):
-            callee.return_value = (kind,False)
-            with self.assertRaises(HTTPException):
-                check_participants(cur,'school','a','b',None)
-        for kind in ('guardian','staff'):
-            callee.return_value = (kind,False)
-            check_participants(cur,'school','a','b',None)
-        callee.return_value = ('response',False)
-        check_participants(cur,'school','a','b',None)
-        for row in (None,{'audience':'administrators'}):
-            cur.fetchone.return_value = row
+        cur=Mock()
+        check_participants(cur,'school','principal','delegate',None)
+        for kind in ('student','guardian','staff','response','unknown'):
+            for first,second in (('admin',kind),(kind,'admin'),('student','guardian'),('guardian','student')):
+                with self.subTest(first=first,second=second):
+                    caller.return_value=(first,False)
+                    callee.return_value=(second,False)
+                    for room in (None,'room'):
+                        with self.assertRaises(HTTPException):
+                            check_participants(cur,'school','a','b',room)
+        caller.return_value=('admin',True);callee.return_value=('admin',False)
+        for row in (None,{'audience':'guardians'}):
+            cur.fetchone.return_value=row
             with self.assertRaises(HTTPException):
                 check_participants(cur,'school','a','b','room')
-        cur.fetchone.return_value = {'audience':'response'}
-        check_participants(cur,'school','a','b','room')
-        blocked.return_value = True
+        for audience in ('administrators','response'):
+            cur.fetchone.return_value={'audience':audience}
+            check_participants(cur,'school','a','b','room')
+        with self.assertRaises(HTTPException):
+            check_participants(cur,'school','a','a',None)
+        blocked.return_value=True
         with self.assertRaises(HTTPException):
             check_participants(cur,'school','a','b',None)
 
-    def test_student_can_call_only_a_currently_routed_guardian(self):
-        cur, verified = Mock(), Mock()
-        roles = Mock(COMMAND_ROLES={'admin','response'}, role=Mock(return_value=('guardian',False)))
-        modules = {
-            'trust_voice_school_broadcasts': roles,
-            'trust_voice_school_live_comms': Mock(authorized=Mock(return_value=('student',False))),
-            'trust_voice_blocking': Mock(identities_blocked=Mock(return_value=False)),
-            'trust_voice_school_safety_training': Mock(_verified_training_contact=verified),
-        }
-        with patch.dict('sys.modules',modules), patch('trust_voice_school_call_invites.authorized_call_role',return_value=('student',False)):
-            cur.fetchone.return_value = None
-            with self.assertRaises(HTTPException):
-                check_participants(cur,'school','child','adult',None)
-            cur.fetchone.return_value = {'approved':1}
-            check_participants(cur,'school','child','adult',None)
-            verified.assert_called_with(cur,'school','child','adult')
+    def test_only_current_administrator_may_enroll_native_call_device(self):
+        from trust_voice_school_call_invites import authorized_call_role
+        cur=Mock()
+        cur.fetchone.return_value={"active":True}
+        role=Mock()
+        with patch.dict("sys.modules",{"trust_voice_school_broadcasts":Mock(role=role)}):
+            for kind in ("student","guardian","staff","response"):
+                role.return_value=(kind,False)
+                with self.assertRaises(HTTPException):
+                    authorized_call_role(cur,"school","identity")
+            role.return_value=("admin",False)
+            self.assertEqual(authorized_call_role(cur,"school","identity"),("admin",False))
 
     def test_inactive_school_cannot_enable_calling(self):
         from trust_voice_school_call_invites import authorized_call_role
