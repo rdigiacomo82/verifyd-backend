@@ -1,0 +1,24 @@
+name: Safety native message routing and privacy
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_safety_native_push.py'
+      - 'trust_voice_school_incident_chat.py'
+      - 'safety_notification_policy.py'
+      - 'tests/test_safety_native*.py'
+      - '.github/workflows/safety-native-message-routing.yml'
+  push:
+    branches: ['draft/safety-native-message-routing-20261207']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'pydantic>=2,<3' 'fastapi>=0.115,<1' 'httpx>=0.27,<1' psycopg2-binary
+      - run: python -m py_compile trust_voice_safety_native_push.py trust_voice_school_incident_chat.py safety_notification_policy.py trust_voice_school_call_delivery.py
+      - run: python -m unittest discover -s tests -p 'test_safety_native*.py' -v

@@ -8,10 +8,12 @@ class SafetyNotificationTests(unittest.TestCase):
             ("school_safety_principal_alert", {}, "urgent"),
             ("school_safety_principal_alert", {"safety_notice": "all_clear"}, "all_clear"),
             ("school_safety_live_alert", {}, "urgent"),
-            ("school_safety_live_alert", {"safety_notice": "reply"}, "routine"),
+            ("school_safety_live_alert", {"safety_notice": "reply"}, "message"),
             ("school_safety_live_escalation", {}, "urgent"),
             ("school_safety_test_alert", {}, "routine"),
-            ("school_safety_live_family_reply", {}, "routine"),
+            ("school_safety_live_family_reply", {}, "message"),
+            ("school_safety_family_reply_test", {}, "message"),
+            ("school_safety_test_alert", {"safety_notice": "reply"}, "message"),
             ("call_incoming", {}, None), ("message_created", {}, None),
         ]
         for kind, data, expected in cases:
@@ -27,3 +29,11 @@ class SafetyNotificationTests(unittest.TestCase):
             self.assertEqual(android["priority"], "HIGH" if category == "urgent" else "NORMAL")
             self.assertEqual(apple["aps"]["interruption-level"], "time-sensitive" if category == "urgent" else "active")
             self.assertEqual(apple["aps"]["sound"], "default")
+
+    def test_message_is_ordinary_and_backward_compatible(self):
+        apple, android = native_payloads("message", "private-reply-id", 120, 900)
+        self.assertEqual(apple["aps"]["interruption-level"], "active")
+        self.assertEqual(android["priority"], "NORMAL")
+        self.assertEqual(android["data"]["type"], "routine")
+        self.assertEqual(android["data"]["notice"], "message")
+        self.assertNotIn("private-reply-id", repr((apple, android)))

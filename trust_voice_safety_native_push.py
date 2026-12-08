@@ -73,6 +73,27 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
     return {"registered": True}
 
 
+def has_active_registration(identity_id):
+    """A native-only recipient must not be skipped by the web push outbox.
+    A registration is not a receipt or proof of a physical device's readiness.
+    """
+    if not enabled():
+        return False
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT to_regclass('verifyd_safety_native_devices') AS devices")
+            if not cur.fetchone()["devices"]:
+                return False
+            cur.execute("""SELECT 1 FROM verifyd_safety_native_devices d
+                JOIN verifyd_voice_sessions s USING (session_id,identity_id)
+                WHERE d.identity_id=%s AND s.revoked_at IS NULL LIMIT 1""", (str(identity_id),))
+            return bool(cur.fetchone())
+    except Exception:
+        log.warning("Safety native registration lookup unavailable")
+        return False
+
+
 def deliver(identity_id, category, tag, ttl):
     if not enabled():
         return 0, 0
