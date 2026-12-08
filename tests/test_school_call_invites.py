@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from trust_voice_school_call_invites import CallRequest, check_participants
+from trust_voice_school_call_invites import CallRequest, check_participants, native_call_enabled, test_call_school
 
 
 class SchoolCalls(unittest.TestCase):
@@ -67,3 +67,48 @@ class SchoolCalls(unittest.TestCase):
         with patch.dict("sys.modules",{"trust_voice_school_broadcasts":Mock()}):
             with self.assertRaises(HTTPException):
                 authorized_call_role(cur,"school","user")
+
+    def test_explicit_test_school_scope_does_not_enable_other_schools(self):
+        with patch.dict("os.environ",{"VERIFYD_SAFETY_NATIVE_CALLS_ENABLED":"0",
+                                      "VERIFYD_SAFETY_TEST_CALL_SCHOOL_IDS":"synthetic"},clear=False):
+            self.assertTrue(native_call_enabled("synthetic"))
+            self.assertTrue(test_call_school("synthetic"))
+            self.assertFalse(native_call_enabled("another"))
+            self.assertFalse(native_call_enabled(""))
+        with patch.dict("os.environ",{"VERIFYD_SAFETY_NATIVE_CALLS_ENABLED":"0",
+                                      "VERIFYD_SAFETY_TEST_CALL_SCHOOL_IDS":""},clear=False):
+            self.assertFalse(native_call_enabled("synthetic"))
+
+    def test_inactive_school_pilot_requires_exact_id_name_and_current_membership(self):
+        from trust_voice_school_call_invites import authorized_call_role
+        cur=Mock()
+        role=Mock(return_value=("admin",True))
+        with patch.dict("os.environ",{"VERIFYD_SAFETY_TEST_CALL_SCHOOL_IDS":"synthetic"},clear=False), \
+             patch.dict("sys.modules",{"trust_voice_school_broadcasts":Mock(role=role)}):
+            cur.fetchone.side_effect=[{"active":False}]
+            with self.assertRaises(HTTPException):
+                authorized_call_role(cur,"another","principal")
+            role.assert_not_called()
+            cur.fetchone.side_effect=[{"active":False},{"school_name":"Actual School"}]
+            with self.assertRaises(HTTPException):
+                authorized_call_role(cur,"synthetic","principal")
+            role.assert_not_called()
+            cur.fetchone.side_effect=[{"active":False},{"school_name":"Test School"}]
+            self.assertEqual(authorized_call_role(cur,"synthetic","principal"),("admin",True))
+            role.side_effect=HTTPException(403)
+            cur.fetchone.side_effect=[{"active":False},{"school_name":"Test School"}]
+            with self.assertRaises(HTTPException):
+                authorized_call_role(cur,"synthetic","revoked")
+
+    def test_test_pilot_has_no_response_room_bypass(self):
+        with patch.dict("os.environ",{"VERIFYD_SAFETY_TEST_CALL_SCHOOL_IDS":"synthetic"},clear=False), \
+             patch.dict("sys.modules",{
+                 "trust_voice_school_broadcasts":Mock(role=Mock(return_value=("admin",False))),
+                 "trust_voice_blocking":Mock(identities_blocked=Mock(return_value=False))}), \
+             patch("trust_voice_school_call_invites.authorized_call_role",return_value=("admin",True)):
+            cur=Mock()
+            check_participants(cur,"synthetic","principal","admin",None)
+            with self.assertRaises(HTTPException) as err:
+                check_participants(cur,"synthetic","principal","admin","room")
+            self.assertEqual(err.exception.detail["error"],"test_school_direct_calls_only")
+            cur.execute.assert_not_called()

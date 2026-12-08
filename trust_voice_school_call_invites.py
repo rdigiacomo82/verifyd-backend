@@ -37,9 +37,21 @@ def schema(cur):
         CHECK(state IN ('ringing','accepted','declined','ended')))""")
 
 
+def test_call_school(school: str) -> bool:
+    """Explicit operator allowlist for synthetic direct-call demonstrations only."""
+    return bool(school and school in {
+        value.strip() for value in os.getenv("VERIFYD_SAFETY_TEST_CALL_SCHOOL_IDS", "").split(",")
+        if value.strip()
+    })
+
+
+def native_call_enabled(school: str) -> bool:
+    return os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") == "1" or test_call_school(school)
+
+
 def actor(school: str, authorization: Optional[str] = Header(None),
           device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session")):
-    if os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
+    if not native_call_enabled(school):
         fail(404, "not_found")
     if device:
         if authorization:
@@ -60,7 +72,7 @@ def call_actor(school: str, authorization: Optional[str] = Header(None),
                device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session"),
                credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
     if credential:
-        if authorization or device or os.getenv("VERIFYD_SAFETY_NATIVE_CALLS_ENABLED") != "1":
+        if authorization or device or not native_call_enabled(school):
             fail(403,"school_call_forbidden")
         from trust_voice_school_call_delivery import device_identity
         return device_identity(school, credential)
@@ -72,7 +84,15 @@ def authorized_call_role(cur, school, identity):
     cur.execute("SELECT active FROM verifyd_safety_live_school_activation WHERE school_id=%s", (school,))
     approval = cur.fetchone()
     if not approval or not approval["active"]:
-        fail(403,"live_school_authorization_required")
+        if not test_call_school(school):
+            fail(403,"live_school_authorization_required")
+        # Never use the test allowlist to activate general school service.
+        # The exact school ID AND its designated synthetic-school name must
+        # match; role() below still verifies current membership/signoff.
+        cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s", (school,))
+        record = cur.fetchone()
+        if not record or record["school_name"].strip().casefold() != "test school":
+            fail(403,"live_school_authorization_required")
     # Native device enrollment and membership validation are separate from
     # conversation permission. All current authorized school roles retain
     # device registration; check_participants enforces administrator-only
@@ -95,6 +115,8 @@ def check_participants(cur, school, caller, recipient, room):
     if not room:
         return
     if room:
+        if test_call_school(school):
+            fail(403, "test_school_direct_calls_only")
         if not enabled(school, "response_room"):
             fail(403, "school_response_room_disabled")
         cur.execute("""SELECT s.audience FROM verifyd_safety_live_comms_sessions s
@@ -161,7 +183,7 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
                                  ("fcm" in transports and fcm) or
                                  ({"voip-production", "voip-sandbox"} & transports and apns))})
     return JSONResponse({"ok": True, "school_id": school, "media_configured": bool(_configured()),
-                         "contacts": contacts, "physical_delivery_verified": False},
+                         "contacts": contacts, "test_call_scope": test_call_school(school), "physical_delivery_verified": False},
                         headers={"Cache-Control": "no-store"})
 
 
