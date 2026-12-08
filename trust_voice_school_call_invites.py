@@ -73,10 +73,11 @@ def authorized_call_role(cur, school, identity):
     approval = cur.fetchone()
     if not approval or not approval["active"]:
         fail(403,"live_school_authorization_required")
-    kind, principal = role(cur,school,identity)
-    if kind != "admin":
-        fail(403,"school_administrator_calling_required")
-    return kind, principal
+    # Native device enrollment and membership validation are separate from
+    # conversation permission. All current authorized school roles retain
+    # device registration; check_participants enforces administrator-only
+    # interactive calls and readiness restricts the callable directory.
+    return role(cur,school,identity)
 
 
 def check_participants(cur, school, caller, recipient, room):

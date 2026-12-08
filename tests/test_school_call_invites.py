@@ -47,18 +47,18 @@ class SchoolCalls(unittest.TestCase):
         with self.assertRaises(HTTPException):
             check_participants(cur,'school','a','b',None)
 
-    def test_only_current_administrator_may_enroll_native_call_device(self):
+    def test_current_school_roles_keep_native_device_registration(self):
         from trust_voice_school_call_invites import authorized_call_role
         cur=Mock()
         cur.fetchone.return_value={"active":True}
         role=Mock()
         with patch.dict("sys.modules",{"trust_voice_school_broadcasts":Mock(role=role)}):
-            for kind in ("student","guardian","staff","response"):
+            for kind in ("student","guardian","staff","response","admin"):
                 role.return_value=(kind,False)
-                with self.assertRaises(HTTPException):
-                    authorized_call_role(cur,"school","identity")
-            role.return_value=("admin",False)
-            self.assertEqual(authorized_call_role(cur,"school","identity"),("admin",False))
+                self.assertEqual(authorized_call_role(cur,"school","identity"),(kind,False))
+            role.side_effect=HTTPException(403)
+            with self.assertRaises(HTTPException):
+                authorized_call_role(cur,"school","revoked")
 
     def test_inactive_school_cannot_enable_calling(self):
         from trust_voice_school_call_invites import authorized_call_role
