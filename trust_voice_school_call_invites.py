@@ -336,6 +336,9 @@ def incoming_calls(school: str, identity: str = Depends(actor)):
                         continue
                     raise
                 invitations.append(public(row))
+                if test_call_school(school):
+                    import logging
+                    logging.getLogger(__name__).info("safety_call_trace call_id=%s stage=recipient_poll_returned", str(row['id']))
     return JSONResponse(jsonable_encoder({"ok": True, "invitations": invitations}),
                         headers={"Cache-Control": "no-store"})
 
