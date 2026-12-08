@@ -8,6 +8,7 @@ from trust_voice_school_call_invites import direct_call_readiness
 class DirectDashboardReadiness(unittest.TestCase):
     def setUp(self):
         self.cur=Mock()
+        self.cur.fetchone.return_value={"registry":"verifyd_school_call_devices"}
         @contextmanager
         def db():
             yield Mock(cursor=Mock(return_value=self.cur))
@@ -42,3 +43,11 @@ class DirectDashboardReadiness(unittest.TestCase):
         with self.assertRaises(HTTPException):
             direct_call_readiness("school","principal")
         self.cur.execute.assert_not_called()
+
+    def test_missing_registration_table_does_not_create_schema(self):
+        self.cur.fetchone.return_value={"registry":None}
+        self.cur.fetchall.return_value=[{"identity_id":"a","kind":"staff","handle":"stafftest"}]
+        body=json.loads(direct_call_readiness("school","principal").body)
+        self.assertFalse(body["contacts"][0]["native_registered"])
+        self.assertEqual(self.cur.execute.call_count,2)
+        self.assertTrue(all("CREATE" not in args.args[0] for args in self.cur.execute.call_args_list))

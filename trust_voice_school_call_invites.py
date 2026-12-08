@@ -128,14 +128,14 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
     from fastapi.responses import JSONResponse
     from trust_voice_school_broadcasts import ROLE_SQL, POLICY_VERSION
     from trust_voice_group_video import _configured
-    from trust_voice_school_call_delivery import ensure_devices
     contacts = []
     with get_db() as conn:
         cur = conn.cursor()
         kind, _ = authorized_call_role(cur, school, caller)
         if kind not in {"admin", "response", "staff"}:
             fail(403, "school_staff_required")
-        ensure_devices(cur)
+        cur.execute("SELECT to_regclass('verifyd_school_call_devices') AS registry")
+        registry_exists = bool((cur.fetchone() or {}).get("registry"))
         cur.execute("SELECT q.identity_id,q.kind,i.handle FROM (" + ROLE_SQL + ") q "
                     "JOIN verifyd_identities i ON i.id=q.identity_id "
                     "WHERE q.identity_id<>%s AND q.kind IN ('admin','response','staff','guardian') "
@@ -150,11 +150,13 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
                 continue
             # Only return registration presence for a currently authorized adult
             # destination. Never return device tokens, emails or session references.
-            cur.execute("""SELECT DISTINCT d.transport FROM verifyd_school_call_devices d
-                JOIN verifyd_voice_sessions v ON v.identity_id=d.identity_id
-                    AND v.session_id=d.session_ref AND v.revoked_at IS NULL
-                WHERE d.school=%s AND d.identity_id=%s AND NOT d.student""", (school, peer))
-            transports = {r["transport"] for r in cur.fetchall()}
+            transports = set()
+            if registry_exists:
+                cur.execute("""SELECT DISTINCT d.transport FROM verifyd_school_call_devices d
+                    JOIN verifyd_voice_sessions v ON v.identity_id=d.identity_id
+                        AND v.session_id=d.session_ref AND v.revoked_at IS NULL
+                    WHERE d.school=%s AND d.identity_id=%s AND NOT d.student""", (school, peer))
+                transports = {r["transport"] for r in cur.fetchall()}
             fcm = bool(os.getenv("VERIFYD_SAFETY_FCM_PROJECT_ID"))
             apns = bool(os.getenv("VERIFYD_APNS_TEAM_ID") and os.getenv("VERIFYD_APNS_KEY_ID")
                         and os.getenv("VERIFYD_APNS_PRIVATE_KEY_FILE"))
