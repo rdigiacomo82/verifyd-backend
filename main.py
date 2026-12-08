@@ -402,9 +402,25 @@ async def lifespan(app: FastAPI):
                     log.warning("School broadcast delivery unavailable (%s)",type(_broadcast_exc).__name__)
             _broadcast_stop.wait(delay)
     _threading.Thread(target=_school_broadcast_scheduler,daemon=True,name="school-broadcast-delivery").start()
+    # Synthetic live media cleanup is independent of distress and broadcast delivery.
+    _test_media_stop=_threading.Event()
+    def _test_media_lifecycle():
+        while not _test_media_stop.is_set():
+            try:
+                from trust_voice_school_test_live_media import reconcile_once
+                # Cleanup continues after a feature-flag disable; do not create
+                # tables or touch LiveKit if this pilot has never been enabled.
+                result=run_coordinated("school-test-live-media",reconcile_once) or {}
+                if result.get("healthy") is False:
+                    log.warning("Test School live media cleanup pending")
+            except Exception as exc:
+                log.warning("Test School live media lifecycle unavailable (%s)",type(exc).__name__)
+            _test_media_stop.wait(5)
+    _threading.Thread(target=_test_media_lifecycle,daemon=True,name="school-test-live-media").start()
     try:
         yield
     finally:
+        _test_media_stop.set()
         _broadcast_stop.set()
 
 # Disable native OpenTelemetry logs: incompatible logger APIs can fail every ASGI request.
