@@ -310,6 +310,36 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
                             headers={"Cache-Control": "no-store"})
 
 
+@router.get("/schools/{school}/calls/incoming")
+def incoming_calls(school: str, identity: str = Depends(actor)):
+    """Read-only foreground browser discovery; not a push delivery receipt."""
+    from database import get_db
+    from fastapi.responses import JSONResponse
+    from fastapi.encoders import jsonable_encoder
+    invitations = []
+    with get_db() as conn:
+        cur = conn.cursor()
+        kind, _ = authorized_call_role(cur, school, identity)
+        if kind != "admin":
+            fail(403, "school_administrator_calling_required")
+        cur.execute("SELECT to_regclass('verifyd_school_call_invites') AS registry")
+        if (cur.fetchone() or {}).get("registry"):
+            cur.execute("""SELECT * FROM verifyd_school_call_invites
+                WHERE school_id=%s AND recipient=%s AND state='ringing'
+                AND response_room_id IS NULL AND expires_at>clock_timestamp()
+                ORDER BY expires_at ASC LIMIT 20""", (school, identity))
+            for row in cur.fetchall():
+                try:
+                    check_participants(cur, school, row["caller"], identity, None)
+                except HTTPException as exc:
+                    if exc.status_code == 403:
+                        continue
+                    raise
+                invitations.append(public(row))
+    return JSONResponse(jsonable_encoder({"ok": True, "invitations": invitations}),
+                        headers={"Cache-Control": "no-store"})
+
+
 @router.get("/schools/{school}/calls/{call_id}")
 def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
     from database import get_db
