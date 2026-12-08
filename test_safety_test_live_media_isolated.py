@@ -94,6 +94,61 @@ class PilotPolicy(unittest.TestCase):
         self.assertEqual(exc.exception.status_code,404)
         self.assertIn("s.expires_at>clock_timestamp()",cur.execute.call_args.args[0])
 
+    def test_worker_health_required(self):
+        cur=MagicMock()
+        cur.fetchone.return_value={"healthy":False}
+        with self.assertRaises(HTTPException) as exc:
+            pilot.require_worker(cur)
+        self.assertEqual(exc.exception.status_code,503)
+        cur.fetchone.return_value={"healthy":True}
+        pilot.require_worker(cur)
+
+    def test_revoked_persistent_session_cannot_receive_grant(self):
+        cur=MagicMock()
+        cur.fetchone.return_value=None
+        with self.assertRaises(HTTPException) as exc:
+            pilot.record_grant(cur,"synthetic-school","fake-room","synthetic-admin","revoked-session")
+        self.assertEqual(exc.exception.status_code,403)
+        self.assertEqual(cur.execute.call_count,1)
+
+    def test_expiry_and_disable_close_room(self):
+        row={"school_id":"synthetic-school","session_id":"fake-room","expired":True}
+        cur=MagicMock()
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"},clear=True):
+            self.assertTrue(pilot.invalid_room(cur,row))
+        row["expired"]=False
+        with patch.dict(os.environ,{},clear=True):
+            self.assertTrue(pilot.invalid_room(cur,row))
+        cur.execute.assert_not_called()
+
+    def test_revoked_role_closes_room(self):
+        row={"school_id":"synthetic-school","session_id":"fake-room","expired":False,
+             "mode":"response_room","creator_id":"synthetic-admin"}
+        cur=MagicMock()
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"},clear=True):
+            with patch.object(pilot,"authorize",side_effect=HTTPException(403)):
+                self.assertTrue(pilot.invalid_room(cur,row))
+
+    def test_announcement_creator_must_remain_principal(self):
+        row={"school_id":"synthetic-school","session_id":"fake-room","expired":False,
+             "mode":"announcement","creator_id":"synthetic-admin"}
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"},clear=True):
+            with patch.object(pilot,"authorize",return_value=False):
+                self.assertTrue(pilot.invalid_room(MagicMock(),row))
+
+    def test_revoked_grant_closes_room(self):
+        row={"school_id":"synthetic-school","session_id":"fake-room","expired":False,
+             "mode":"response_room","creator_id":"synthetic-admin"}
+        cur=MagicMock()
+        cur.fetchall.return_value=[{"identity_id":"synthetic-admin"}]
+        cur.fetchone.return_value={"revoked":True}
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"},clear=True):
+            with patch.object(pilot,"authorize",return_value=True):
+                self.assertTrue(pilot.invalid_room(cur,row))
+                self.assertIn("revoked_at IS NULL",cur.execute.call_args.args[0])
+                cur.fetchone.return_value=None
+                self.assertFalse(pilot.invalid_room(cur,row))
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
