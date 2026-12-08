@@ -9,7 +9,7 @@ from datetime import timedelta
 from hashlib import sha256
 from typing import Literal, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Header
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field, model_validator
@@ -21,6 +21,9 @@ from trust_voice_school_broadcasts import ROLE_SQL, POLICY_VERSION
 router = APIRouter()
 MODES = {"announcement", "response_room"}
 SESSION_MINUTES = 15
+WORKER_MAX_AGE_SECONDS = 15
+GRANT_TTL_SECONDS = 30
+CLEANUP_REPLAY_WINDOW_SECONDS = 60
 
 
 class PilotRequest(BaseModel, extra="forbid"):
@@ -68,6 +71,126 @@ def ensure(cur):
       school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
       acknowledged_at TIMESTAMPTZ, PRIMARY KEY(session_id,identity_id),
       FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
+    cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS cleanup_verified_at TIMESTAMPTZ""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media_grants (
+      school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
+      session_ref TEXT NOT NULL, PRIMARY KEY(session_id,identity_id,session_ref),
+      FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media_worker (
+      singleton BOOLEAN PRIMARY KEY CHECK(singleton), healthy_at TIMESTAMPTZ NOT NULL)""")
+
+
+def worker_ready(cur):
+    cur.execute("""SELECT healthy_at>clock_timestamp()-(%s*interval '1 second') AS healthy
+      FROM verifyd_safety_test_live_media_worker WHERE singleton""",(WORKER_MAX_AGE_SECONDS,))
+    return bool((cur.fetchone() or {}).get("healthy"))
+
+
+def require_worker(cur):
+    if not worker_ready(cur):
+        fail(503, "media_lifecycle_worker_unavailable")
+
+
+def session_ref(authorization, identity):
+    from trust_voice_native_calls import _auth
+    user, payload = _auth(authorization, require_pilot=False)
+    if str(user.get("id")) != identity or payload.get("purpose") != "trust_voice_session":
+        fail(403,"persistent_school_session_required")
+    return str(payload["session_id"])
+
+
+def record_grant(cur, school, sid, identity, ref):
+    cur.execute("""SELECT 1 FROM verifyd_voice_sessions WHERE session_id=%s
+      AND identity_id=%s AND revoked_at IS NULL""",(ref,identity))
+    if not cur.fetchone():
+        fail(403,"persistent_school_session_required")
+    cur.execute("""INSERT INTO verifyd_safety_test_live_media_grants
+      (school_id,session_id,identity_id,session_ref) VALUES (%s,%s,%s,%s)
+      ON CONFLICT DO NOTHING""",(school,str(sid),identity,ref))
+
+
+def invalid_room(cur, row):
+    if not pilot_enabled(row["school_id"]) or row["expired"]:
+        return True
+    school, sid = row["school_id"], str(row["session_id"])
+    try:
+        creator_principal = authorize(cur, school, row["creator_id"])
+        if row["mode"] == "announcement" and not creator_principal:
+            return True
+        cur.execute("""SELECT identity_id FROM verifyd_safety_test_live_media_members
+          WHERE school_id=%s AND session_id=%s""",(school,sid))
+        members=cur.fetchall()
+        for member in members:
+            authorize(cur,school,member["identity_id"])
+    except HTTPException as exc:
+        if exc.status_code in (401,403,404):
+            return True
+        raise
+    cur.execute("""SELECT 1 FROM verifyd_safety_test_live_media_grants g
+      WHERE g.school_id=%s AND g.session_id=%s AND NOT EXISTS (
+        SELECT 1 FROM verifyd_voice_sessions v WHERE v.session_id=g.session_ref
+          AND v.identity_id=g.identity_id AND v.revoked_at IS NULL) LIMIT 1""",(school,sid))
+    return bool(cur.fetchone())
+
+
+async def delete_and_verify(room):
+    """Do not use the existing quiet-delete helper: provider errors must be visible."""
+    from livekit import api
+    from trust_voice_group_video import _livekit_api_url, _livekit_key, _livekit_secret
+    async with api.LiveKitAPI(_livekit_api_url(),api_key=_livekit_key(),api_secret=_livekit_secret()) as client:
+        response=await client.room.list_rooms(api.ListRoomsRequest(names=[room]))
+        if any(r.name==room for r in response.rooms):
+            await client.room.delete_room(api.DeleteRoomRequest(room=room))
+        response=await client.room.list_rooms(api.ListRoomsRequest(names=[room]))
+        return not any(r.name==room for r in response.rooms)
+
+
+def reconcile_once():
+    """Bounded worker; caller serializes ticks across web instances.
+
+    End the entire synthetic room on any member/session revocation, and
+    retry deletion throughout the unexpired token replay window.
+    """
+    import asyncio
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('verifyd_safety_test_live_media') AS registry")
+        registry=bool((cur.fetchone() or {}).get("registry"))
+        if not registry and os.getenv("VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED")!="1":
+            return {"closed":0,"pending":0}
+        ensure(cur)
+        cur.execute("""SELECT *,expires_at<=clock_timestamp() AS expired
+          FROM verifyd_safety_test_live_media WHERE closed_at IS NULL
+          ORDER BY expires_at LIMIT 20 FOR UPDATE""")
+        for row in cur.fetchall():
+            if invalid_room(cur,row):
+                cur.execute("""UPDATE verifyd_safety_test_live_media SET closed_at=clock_timestamp()
+                  WHERE session_id=%s AND closed_at IS NULL""",(str(row["session_id"]),))
+        cur.execute("""SELECT school_id,session_id,closed_at,
+          closed_at<=clock_timestamp()-(%s*interval '1 second') AS replay_elapsed
+          FROM verifyd_safety_test_live_media WHERE closed_at IS NOT NULL
+          AND cleanup_verified_at IS NULL ORDER BY closed_at LIMIT 20""",(CLEANUP_REPLAY_WINDOW_SECONDS,))
+        pending=cur.fetchall()
+    failed=False
+    for row in pending:
+        try:
+            absent=asyncio.run(asyncio.wait_for(delete_and_verify(room_name(row["school_id"],row["session_id"])),timeout=8))
+        except Exception:
+            absent=False
+        if not absent:
+            failed=True
+        elif row["replay_elapsed"]:
+            with get_db() as conn:
+                conn.cursor().execute("""UPDATE verifyd_safety_test_live_media SET cleanup_verified_at=clock_timestamp()
+                  WHERE session_id=%s AND closed_at IS NOT NULL""",(str(row["session_id"]),))
+    with get_db() as conn:
+        cur=conn.cursor()
+        if failed:
+            cur.execute("DELETE FROM verifyd_safety_test_live_media_worker WHERE singleton")
+        else:
+            cur.execute("""INSERT INTO verifyd_safety_test_live_media_worker(singleton,healthy_at)
+              VALUES(TRUE,clock_timestamp()) ON CONFLICT(singleton) DO UPDATE SET healthy_at=EXCLUDED.healthy_at""")
+    return {"pending":len(pending),"healthy":not failed}
 
 
 def room_name(school, session_id):
@@ -117,6 +240,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
         cur = conn.cursor()
         principal = authorize(cur, school, identity)
         ensure(cur)
+        lifecycle_ready=worker_ready(cur)
         cur.execute("""SELECT s.* FROM verifyd_safety_test_live_media s
           JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
           WHERE s.school_id=%s AND m.identity_id=%s AND s.closed_at IS NULL
@@ -132,8 +256,8 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
                     continue
                 raise
             sessions.append(public(row,identity))
-    return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured()),
-        "can_announce":principal,"can_start_room":True,"sessions":sessions,
+    return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
+        "can_announce":principal and lifecycle_ready,"can_start_room":lifecycle_ready,"sessions":sessions,
         "native_delivery_verified":False,"revocation_verified":False})
 
 
@@ -141,6 +265,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
 def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = Header(None)):
     from trust_voice_group_video import _configured
     identity = prepare(school, authorization)
+    ref=session_ref(authorization,identity)
     with get_db() as conn:
         cur = conn.cursor()
         principal = authorize(cur,school,identity)
@@ -149,6 +274,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         if not _configured():
             fail(503,"school_call_media_unavailable")
         ensure(cur)
+        require_worker(cur)
         cur.execute("""SELECT * FROM verifyd_safety_test_live_media
             WHERE school_id=%s AND creator_id=%s AND client_id=%s""",
             (school,identity,str(body.client_id)))
@@ -176,6 +302,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         for member in sorted(recipients):
             cur.execute("""INSERT INTO verifyd_safety_test_live_media_members
                 (school_id,session_id,identity_id) VALUES (%s,%s,%s)""",(school,sid,member))
+        record_grant(cur,school,sid,identity,ref)
     return json_response({"ok":True,"session":public(row,identity),"created":True})
 
 
@@ -198,11 +325,14 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
     from livekit import api
     from trust_voice_group_video import _configured, _livekit_url, _livekit_key, _livekit_secret
     identity=prepare(school,authorization)
+    ref=session_ref(authorization,identity)
     with get_db() as conn:
         cur=conn.cursor()
         authorize(cur,school,identity)
         ensure(cur)
+        require_worker(cur)
         row=member_session(cur,school,sid,identity)
+        record_grant(cur,school,sid,identity,ref)
         if not _configured():
             fail(503,"school_call_media_unavailable")
         room=room_name(school,sid)
@@ -210,7 +340,7 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
         grant=api.VideoGrants(room_join=True,room=room,**rights)
         participant=sha256((room+"/"+identity).encode()).hexdigest()
         token=(api.AccessToken(_livekit_key(),_livekit_secret()).with_identity(participant)
-            .with_grants(grant).with_ttl(timedelta(seconds=30)).to_jwt())
+            .with_grants(grant).with_ttl(timedelta(seconds=GRANT_TTL_SECONDS)).to_jwt())
     return json_response({"ok":True,"server_url":_livekit_url(),"participant_token":token,
                           "permissions":rights,"expires_at":row["expires_at"]})
 
