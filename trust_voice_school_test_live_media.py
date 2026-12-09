@@ -5,7 +5,7 @@ Do not enable before isolated media, revocation, and device delivery tests.
 """
 import os
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import Literal, Optional
 
@@ -19,7 +19,7 @@ from trust_voice_school_call_invites import actor, authorized_call_role, fail, t
 from trust_voice_school_broadcasts import ROLE_SQL, POLICY_VERSION
 
 router = APIRouter()
-MODES = {"announcement", "response_room", "radio", "intercom"}
+MODES = {"announcement", "response_room", "radio", "intercom", "trip"}
 SESSION_MINUTES = 15
 WORKER_MAX_AGE_SECONDS = 15
 GRANT_TTL_SECONDS = 30
@@ -27,7 +27,7 @@ CLEANUP_REPLAY_WINDOW_SECONDS = 60
 
 
 class PilotRequest(BaseModel, extra="forbid"):
-    mode: Literal["announcement", "response_room", "radio", "intercom"]
+    mode: Literal["announcement", "response_room", "radio", "intercom", "trip"]
     client_id: uuid.UUID
     written_instruction: str = Field(default="", max_length=1500)
     endpoint_label: str = Field(default="", max_length=100)
@@ -42,7 +42,7 @@ class PilotRequest(BaseModel, extra="forbid"):
 
 
 def mode_enabled(mode):
-    return mode in {"announcement","response_room"} or (mode in {"radio","intercom"} and os.getenv("VERIFYD_SAFETY_TEST_"+mode.upper()+"_ENABLED")=="1")
+    return mode in {"announcement","response_room"} or (mode in {"radio","intercom","trip"} and os.getenv("VERIFYD_SAFETY_TEST_"+mode.upper()+"_ENABLED")=="1")
 
 
 def pilot_enabled(school):
@@ -71,7 +71,7 @@ def ensure(cur):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_safety_test_live_media_v1'))")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media (
       school_id TEXT NOT NULL, session_id UUID PRIMARY KEY, creator_id TEXT NOT NULL,
-      client_id UUID NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('announcement','response_room','radio','intercom')),
+      client_id UUID NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('announcement','response_room','radio','intercom','trip')),
       written_instruction TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
       closed_at TIMESTAMPTZ, UNIQUE(school_id,creator_id,client_id), UNIQUE(school_id,session_id))""")
     cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS endpoint_label TEXT NOT NULL DEFAULT ''""")
@@ -80,12 +80,17 @@ def ensure(cur):
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_id UUID")
     cur.execute("""SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='verifyd_safety_test_live_media'::regclass AND conname='verifyd_safety_test_live_media_mode_check'""")
     constraint=cur.fetchone()
-    if constraint and "radio" not in constraint["definition"]:
+    if constraint and "trip" not in constraint["definition"]:
         cur.execute("ALTER TABLE verifyd_safety_test_live_media DROP CONSTRAINT verifyd_safety_test_live_media_mode_check")
-        cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD CONSTRAINT verifyd_safety_test_live_media_mode_check CHECK(mode IN ('announcement','response_room','radio','intercom'))")
+        cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD CONSTRAINT verifyd_safety_test_live_media_mode_check CHECK(mode IN ('announcement','response_room','radio','intercom','trip'))")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media_members (
       school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
       acknowledged_at TIMESTAMPTZ, PRIMARY KEY(session_id,identity_id),
+      FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_trip_attendance (
+      school_id TEXT NOT NULL, session_id UUID NOT NULL, student_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'unconfirmed' CHECK(status IN ('unconfirmed','present','needs_followup')),
+      updated_by TEXT, updated_at TIMESTAMPTZ, PRIMARY KEY(session_id,student_id),
       FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
     cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS cleanup_verified_at TIMESTAMPTZ""")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media_grants (
@@ -140,6 +145,12 @@ def invalid_room(cur, row):
         members=cur.fetchall()
         for member in members:
             authorize(cur,school,member["identity_id"])
+        if row["mode"]=="trip":
+            ids={m["identity_id"] for m in members}
+            staff,students,deadline=trip_roster(cur,school,row["creator_id"],ids)
+            cur.execute("SELECT student_id FROM verifyd_safety_test_trip_attendance WHERE school_id=%s AND session_id=%s",(school,sid))
+            if staff!=ids or students!={m["student_id"] for m in cur.fetchall()} or row["expires_at"]>deadline:
+                return True
         if row["mode"] in {"intercom","radio"}:
             ids={m["identity_id"] for m in members}
             expected=(intercom_recipients(cur,school,row["creator_id"],row["endpoint_label"],ids)
@@ -226,7 +237,7 @@ def permissions(mode, creator):
         fail(403, "unknown_mode")
     # Announcement recipients cannot publish microphone, camera, or data.
     sources = ["microphone"] if mode == "announcement" and creator else (
-        ["microphone", "camera"] if mode == "response_room" else ["microphone"] if mode == "intercom" else [])
+        ["microphone", "camera"] if mode == "response_room" else ["microphone"] if mode in {"intercom","trip"} else [])
     return {"can_subscribe": True, "can_publish": bool(sources),
             "can_publish_data": False, "can_publish_sources": sources}
 
@@ -235,11 +246,11 @@ def public(row, identity):
     return {"session_id": str(row["session_id"]), "mode": row["mode"],
             "written_instruction": row["written_instruction"], "expires_at": row["expires_at"],
             "closed_at": row["closed_at"], "is_creator": row["creator_id"] == identity,
-            "test_only": True, "endpoint_label":row.get("endpoint_label",""), "floor_held":bool(row.get("floor_owner")), "floor_is_mine":row.get("floor_owner")==identity}
+            "test_only": True, "endpoint_label":row.get("endpoint_label",""), "floor_held":bool(row.get("floor_owner")), "floor_is_mine":row.get("floor_owner")==identity, "trip_membership_accepted":bool(row.get("acknowledged_at"))}
 
 
 def member_session(cur, school, sid, identity):
-    cur.execute("""SELECT s.* FROM verifyd_safety_test_live_media s
+    cur.execute("""SELECT s.*,m.acknowledged_at FROM verifyd_safety_test_live_media s
         JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
         WHERE s.school_id=%s AND s.session_id=%s AND m.identity_id=%s
         AND s.closed_at IS NULL AND s.expires_at>clock_timestamp() FOR SHARE OF s""",
@@ -267,7 +278,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
         principal = authorize(cur, school, identity)
         ensure(cur)
         lifecycle_ready=worker_ready(cur)
-        cur.execute("""SELECT s.* FROM verifyd_safety_test_live_media s
+        cur.execute("""SELECT s.*,m.acknowledged_at FROM verifyd_safety_test_live_media s
           JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
           WHERE s.school_id=%s AND m.identity_id=%s AND s.closed_at IS NULL
           AND s.expires_at>clock_timestamp() ORDER BY s.expires_at LIMIT 10""",(school,identity))
@@ -287,6 +298,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
         "can_announce":principal and lifecycle_ready,"can_start_room":lifecycle_ready,"sessions":sessions,
         "can_start_radio":lifecycle_ready and mode_enabled("radio"),"can_start_intercom":lifecycle_ready and mode_enabled("intercom"),
+        "can_start_trip":lifecycle_ready and mode_enabled("trip"),
         "native_delivery_verified":False,"revocation_verified":False})
 
 
@@ -300,7 +312,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
     with get_db() as conn:
         cur = conn.cursor()
         principal = authorize(cur,school,identity)
-        if body.mode == "announcement" and not principal:
+        if body.mode in {"announcement","trip"} and not principal:
             fail(403,"principal_required")
         if not _configured():
             fail(503,"school_call_media_unavailable")
@@ -321,6 +333,10 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         cur.execute("SELECT identity_id FROM ("+ROLE_SQL+") q WHERE q.kind='admin'",
                     (POLICY_VERSION,POLICY_VERSION,school))
         recipients={str(r["identity_id"]) for r in cur.fetchall()}
+        students=set()
+        deadline=None
+        if body.mode=="trip":
+            recipients,students,deadline=trip_roster(cur,school,identity,recipients)
         if body.mode=="intercom":
             recipients=intercom_recipients(cur,school,identity,body.endpoint_label,recipients)
         elif body.mode=="radio":
@@ -330,13 +346,21 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         sid=str(uuid.uuid4())
         cur.execute("""INSERT INTO verifyd_safety_test_live_media
             (school_id,session_id,creator_id,client_id,mode,written_instruction,expires_at,endpoint_label)
-            VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()+%s,%s) RETURNING *""",
+            VALUES (%s,%s,%s,%s,%s,%s,LEAST(clock_timestamp()+%s,COALESCE(%s,clock_timestamp()+interval '15 minutes')),%s) RETURNING *""",
             (school,sid,identity,str(body.client_id),body.mode,body.written_instruction,
-             timedelta(minutes=SESSION_MINUTES),body.endpoint_label))
+             timedelta(minutes=SESSION_MINUTES),deadline,body.endpoint_label))
         row=cur.fetchone()
         for member in sorted(recipients):
             cur.execute("""INSERT INTO verifyd_safety_test_live_media_members
                 (school_id,session_id,identity_id) VALUES (%s,%s,%s)""",(school,sid,member))
+        if body.mode=="trip":
+            cur.execute("""UPDATE verifyd_safety_test_live_media_members SET acknowledged_at=clock_timestamp()
+              WHERE school_id=%s AND session_id=%s AND identity_id=%s""",(school,sid,identity))
+            for student in sorted(students):
+                cur.execute("""INSERT INTO verifyd_safety_test_trip_attendance(school_id,session_id,student_id)
+                  VALUES (%s,%s,%s)""",(school,sid,student))
+            row=dict(row)
+            row["acknowledged_at"]=True
         record_grant(cur,school,sid,identity,ref)
     return json_response({"ok":True,"session":public(row,identity),"created":True})
 
@@ -367,6 +391,8 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
         ensure(cur)
         require_worker(cur)
         row=member_session(cur,school,sid,identity)
+        if row["mode"]=="trip" and not row.get("acknowledged_at"):
+            fail(403,"trip_membership_acceptance_required")
         record_grant(cur,school,sid,identity,ref)
         if not _configured():
             fail(503,"school_call_media_unavailable")
@@ -512,3 +538,80 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],bod
     if failed:
         fail(503,"radio_floor_failed_room_closed")
     return json_response({"ok":True,"granted":action=="acquire","lease_id":lease})
+
+
+def trip_roster(cur,school,identity,admins):
+    """Only current test-school administrators and approved student records.
+    The student snapshot is for attendance; it never grants room membership.
+    """
+    cur.execute("SELECT to_regclass('verifyd_safety_comms_setup') AS registry")
+    if not (cur.fetchone() or {}).get("registry"):
+        fail(409,"trip_setup_required")
+    cur.execute("""SELECT settings FROM verifyd_safety_comms_setup
+      WHERE school_id=%s AND channel='school' AND tool='trip'""",(school,))
+    settings=(cur.fetchone() or {}).get("settings") or {}
+    try:
+        start=datetime.fromisoformat(settings["departure"])
+        end=datetime.fromisoformat(settings["return_at"])
+        if start.tzinfo is None or end.tzinfo is None:
+            raise ValueError()
+    except (KeyError,TypeError,ValueError):
+        fail(409,"trip_schedule_required")
+    cur.execute("SELECT clock_timestamp() AS now")
+    now=cur.fetchone()["now"]
+    if not settings.get("name","").strip() or not start<=now<end:
+        fail(409,"trip_not_in_scheduled_window")
+    staff=set(settings.get("staff_ids",[]))
+    students=set(settings.get("student_ids",[]))
+    if not staff or not staff.issubset(admins) or identity not in admins or not students or len(students)>250:
+        fail(409,"trip_authorized_roster_required")
+    cur.execute("SELECT identity_id FROM ("+ROLE_SQL+") q WHERE q.kind='student'",
+                (POLICY_VERSION,POLICY_VERSION,school))
+    approved={str(r["identity_id"]) for r in cur.fetchall()}
+    if not students.issubset(approved):
+        fail(409,"trip_student_roster_changed")
+    return staff|{identity},students,end
+
+
+class AttendanceUpdate(BaseModel, extra="forbid"):
+    status: Literal["present","needs_followup","unconfirmed"]
+
+
+def attendance_scope(cur,school,sid,identity):
+    authorize(cur,school,identity)
+    ensure(cur)
+    require_worker(cur)
+    row=member_session(cur,school,sid,identity)
+    if row["mode"]!="trip" or not row.get("acknowledged_at"):
+        fail(403,"accepted_trip_membership_required")
+    # Revalidate current scope before reading or writing an attendance row.
+    if invalid_room(cur,{**row,"expired":False}):
+        fail(409,"trip_scope_changed")
+
+
+@router.get("/schools/{school}/test-live-media/sessions/{sid}/attendance")
+def trip_attendance(school:str,sid:uuid.UUID,authorization:Optional[str]=Header(None)):
+    identity=prepare(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        attendance_scope(cur,school,sid,identity)
+        cur.execute("""SELECT a.student_id,i.handle,a.status,a.updated_at
+          FROM verifyd_safety_test_trip_attendance a JOIN verifyd_identities i ON i.id=a.student_id
+          WHERE a.school_id=%s AND a.session_id=%s ORDER BY i.handle""",(school,str(sid)))
+        rows=[dict(r) for r in cur.fetchall()]
+    return json_response({"ok":True,"attendance":rows,"test_only":True})
+
+
+@router.put("/schools/{school}/test-live-media/sessions/{sid}/attendance/{student_id}")
+def update_trip_attendance(school:str,sid:uuid.UUID,student_id:str,body:AttendanceUpdate,authorization:Optional[str]=Header(None)):
+    identity=prepare(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        attendance_scope(cur,school,sid,identity)
+        cur.execute("""UPDATE verifyd_safety_test_trip_attendance SET status=%s,
+          updated_by=%s,updated_at=clock_timestamp() WHERE school_id=%s AND session_id=%s AND student_id=%s
+          RETURNING student_id,status,updated_at""",(body.status,identity,school,str(sid),student_id))
+        row=cur.fetchone()
+        if not row:
+            fail(404,"trip_student_not_found")
+    return json_response({"ok":True,"attendance":dict(row),"emergency_status_changed":False})
