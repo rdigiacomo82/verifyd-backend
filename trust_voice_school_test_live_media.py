@@ -23,6 +23,7 @@ MODES = {"announcement", "response_room", "radio", "intercom", "trip"}
 SESSION_MINUTES = 15
 WORKER_MAX_AGE_SECONDS = 15
 GRANT_TTL_SECONDS = 30
+RADIO_LEASE_SECONDS = 15
 CLEANUP_REPLAY_WINDOW_SECONDS = 60
 
 
@@ -78,6 +79,8 @@ def ensure(cur):
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_owner TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_expires_at TIMESTAMPTZ")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_id UUID")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_session_ref TEXT")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_ready BOOLEAN NOT NULL DEFAULT FALSE")
     cur.execute("""SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='verifyd_safety_test_live_media'::regclass AND conname='verifyd_safety_test_live_media_mode_check'""")
     constraint=cur.fetchone()
     if constraint and "trip" not in constraint["definition"]:
@@ -246,7 +249,7 @@ def public(row, identity):
     return {"session_id": str(row["session_id"]), "mode": row["mode"],
             "written_instruction": row["written_instruction"], "expires_at": row["expires_at"],
             "closed_at": row["closed_at"], "is_creator": row["creator_id"] == identity,
-            "test_only": True, "endpoint_label":row.get("endpoint_label",""), "floor_held":bool(row.get("floor_owner")), "floor_is_mine":row.get("floor_owner")==identity, "trip_membership_accepted":bool(row.get("acknowledged_at"))}
+            "test_only": True, "endpoint_label":row.get("endpoint_label",""), "floor_held":bool(row.get("floor_owner")), "floor_is_mine":row.get("floor_owner")==identity, "floor_speaker":row.get("floor_speaker") if row.get("floor_owner") else None, "trip_membership_accepted":bool(row.get("acknowledged_at"))}
 
 
 def member_session(cur, school, sid, identity):
@@ -282,7 +285,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
         principal = authorize(cur, school, identity)
         ensure(cur)
         lifecycle_ready=worker_ready(cur)
-        cur.execute("""SELECT s.*,m.acknowledged_at FROM verifyd_safety_test_live_media s
+        cur.execute("""SELECT s.*,m.acknowledged_at,(SELECT i.handle FROM verifyd_identities i WHERE i.id=s.floor_owner) AS floor_speaker FROM verifyd_safety_test_live_media s
           JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
           WHERE s.school_id=%s AND m.identity_id=%s AND s.closed_at IS NULL
           AND s.expires_at>clock_timestamp() ORDER BY s.expires_at LIMIT 10""",(school,identity))
@@ -301,7 +304,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
             sessions.append(public(row,identity))
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
         "can_announce":principal and lifecycle_ready,"can_start_room":lifecycle_ready,"sessions":sessions,
-        "can_start_radio":lifecycle_ready and mode_enabled("radio"),"can_start_intercom":lifecycle_ready and mode_enabled("intercom"),
+        "can_start_radio":lifecycle_ready and mode_enabled("radio"),"radio_floor_renewal":True,"can_start_intercom":lifecycle_ready and mode_enabled("intercom"),
         "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),
         "native_delivery_verified":False,"revocation_verified":False})
 
@@ -493,7 +496,7 @@ class FloorRequest(BaseModel, extra="forbid"):
 
 
 @router.post("/schools/{school}/test-live-media/sessions/{sid}/floor/{action}")
-def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],body:FloorRequest,authorization:Optional[str]=Header(None)):
+def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","renew","release"],body:FloorRequest,authorization:Optional[str]=Header(None)):
     import asyncio
     identity=prepare(school,authorization)
     ref=session_ref(authorization,identity)
@@ -509,7 +512,7 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],bod
         return row
     # Persist a bounded reservation before any provider side effect. If the
     # process dies mid-promotion, the worker still finds the lease and closes
-    # the room. Never renew a previously granted lease.
+    # the room. Renew only an already verified, unexpired lease.
     if action=="acquire":
         with get_db() as conn:
             cur=conn.cursor()
@@ -517,17 +520,24 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],bod
             if row.get("floor_owner"):
                 fail(409,"radio_floor_busy")
             cur.execute("""UPDATE verifyd_safety_test_live_media SET floor_owner=%s,
-              floor_id=%s,floor_expires_at=clock_timestamp()+interval '15 seconds'
-              WHERE session_id=%s""",(identity,lease,str(sid)))
+              floor_id=%s,floor_session_ref=%s,floor_ready=FALSE,
+              floor_expires_at=clock_timestamp()+(%s*interval '1 second')
+              WHERE session_id=%s""",(identity,lease,ref,RADIO_LEASE_SECONDS,str(sid)))
     failed=False
     with get_db() as conn:
         cur=conn.cursor()
         row=checked(cur)
-        if row.get("floor_owner")!=identity or str(row.get("floor_id"))!=lease:
+        if row.get("floor_owner")!=identity or str(row.get("floor_id"))!=lease or row.get("floor_session_ref")!=ref:
             fail(409,"radio_lease_changed")
         cur.execute("""SELECT floor_expires_at>clock_timestamp() AS fresh
           FROM verifyd_safety_test_live_media WHERE session_id=%s""",(str(sid),))
         fresh=bool(cur.fetchone()["fresh"])
+        if action=="renew":
+            if not fresh or not row.get("floor_ready"):
+                fail(409,"radio_lease_expired_or_not_ready")
+            cur.execute("""UPDATE verifyd_safety_test_live_media SET floor_expires_at=LEAST(expires_at,
+                clock_timestamp()+(%s*interval '1 second')) WHERE session_id=%s""",(RADIO_LEASE_SECONDS,str(sid)))
+            return json_response({"ok":True,"granted":True,"lease_id":lease,"lease_seconds":RADIO_LEASE_SECONDS})
         room=room_name(school,sid)
         target=sha256((room+"/"+identity).encode()).hexdigest() if action=="acquire" else None
         try:
@@ -538,10 +548,13 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],bod
             cur.execute("UPDATE verifyd_safety_test_live_media SET closed_at=clock_timestamp() WHERE session_id=%s",(str(sid),))
             failed=True
         elif action=="release":
-            cur.execute("UPDATE verifyd_safety_test_live_media SET floor_owner=NULL,floor_id=NULL,floor_expires_at=NULL WHERE session_id=%s",(str(sid),))
+            cur.execute("UPDATE verifyd_safety_test_live_media SET floor_owner=NULL,floor_id=NULL,floor_expires_at=NULL,floor_session_ref=NULL,floor_ready=FALSE WHERE session_id=%s",(str(sid),))
+        else:
+            cur.execute("""UPDATE verifyd_safety_test_live_media SET floor_ready=TRUE,
+              floor_expires_at=LEAST(expires_at,clock_timestamp()+(%s*interval '1 second')) WHERE session_id=%s""",(RADIO_LEASE_SECONDS,str(sid)))
     if failed:
         fail(503,"radio_floor_failed_room_closed")
-    return json_response({"ok":True,"granted":action=="acquire","lease_id":lease})
+    return json_response({"ok":True,"granted":action=="acquire","lease_id":lease,"lease_seconds":RADIO_LEASE_SECONDS if action=="acquire" else 0})
 
 
 def trip_roster(cur,school,identity,admins):
