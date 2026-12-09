@@ -152,6 +152,8 @@ def ensure(cur):
       written_instruction TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
       closed_at TIMESTAMPTZ, UNIQUE(school_id,creator_id,client_id), UNIQUE(school_id,session_id))""")
     cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS endpoint_label TEXT NOT NULL DEFAULT ''""")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_id TEXT")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_recipient_id TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_owner TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_expires_at TIMESTAMPTZ")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_id UUID")
@@ -226,17 +228,22 @@ def invalid_room(cur, row):
         cur.execute("""SELECT identity_id FROM verifyd_safety_test_live_media_members
           WHERE school_id=%s AND session_id=%s""",(school,sid))
         members=cur.fetchall()
-        for member in members:
-            kind,_=authorize_media_member(cur,school,member["identity_id"],row["mode"],allow_student=True)
-            if kind=="student" and not creator_principal:
+        if row.get("district_id"):
+            if row["mode"]!="intercom" or not creator_principal or not district_media_enabled() or {m["identity_id"] for m in members}!={row["creator_id"],row["district_recipient_id"]}:
                 return True
+            district_contact(cur,school,row["district_id"],row["district_recipient_id"])
+        else:
+            for member in members:
+                kind,_=authorize_media_member(cur,school,member["identity_id"],row["mode"],allow_student=True)
+                if kind=="student" and not creator_principal:
+                    return True
         if row["mode"]=="trip":
             ids={m["identity_id"] for m in members}
             staff,students,deadline=trip_roster(cur,school,row["creator_id"],ids)
             cur.execute("SELECT student_id FROM verifyd_safety_test_trip_attendance WHERE school_id=%s AND session_id=%s",(school,sid))
             if staff!=ids or students!={m["student_id"] for m in cur.fetchall()} or row["expires_at"]>deadline:
                 return True
-        if row["mode"] in {"intercom","radio"}:
+        if row["mode"] in {"intercom","radio"} and not row.get("district_id"):
             ids={m["identity_id"] for m in members}
             expected=(intercom_recipients(cur,school,row["creator_id"],row["endpoint_label"],intercom_targets(cur,school,row["endpoint_label"]))
                       if row["mode"]=="intercom" else radio_recipients(cur,school,row["creator_id"],ids))
@@ -362,7 +369,7 @@ def member_session(cur, school, sid, identity, *, student_device=False):
     row = cur.fetchone()
     if not row:
         fail(404, "active_pilot_session_required")
-    if not mode_enabled(row["mode"]):
+    if not mode_enabled(row["mode"]) or row.get("district_id"):
         fail(404,"not_found")
     # Creator revocation also stops issuing grants to every recipient.
     if student_device:
@@ -434,7 +441,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
         sessions = []
         from fastapi import HTTPException
         for row in rows:
-            if not mode_enabled(row["mode"]) or (not admin and row["mode"]!="intercom"):
+            if row.get("district_id") or not mode_enabled(row["mode"]) or (not admin and row["mode"]!="intercom"):
                 continue
             try:
                 authorize(cur,school,row["creator_id"])
@@ -736,7 +743,7 @@ def student_intercom_sessions(device:Optional[str]=Header(None,alias="X-VeriFYD-
         cur.execute("""SELECT s.*,m.acknowledged_at FROM verifyd_safety_test_live_media s
             JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
             WHERE s.school_id=%s AND m.identity_id=%s AND s.mode='intercom'
-            AND s.closed_at IS NULL AND s.expires_at>clock_timestamp() ORDER BY s.expires_at LIMIT 2""",(school,identity))
+            AND s.district_id IS NULL AND s.closed_at IS NULL AND s.expires_at>clock_timestamp() ORDER BY s.expires_at LIMIT 2""",(school,identity))
         sessions=[]
         for row in cur.fetchall():
             if not invalid_room(cur,{**row,"expired":False}):
@@ -765,6 +772,173 @@ def student_intercom_listen(sid:uuid.UUID,device:Optional[str]=Header(None,alias
         token=(api.AccessToken(_livekit_key(),_livekit_secret()).with_identity(participant)
                .with_grants(api.VideoGrants(room_join=True,room=room,**rights)).with_ttl(timedelta(seconds=GRANT_TTL_SECONDS)).to_jwt())
     return json_response({"ok":True,"server_url":_livekit_url(),"participant_token":token,"permissions":rights,"expires_at":row["expires_at"]})
+
+
+def district_media_enabled():
+    return mode_enabled("intercom") and os.getenv("VERIFYD_SAFETY_TEST_DISTRICT_MEDIA_ENABLED")=="1"
+
+
+def district_contact(cur,school,district_id,identity):
+    # Dashboard permission is necessary, but never sufficient for an audio
+    # connection. A named principal invite and explicit per-call answer follow.
+    if not district_media_enabled() or not pilot_enabled(school):
+        fail(404,"not_found")
+    from trust_voice_school_district_store import dashboard_schools
+    cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(school,))
+    row=cur.fetchone()
+    if not row or row["school_name"].strip().casefold()!="test school":
+        fail(403,"synthetic_school_required")
+    if school not in dashboard_schools(cur,district_id,identity):
+        fail(403,"verified_district_relationship_required")
+    cur.execute("""SELECT m.role,i.handle FROM verifyd_safety_district_members m
+        JOIN verifyd_identities i ON i.id=m.identity_id
+        WHERE m.district_id=%s AND m.identity_id=%s AND m.revoked_at IS NULL
+          AND m.verified_at IS NOT NULL AND m.verified_by IS NOT NULL
+          AND m.accepted_at IS NOT NULL AND i.email_verified AND i.status='active'""",(district_id,identity))
+    contact=cur.fetchone()
+    if not contact:
+        fail(403,"verified_district_contact_required")
+    return dict(contact)
+
+
+def district_media_actor(school,authorization):
+    if not district_media_enabled():
+        fail(404,"not_found")
+    identity=prepare(school,authorization)
+    return identity,session_ref(authorization,identity)
+
+
+def district_session(cur,school,sid,identity):
+    cur.execute("""SELECT s.*,m.acknowledged_at FROM verifyd_safety_test_live_media s
+        JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
+        WHERE s.school_id=%s AND s.session_id=%s AND m.identity_id=%s
+          AND s.district_id IS NOT NULL AND s.mode='intercom' AND s.closed_at IS NULL
+          AND s.expires_at>clock_timestamp() FOR SHARE OF s""",(school,str(sid),identity))
+    row=cur.fetchone()
+    if not row or identity not in {row["creator_id"],row["district_recipient_id"]}:
+        fail(404,"active_district_call_required")
+    if not authorize(cur,school,row["creator_id"]):
+        fail(403,"principal_required")
+    district_contact(cur,school,row["district_id"],row["district_recipient_id"])
+    if invalid_room(cur,{**row,"expired":False}):
+        fail(409,"district_media_scope_changed")
+    return row
+
+
+class DistrictCallRequest(BaseModel,extra="forbid"):
+    client_id:uuid.UUID
+    district_id:str=Field(min_length=1,max_length=128)
+    recipient_id:str=Field(min_length=1,max_length=128)
+
+
+def district_public(row,identity):
+    return {"session_id":str(row["session_id"]),"expires_at":row["expires_at"],
+            "is_creator":row["creator_id"]==identity,"answered":bool(row.get("recipient_answered_at",row.get("acknowledged_at"))),
+            "audio_only":True,"test_only":True}
+
+
+@router.get("/schools/{school}/district-intercom/sessions")
+def district_media_list(school:str,authorization:Optional[str]=Header(None)):
+    identity,_=district_media_actor(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor();ensure(cur);require_worker(cur)
+        cur.execute("""SELECT s.*,m.acknowledged_at,(SELECT a.acknowledged_at FROM verifyd_safety_test_live_media_members a WHERE a.school_id=s.school_id AND a.session_id=s.session_id AND a.identity_id=s.district_recipient_id) AS recipient_answered_at FROM verifyd_safety_test_live_media s
+          JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
+          WHERE s.school_id=%s AND m.identity_id=%s AND s.district_id IS NOT NULL
+            AND s.mode='intercom' AND s.closed_at IS NULL AND s.expires_at>clock_timestamp()
+          ORDER BY s.expires_at LIMIT 2""",(school,identity))
+        sessions=[]
+        for row in cur.fetchall():
+            if identity in {row["creator_id"],row["district_recipient_id"]} and not invalid_room(cur,{**row,"expired":False}):
+                sessions.append(district_public(row,identity))
+    return json_response({"ok":True,"sessions":sessions,"test_only":True})
+
+
+@router.post("/schools/{school}/district-intercom/sessions")
+def district_media_start(school:str,body:DistrictCallRequest,authorization:Optional[str]=Header(None)):
+    from trust_voice_group_video import _configured
+    identity,ref=district_media_actor(school,authorization)
+    if identity==body.recipient_id:
+        fail(403,"distinct_district_contact_required")
+    with get_db() as conn:
+        cur=conn.cursor();ensure(cur);require_worker(cur)
+        if not authorize(cur,school,identity):
+            fail(403,"principal_required")
+        district_contact(cur,school,body.district_id,body.recipient_id)
+        if not _configured():
+            fail(503,"school_call_media_unavailable")
+        cur.execute("""SELECT * FROM verifyd_safety_test_live_media
+            WHERE school_id=%s AND creator_id=%s AND client_id=%s""",(school,identity,str(body.client_id)))
+        existing=cur.fetchone()
+        if existing:
+            if existing.get("district_id")!=body.district_id or existing.get("district_recipient_id")!=body.recipient_id:
+                fail(409,"client_id_conflict")
+            return json_response({"ok":True,"session":district_public(existing,identity),"created":False})
+        cur.execute("""SELECT count(*) AS n FROM verifyd_safety_test_live_media
+            WHERE school_id=%s AND closed_at IS NULL AND expires_at>clock_timestamp()""",(school,))
+        if cur.fetchone()["n"]>=2:
+            fail(409,"pilot_session_limit")
+        sid=str(uuid.uuid4())
+        cur.execute("""INSERT INTO verifyd_safety_test_live_media(school_id,session_id,creator_id,client_id,mode,
+           written_instruction,expires_at,district_id,district_recipient_id)
+           VALUES(%s,%s,%s,%s,'intercom','',clock_timestamp()+interval '15 minutes',%s,%s) RETURNING *""",
+           (school,sid,identity,str(body.client_id),body.district_id,body.recipient_id))
+        row=cur.fetchone()
+        for participant in (identity,body.recipient_id):
+            cur.execute("""INSERT INTO verifyd_safety_test_live_media_members(school_id,session_id,identity_id)
+              VALUES(%s,%s,%s)""",(school,sid,participant))
+        record_grant(cur,school,sid,identity,ref)
+    return json_response({"ok":True,"session":district_public(row,identity),"created":True})
+
+
+@router.post("/schools/{school}/district-intercom/sessions/{sid}/answer")
+def district_media_answer(school:str,sid:uuid.UUID,authorization:Optional[str]=Header(None)):
+    identity,ref=district_media_actor(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor();ensure(cur);require_worker(cur)
+        row=district_session(cur,school,sid,identity)
+        if identity!=row["district_recipient_id"]:
+            fail(403,"district_recipient_required")
+        record_grant(cur,school,sid,identity,ref)
+        cur.execute("""UPDATE verifyd_safety_test_live_media_members SET acknowledged_at=COALESCE(acknowledged_at,clock_timestamp())
+            WHERE school_id=%s AND session_id=%s AND identity_id=%s""",(school,str(sid),identity))
+    return json_response({"ok":True,"answered":True})
+
+
+@router.post("/schools/{school}/district-intercom/sessions/{sid}/media/connection")
+def district_media_connect(school:str,sid:uuid.UUID,authorization:Optional[str]=Header(None)):
+    from livekit import api
+    from trust_voice_group_video import _configured,_livekit_url,_livekit_key,_livekit_secret
+    identity,ref=district_media_actor(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor();ensure(cur);require_worker(cur)
+        row=district_session(cur,school,sid,identity)
+        cur.execute("""SELECT acknowledged_at FROM verifyd_safety_test_live_media_members
+            WHERE school_id=%s AND session_id=%s AND identity_id=%s""",(school,str(sid),row["district_recipient_id"]))
+        answer=cur.fetchone()
+        if not answer or not answer["acknowledged_at"]:
+            fail(409,"district_answer_required")
+        record_grant(cur,school,sid,identity,ref)
+        if not _configured():
+            fail(503,"school_call_media_unavailable")
+        room=room_name(school,sid);rights=permissions("intercom",identity==row["creator_id"])
+        token=(api.AccessToken(_livekit_key(),_livekit_secret())
+               .with_identity(sha256((room+"/"+identity).encode()).hexdigest())
+               .with_grants(api.VideoGrants(room_join=True,room=room,**rights))
+               .with_ttl(timedelta(seconds=GRANT_TTL_SECONDS)).to_jwt())
+    return json_response({"ok":True,"server_url":_livekit_url(),"participant_token":token,"permissions":rights,"expires_at":row["expires_at"]})
+
+
+@router.post("/schools/{school}/district-intercom/sessions/{sid}/close")
+def district_media_close(school:str,sid:uuid.UUID,tasks:BackgroundTasks,authorization:Optional[str]=Header(None)):
+    from trust_voice_group_video import _delete_room_quietly
+    identity,_=district_media_actor(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor();ensure(cur)
+        district_session(cur,school,sid,identity)
+        cur.execute("UPDATE verifyd_safety_test_live_media SET closed_at=clock_timestamp() WHERE school_id=%s AND session_id=%s",(school,str(sid)))
+    tasks.add_task(_delete_room_quietly,room_name(school,sid))
+    return json_response({"ok":True,"closed":True,"emergency_status_changed":False})
 
 
 def trip_roster(cur,school,identity,admins):
@@ -877,7 +1051,7 @@ def district_readiness(school:str,authorization:Optional[str]=Header(None)):
                     AND i.email_verified ORDER BY i.handle LIMIT 100""",(link["district_id"],))
                 for candidate in cur.fetchall():
                     if school in dashboard_schools(cur,link["district_id"],candidate["identity_id"]):
-                        eligible.append({"role":candidate["role"],"handle":candidate["handle"]})
+                        eligible.append({"role":candidate["role"],"handle":candidate["handle"],"identity_id":candidate["identity_id"],"district_id":link["district_id"]})
     return json_response({"ok":True,"verified_school_link":linked,"verified_contacts":eligible,
-        "communications_available":False,"incident_invitation_required":True,
+        "communications_available":bool(district_media_enabled() and linked and eligible),"incident_invitation_required":True,"individual_answer_required":True,
         "test_only":True})
