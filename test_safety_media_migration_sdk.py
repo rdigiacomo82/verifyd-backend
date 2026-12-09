@@ -50,7 +50,7 @@ class Migration(unittest.TestCase):
                 cur.execute("SAVEPOINT wrong_school")
                 with self.assertRaises(psycopg2.errors.ForeignKeyViolation):
                     cur.execute("""INSERT INTO verifyd_safety_test_trip_attendance(school_id,session_id,student_id)
-                      VALUES('different-school',%s,'synthetic-child')""",(sid,))
+                      VALUES('different-school',%s,'different-synthetic-child')""",(sid,))
                 cur.execute("ROLLBACK TO SAVEPOINT wrong_school")
                 cur.execute("SAVEPOINT wrong_mode")
                 with self.assertRaises(psycopg2.errors.CheckViolation):
