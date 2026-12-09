@@ -431,7 +431,9 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
         require_worker(cur)
         row=member_session(cur,school,sid,identity)
         if row["mode"]=="intercom" and row["creator_id"]!=identity and not row.get("acknowledged_at"):
-            fail(403,"intercom_answer_required")
+            kind,_=intercom_member_role(cur,school,identity)
+            if kind!="admin":
+                fail(403,"intercom_answer_required")
         if row["mode"]=="trip" and not row.get("acknowledged_at"):
             fail(403,"trip_membership_acceptance_required")
         record_grant(cur,school,sid,identity,ref)
