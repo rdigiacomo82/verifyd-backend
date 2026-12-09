@@ -712,9 +712,9 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","renew","relea
 
 
 def student_media_actor(device):
-    from trust_voice_school_student_device import _session
     if not student_intercom_enabled() or not device:
         fail(404,"not_found")
+    from trust_voice_school_student_device import _session
     session=_session(device)
     school=session["school_id"]
     if not pilot_enabled(school):
