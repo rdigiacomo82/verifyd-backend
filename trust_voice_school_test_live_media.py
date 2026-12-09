@@ -544,6 +544,14 @@ def acknowledge(school: str, sid: uuid.UUID, authorization: Optional[str] = Head
     return json_response({"ok":True,"acknowledged":True})
 
 
+def intercom_connection_rights(row,identity,listen_only):
+    if listen_only:
+        if row["mode"]!="intercom" or row["creator_id"]==identity:
+            fail(403,"intercom_recipient_listen_only")
+        return student_receive_permissions()
+    return permissions(row["mode"],row["creator_id"]==identity)
+
+
 @router.post("/schools/{school}/test-live-media/sessions/{sid}/media/connection")
 def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(None), listen_only: bool = False):
     from livekit import api
@@ -555,8 +563,7 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
         ensure(cur)
         require_worker(cur)
         row=member_session(cur,school,sid,identity)
-        if listen_only and (row["mode"]!="intercom" or row["creator_id"]==identity):
-            fail(403,"intercom_recipient_listen_only")
+        rights=intercom_connection_rights(row,identity,listen_only)
         if row["mode"]=="intercom" and row["creator_id"]!=identity and not row.get("acknowledged_at") and not listen_only:
             kind,_=intercom_member_role(cur,school,identity)
             if kind!="admin":
@@ -567,7 +574,6 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
         if not _configured():
             fail(503,"school_call_media_unavailable")
         room=room_name(school,sid)
-        rights=student_receive_permissions() if listen_only else permissions(row["mode"],row["creator_id"]==identity)
         grant=api.VideoGrants(room_join=True,room=room,**rights)
         participant=sha256((room+"/"+identity).encode()).hexdigest()
         token=(api.AccessToken(_livekit_key(),_livekit_secret()).with_identity(participant)
