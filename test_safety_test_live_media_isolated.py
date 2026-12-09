@@ -79,7 +79,7 @@ class PilotPolicy(unittest.TestCase):
 
     def test_unknown_mode_denied(self):
         with self.assertRaises(HTTPException):
-            pilot.permissions("radio",True)
+            pilot.permissions("unknown",True)
 
     def test_room_names_isolated(self):
         self.assertNotEqual(pilot.room_name("a","x"),pilot.room_name("b","x"))
@@ -149,10 +149,77 @@ class PilotPolicy(unittest.TestCase):
                 cur.fetchone.return_value=None
                 self.assertFalse(pilot.invalid_room(cur,row))
 
+    def test_new_modes_default_off(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(pilot.mode_enabled("radio"))
+            self.assertFalse(pilot.mode_enabled("intercom"))
+            self.assertTrue(pilot.mode_enabled("announcement"))
+            self.assertTrue(pilot.mode_enabled("response_room"))
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_RADIO_ENABLED":"1"},clear=True):
+            self.assertTrue(pilot.mode_enabled("radio"))
+            self.assertFalse(pilot.mode_enabled("intercom"))
+
+    def test_radio_initial_token_is_listen_only(self):
+        for creator in (True,False):
+            rights=pilot.permissions("radio",creator)
+            self.assertFalse(rights["can_publish"])
+            self.assertFalse(rights["can_publish_data"])
+            self.assertEqual(rights["can_publish_sources"],[])
+
+    def test_intercom_audio_only(self):
+        self.assertEqual(pilot.permissions("intercom",True)["can_publish_sources"],["microphone"])
+
+    def test_intercom_target_must_be_current_admin_and_unique(self):
+        cur=MagicMock()
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"assignments":[{"label":"Office","staff_id":"other"}]}}]
+        self.assertEqual(pilot.intercom_recipients(cur,"school","caller","Office",{"caller","other"}),{"caller","other"})
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"assignments":[{"label":"Office","staff_id":"other"}]}}]
+        with self.assertRaises(HTTPException):
+            pilot.intercom_recipients(cur,"school","caller","Office",{"caller"})
+
+    def test_radio_uses_saved_admin_roster(self):
+        cur=MagicMock()
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"individuals":["other"],"groups":[]}}]
+        self.assertEqual(pilot.radio_recipients(cur,"school","caller",{"caller","other"}),{"caller","other"})
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"individuals":["student"],"groups":[]}}]
+        with self.assertRaises(HTTPException):
+            pilot.radio_recipients(cur,"school","caller",{"caller","other"})
+
+    def test_abandoned_radio_lease_closes(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1","VERIFYD_SAFETY_TEST_RADIO_ENABLED":"1"},clear=True):
+            self.assertTrue(pilot.invalid_room(MagicMock(),{"school_id":"synthetic-school","session_id":"room","expired":False,"mode":"radio","floor_owner":"admin","floor_expired":True}))
+
+    def test_trip_staff_media_never_grants_camera(self):
+        self.assertEqual(pilot.permissions("trip",True)["can_publish_sources"],["microphone"])
+        self.assertFalse(pilot.mode_enabled("trip"))
+
+    def test_trip_roster_separates_attendance_from_media(self):
+        from datetime import datetime,timezone,timedelta
+        now=datetime.now(timezone.utc)
+        cur=MagicMock()
+        settings={"name":"Synthetic trip","departure":(now-timedelta(minutes=1)).isoformat(),"return_at":(now+timedelta(minutes=5)).isoformat(),"staff_ids":["other"],"student_ids":["synthetic-child"]}
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":settings},{"now":now}]
+        cur.fetchall.return_value=[{"identity_id":"synthetic-child"}]
+        staff,students,end=pilot.trip_roster(cur,"school","caller",{"caller","other"})
+        self.assertEqual(staff,{"caller","other"})
+        self.assertEqual(students,{"synthetic-child"})
+        self.assertFalse(staff & students)
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{**settings,"staff_ids":["synthetic-child"]}},{"now":now}]
+        with self.assertRaises(HTTPException):
+            pilot.trip_roster(cur,"school","caller",{"caller","other"})
+
+    def test_trip_outside_window_denied(self):
+        from datetime import datetime,timezone,timedelta
+        now=datetime.now(timezone.utc)
+        cur=MagicMock()
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"name":"Synthetic trip","departure":(now-timedelta(hours=2)).isoformat(),"return_at":(now-timedelta(hours=1)).isoformat()}},{"now":now}]
+        with self.assertRaises(HTTPException):
+            pilot.trip_roster(cur,"school","caller",{"caller"})
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
-        for mode in ("announcement","radio"):
+        for mode in ("announcement","intercom","unknown"):
             with self.subTest(mode=mode), self.assertRaises(ValidationError):
                 pilot.PilotRequest(mode=mode,client_id=uuid.uuid4())
 
