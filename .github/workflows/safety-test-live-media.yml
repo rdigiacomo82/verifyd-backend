@@ -6,6 +6,7 @@ on:
       - 'trust_voice_school_live_comms.py'
       - 'test_safety_test_live_media_isolated.py'
       - 'test_safety_media_migration_sdk.py'
+      - 'test_safety_livekit_local.py'
       - '.github/workflows/safety-test-live-media.yml'
 jobs:
   isolated-policy:
@@ -44,3 +45,25 @@ jobs:
           python-version: '3.12'
       - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9.0' 'livekit-api==1.2.1'
       - run: python -m unittest -v test_safety_media_migration_sdk
+
+  livekit-isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'livekit-api==1.2.1' 'livekit>=1,<2'
+      - name: Start disposable local media server
+        run: |
+          docker run -d --name safety-media-ci --network host livekit/livekit-server:v1.9.0 --dev
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:7880/ >/dev/null; then exit 0; fi
+            sleep 1
+          done
+          docker logs safety-media-ci
+          exit 1
+      - run: python -m unittest -v test_safety_livekit_local
+      - if: always()
+        run: docker rm -f safety-media-ci || true
