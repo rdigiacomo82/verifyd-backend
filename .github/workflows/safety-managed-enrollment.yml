@@ -1,0 +1,18 @@
+name: Safety managed enrollment and intercom setup
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_school_student_device.py'
+      - 'trust_voice_school_comms_setup.py'
+      - 'test_safety_managed_enrollment_intercom_isolated.py'
+      - '.github/workflows/safety-managed-enrollment.yml'
+jobs:
+  isolated-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9'
+      - run: python -m unittest -v test_safety_managed_enrollment_intercom_isolated
