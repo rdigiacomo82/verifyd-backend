@@ -781,9 +781,9 @@ def district_media_enabled():
 def district_contact(cur,school,district_id,identity):
     # Dashboard permission is necessary, but never sufficient for an audio
     # connection. A named principal invite and explicit per-call answer follow.
-    from trust_voice_school_district_store import dashboard_schools
     if not district_media_enabled() or not pilot_enabled(school):
         fail(404,"not_found")
+    from trust_voice_school_district_store import dashboard_schools
     cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(school,))
     row=cur.fetchone()
     if not row or row["school_name"].strip().casefold()!="test school":
@@ -833,7 +833,7 @@ class DistrictCallRequest(BaseModel,extra="forbid"):
 
 def district_public(row,identity):
     return {"session_id":str(row["session_id"]),"expires_at":row["expires_at"],
-            "is_creator":row["creator_id"]==identity,"answered":bool(row.get("acknowledged_at")),
+            "is_creator":row["creator_id"]==identity,"answered":bool(row.get("recipient_answered_at",row.get("acknowledged_at"))),
             "audio_only":True,"test_only":True}
 
 
@@ -842,7 +842,7 @@ def district_media_list(school:str,authorization:Optional[str]=Header(None)):
     identity,_=district_media_actor(school,authorization)
     with get_db() as conn:
         cur=conn.cursor();ensure(cur);require_worker(cur)
-        cur.execute("""SELECT s.*,m.acknowledged_at FROM verifyd_safety_test_live_media s
+        cur.execute("""SELECT s.*,m.acknowledged_at,(SELECT a.acknowledged_at FROM verifyd_safety_test_live_media_members a WHERE a.school_id=s.school_id AND a.session_id=s.session_id AND a.identity_id=s.district_recipient_id) AS recipient_answered_at FROM verifyd_safety_test_live_media s
           JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
           WHERE s.school_id=%s AND m.identity_id=%s AND s.district_id IS NOT NULL
             AND s.mode='intercom' AND s.closed_at IS NULL AND s.expires_at>clock_timestamp()
