@@ -72,6 +72,33 @@ class LocalMedia(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await pilot.set_radio_floor(name,None))
         self.assertTrue(await pilot.delete_and_verify(name))
 
+    async def test_restricted_student_receives_without_publish_permission(self):
+        name=pilot.room_name("synthetic-ci",str(uuid.uuid4()))
+        self.names.append(name)
+        principal=await self.join(name,"principal","intercom",True)
+        student=rtc.Room()
+        self.rooms.append(student)
+        token=(api.AccessToken(KEY,SECRET).with_identity("student")
+            .with_grants(api.VideoGrants(room_join=True,room=name,**pilot.student_receive_permissions()))
+            .with_ttl(timedelta(seconds=30)).to_jwt())
+        await asyncio.wait_for(student.connect(URL,token),timeout=15)
+        people={p.identity:p for p in await self.participants(name)}
+        self.assertTrue(people["student"].permission.can_subscribe)
+        self.assertFalse(people["student"].permission.can_publish)
+        self.assertFalse(people["student"].permission.can_publish_data)
+        self.assertFalse(people["student"].permission.can_publish_sources)
+        subscribed=asyncio.Event()
+        @student.on("track_subscribed")
+        def receive(track,publication,participant):
+            if participant.identity=="principal":
+                subscribed.set()
+        source=rtc.AudioSource(48000,1)
+        track=rtc.LocalAudioTrack.create_audio_track("synthetic",source)
+        await asyncio.wait_for(principal.local_participant.publish_track(track,
+            rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE)),timeout=10)
+        await asyncio.wait_for(subscribed.wait(),timeout=10)
+        self.assertTrue(await pilot.delete_and_verify(name))
+
     async def test_announcement_and_response_room_permissions(self):
         for mode in ("announcement","response_room","intercom","trip"):
             name=pilot.room_name("synthetic-ci",str(uuid.uuid4()))
