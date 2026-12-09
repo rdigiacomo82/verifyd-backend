@@ -304,6 +304,47 @@ class PilotPolicy(unittest.TestCase):
             self.assertEqual(pilot.intercom_adults(cur,"school"),{"approved"})
             self.assertEqual(cur.execute.call_args.args[1][-1],["admin","staff","response"])
 
+    def test_student_receive_rights_never_publish(self):
+        self.assertEqual(pilot.student_receive_permissions(),{"can_subscribe":True,
+            "can_publish":False,"can_publish_data":False,"can_publish_sources":[]})
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(pilot.student_intercom_enabled())
+            with self.assertRaises(HTTPException):
+                pilot.student_media_actor("synthetic-device")
+
+    def test_student_restricted_actor_bound_to_school(self):
+        import sys,types,hashlib
+        fake=types.ModuleType("trust_voice_school_student_device")
+        fake._session=MagicMock(return_value={"school_id":"synthetic-school","student_id":"child"})
+        env={"VERIFYD_SAFETY_TEST_INTERCOM_ENABLED":"1",
+             "VERIFYD_SAFETY_TEST_INTERCOM_STUDENT_RECEIVE_ENABLED":"1",
+             "VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"}
+        with patch.dict(os.environ,env,clear=True),patch.dict(sys.modules,{"trust_voice_school_student_device":fake}):
+            school,child,digest=pilot.student_media_actor("synthetic-device")
+            self.assertEqual((school,child),("synthetic-school","child"))
+            self.assertEqual(digest,hashlib.sha256(b"synthetic-device").hexdigest())
+            fake._session.return_value={"school_id":"different-school","student_id":"child"}
+            with self.assertRaises(HTTPException):
+                pilot.student_media_actor("synthetic-device")
+
+    def test_student_bearer_cannot_use_adult_intercom_route(self):
+        import uuid
+        cur=MagicMock()
+        cur.fetchone.return_value={"mode":"intercom","creator_id":"principal","session_id":str(uuid.uuid4())}
+        with patch.object(pilot,"mode_enabled",return_value=True),patch.object(pilot,"authorize_media_member",side_effect=HTTPException(403)):
+            with self.assertRaises(HTTPException):
+                pilot.member_session(cur,"school",uuid.uuid4(),"child")
+        cur.fetchone.return_value={"mode":"radio"}
+        with patch.object(pilot,"mode_enabled",return_value=True):
+            with self.assertRaises(HTTPException):
+                pilot.member_session(cur,"school",uuid.uuid4(),"child",student_device=True)
+
+    def test_student_target_revoked_or_not_eligible_never_added(self):
+        cur=MagicMock()
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"assignments":[{"label":"Room","staff_id":"child"}]}}]
+        with patch.object(pilot,"intercom_adults",return_value={"principal"}),patch.object(pilot,"student_intercom_enabled",return_value=True),patch.object(pilot,"student_intercom_member",side_effect=HTTPException(403)):
+            self.assertEqual(pilot.intercom_targets(cur,"school","Room"),{"principal"})
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError

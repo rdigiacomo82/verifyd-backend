@@ -111,7 +111,18 @@ def roster(cur,sid):
         (sid,POLICY_VERSION,POLICY_VERSION,sid))
     return [{"identity_id":str(x["identity_id"]),"role":x["kind"],"handle":str(x["handle"]),"admin_kind":x.get("admin_kind")} for x in cur.fetchall()]
 
-def validate(tool,channel,settings,people):
+def student_setup_allowed(cur,school_id):
+    if os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ENABLED")!="1" or os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_STUDENT_RECEIVE_ENABLED")!="1":
+        return False
+    from trust_voice_school_call_invites import test_call_school
+    if not test_call_school(school_id):
+        return False
+    cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(school_id,))
+    row=cur.fetchone()
+    return bool(row and row["school_name"].strip().casefold()=="test school")
+
+
+def validate(tool,channel,settings,people,*,student_allowed=False):
     model=MODELS[tool].model_validate(settings)
     roles={p["identity_id"]:p["role"] for p in people}
     adults={"admin","response","staff"}
@@ -141,7 +152,7 @@ def validate(tool,channel,settings,people):
         if len(labels)!=len(set(labels)):
             raise ValueError("duplicate_endpoint_label")
         for item in model.assignments:
-            check([item.staff_id],adults)
+            check([item.staff_id],adults|({"student"} if student_allowed and channel=="school" else set()))
     elif tool=="trip":
         check(model.staff_ids,adults)
         check(model.student_ids,{"student"})
@@ -155,13 +166,14 @@ def get_setup(school_id:str,authorization:Optional[str]=Header(default=None)):
         role=_school_admin(cur,school_id,aid)
         ensure(cur)
         people=roster(cur,school_id)
+        student_allowed=student_setup_allowed(cur,school_id)
         cur.execute("""SELECT channel,tool,settings,revision,updated_at
             FROM verifyd_safety_comms_setup WHERE school_id=%s ORDER BY channel,tool""",(school_id,))
         configs=[]
         for row in cur.fetchall():
             item=dict(row)
             try:
-                validate(item["tool"],item["channel"],item["settings"],people)
+                validate(item["tool"],item["channel"],item["settings"],people,student_allowed=student_allowed)
                 item["needs_review"]=False
             except (ValidationError,ValueError):
                 item["needs_review"]=True
@@ -170,7 +182,7 @@ def get_setup(school_id:str,authorization:Optional[str]=Header(default=None)):
             "operational_ready":False,"media_available":False,
             "device_assignments_verified":False,"trip_activation_available":False,
             "intercom_adult_roles_enabled":os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ENABLED")=="1" and os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ADULT_ROLES_ENABLED")=="1",
-            "intercom_student_receive_available":False,"intercom_district_routing_available":False}
+            "intercom_student_receive_available":student_allowed,"intercom_district_routing_available":False}
 
 @router.put("/schools/{school_id}/live-comms/setup/{channel}/{tool}")
 def save_setup(school_id:str,channel:Channel,tool:Tool,payload:Save,authorization:Optional[str]=Header(default=None)):
@@ -179,7 +191,7 @@ def save_setup(school_id:str,channel:Channel,tool:Tool,payload:Save,authorizatio
         cur=conn.cursor();_school_admin(cur,school_id,aid);ensure(cur)
         people=roster(cur,school_id)
         try:
-            data=validate(tool,channel,payload.settings,people)
+            data=validate(tool,channel,payload.settings,people,student_allowed=student_setup_allowed(cur,school_id))
         except (ValidationError,ValueError):
             fail(422,"invalid_setup_or_roster_selection")
         cur.execute("""SELECT revision FROM verifyd_safety_comms_setup
