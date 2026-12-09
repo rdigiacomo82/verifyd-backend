@@ -196,7 +196,12 @@ def device_student_roster(school_id: str, authorization: Optional[str] = Header(
     with get_db() as conn:
         cur = conn.cursor()
         _school_admin(cur, school_id, str(actor["id"]))
-        cur.execute("""SELECT m.identity_id,i.handle,i.display_name FROM verifyd_safety_training_members m
+        cur.execute("""SELECT m.identity_id,i.handle,i.display_name,
+                CASE WHEN i.email_lower LIKE '%@child.verifyd.invalid' THEN i.email_lower ELSE NULL END AS managed_account_address,
+                EXISTS (SELECT 1 FROM verifyd_safety_student_device_sessions d
+                  WHERE d.school_id=m.school_id AND d.student_id=m.identity_id
+                    AND d.revoked_at IS NULL AND d.expires_at>NOW()) AS has_current_device_session
+            FROM verifyd_safety_training_members m
             JOIN verifyd_identities i ON i.id=m.identity_id
             WHERE m.school_id=%s AND m.role='student' AND i.status='supervised_child'
             ORDER BY i.handle""", (school_id,))
@@ -206,6 +211,9 @@ def device_student_roster(school_id: str, authorization: Optional[str] = Header(
             students.append({
                 "student_id": student_id, "handle": row["handle"],
                 "display_name": row["display_name"],
+                "managed_account_address": row.get("managed_account_address"),
+                "managed_account_mailbox": False,
+                "has_current_device_session": bool(row.get("has_current_device_session")),
                 "guardian_acknowledged": bool(_guardian_count(cur, school_id, student_id)),
                 "student_acknowledged": bool(_student_accepted(cur, school_id, student_id)),
                 "student_conduct": _student_conduct_status(cur,school_id,student_id),
