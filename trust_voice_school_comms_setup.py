@@ -168,7 +168,9 @@ def get_setup(school_id:str,authorization:Optional[str]=Header(default=None)):
             configs.append(item)
     return {"ok":True,"school_id":school_id,"role":role,"roster":people,"configs":configs,
             "operational_ready":False,"media_available":False,
-            "device_assignments_verified":False,"trip_activation_available":False}
+            "device_assignments_verified":False,"trip_activation_available":False,
+            "intercom_adult_roles_enabled":os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ENABLED")=="1" and os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ADULT_ROLES_ENABLED")=="1",
+            "intercom_student_receive_available":False,"intercom_district_routing_available":False}
 
 @router.put("/schools/{school_id}/live-comms/setup/{channel}/{tool}")
 def save_setup(school_id:str,channel:Channel,tool:Tool,payload:Save,authorization:Optional[str]=Header(default=None)):
