@@ -68,6 +68,35 @@ def authorize(cur, school, identity):
     return principal
 
 
+def extended_intercom_enabled():
+    return mode_enabled("intercom") and os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ADULT_ROLES_ENABLED")=="1"
+
+
+def intercom_member_role(cur, school, identity):
+    # This is a narrow receiving permission, not general school calling access.
+    cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(school,))
+    record=cur.fetchone()
+    if not record or record["school_name"].strip().casefold()!="test school":
+        fail(403,"synthetic_school_required")
+    kind,principal=authorized_call_role(cur,school,identity)
+    if kind=="admin" or (extended_intercom_enabled() and kind in {"staff","response"}):
+        return kind,principal
+    fail(403,"intercom_adult_membership_required")
+
+
+def authorize_media_member(cur,school,identity,mode):
+    if mode=="intercom":
+        return intercom_member_role(cur,school,identity)
+    return "admin",authorize(cur,school,identity)
+
+
+def intercom_adults(cur,school):
+    kinds=["admin","staff","response"] if extended_intercom_enabled() else ["admin"]
+    cur.execute("SELECT identity_id FROM ("+ROLE_SQL+") q WHERE q.kind=ANY(%s)",
+                (POLICY_VERSION,POLICY_VERSION,school,kinds))
+    return {str(r["identity_id"]) for r in cur.fetchall()}
+
+
 def ensure(cur):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_safety_test_live_media_v1'))")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media (
@@ -147,7 +176,7 @@ def invalid_room(cur, row):
           WHERE school_id=%s AND session_id=%s""",(school,sid))
         members=cur.fetchall()
         for member in members:
-            authorize(cur,school,member["identity_id"])
+            authorize_media_member(cur,school,member["identity_id"],row["mode"])
         if row["mode"]=="trip":
             ids={m["identity_id"] for m in members}
             staff,students,deadline=trip_roster(cur,school,row["creator_id"],ids)
@@ -156,7 +185,7 @@ def invalid_room(cur, row):
                 return True
         if row["mode"] in {"intercom","radio"}:
             ids={m["identity_id"] for m in members}
-            expected=(intercom_recipients(cur,school,row["creator_id"],row["endpoint_label"],ids)
+            expected=(intercom_recipients(cur,school,row["creator_id"],row["endpoint_label"],intercom_adults(cur,school))
                       if row["mode"]=="intercom" else radio_recipients(cur,school,row["creator_id"],ids))
             if expected!=ids:
                 return True
@@ -264,6 +293,7 @@ def member_session(cur, school, sid, identity):
     if not mode_enabled(row["mode"]):
         fail(404,"not_found")
     # Creator revocation also stops issuing grants to every recipient.
+    authorize_media_member(cur,school,identity,row["mode"])
     principal=authorize(cur, school, row["creator_id"])
     if row["mode"] in {"announcement","trip"} and not principal:
         fail(403,"principal_required")
@@ -282,7 +312,8 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
     identity = prepare(school, authorization)
     with get_db() as conn:
         cur = conn.cursor()
-        principal = authorize(cur, school, identity)
+        kind,principal = intercom_member_role(cur,school,identity) if extended_intercom_enabled() else ("admin",authorize(cur, school, identity))
+        admin=kind=="admin"
         ensure(cur)
         lifecycle_ready=worker_ready(cur)
         cur.execute("""SELECT s.*,m.acknowledged_at,(SELECT i.handle FROM verifyd_identities i WHERE i.id=s.floor_owner) AS floor_speaker FROM verifyd_safety_test_live_media s
@@ -293,18 +324,21 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
         sessions = []
         from fastapi import HTTPException
         for row in rows:
-            if not mode_enabled(row["mode"]):
+            if not mode_enabled(row["mode"]) or (not admin and row["mode"]!="intercom"):
                 continue
             try:
                 authorize(cur,school,row["creator_id"])
+                if row["mode"]=="intercom" and invalid_room(cur,{**row,"expired":False}):
+                    continue
             except HTTPException as exc:
-                if exc.status_code == 403:
+                if exc.status_code in (401,403,404,409):
                     continue
                 raise
             sessions.append(public(row,identity))
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
-        "can_announce":principal and lifecycle_ready,"can_start_room":lifecycle_ready,"sessions":sessions,
-        "can_start_radio":lifecycle_ready and mode_enabled("radio"),"radio_floor_renewal":True,"can_start_intercom":lifecycle_ready and mode_enabled("intercom"),
+        "can_announce":admin and principal and lifecycle_ready,"can_start_room":admin and lifecycle_ready,"sessions":sessions,
+        "can_start_radio":admin and lifecycle_ready and mode_enabled("radio"),"radio_floor_renewal":True,"can_start_intercom":admin and lifecycle_ready and mode_enabled("intercom"),
+        "can_receive_intercom":lifecycle_ready and mode_enabled("intercom"),"intercom_adult_roles_enabled":extended_intercom_enabled(),"intercom_recipient_only":not admin,
         "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),
         "native_delivery_verified":False,"revocation_verified":False})
 
@@ -345,7 +379,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         if body.mode=="trip":
             recipients,students,deadline=trip_roster(cur,school,identity,recipients)
         if body.mode=="intercom":
-            recipients=intercom_recipients(cur,school,identity,body.endpoint_label,recipients)
+            recipients=intercom_recipients(cur,school,identity,body.endpoint_label,intercom_adults(cur,school))
         elif body.mode=="radio":
             recipients=radio_recipients(cur,school,identity,recipients)
         if identity not in recipients or len(recipients)>10:
@@ -377,7 +411,6 @@ def acknowledge(school: str, sid: uuid.UUID, authorization: Optional[str] = Head
     identity=prepare(school,authorization)
     with get_db() as conn:
         cur=conn.cursor()
-        authorize(cur,school,identity)
         ensure(cur)
         member_session(cur,school,sid,identity)
         cur.execute("""UPDATE verifyd_safety_test_live_media_members
@@ -394,10 +427,13 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
     ref=session_ref(authorization,identity)
     with get_db() as conn:
         cur=conn.cursor()
-        authorize(cur,school,identity)
         ensure(cur)
         require_worker(cur)
         row=member_session(cur,school,sid,identity)
+        if row["mode"]=="intercom" and row["creator_id"]!=identity and not row.get("acknowledged_at"):
+            kind,_=intercom_member_role(cur,school,identity)
+            if kind!="admin":
+                fail(403,"intercom_answer_required")
         if row["mode"]=="trip" and not row.get("acknowledged_at"):
             fail(403,"trip_membership_acceptance_required")
         record_grant(cur,school,sid,identity,ref)

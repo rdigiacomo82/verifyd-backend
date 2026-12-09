@@ -269,6 +269,41 @@ class PilotPolicy(unittest.TestCase):
         row["floor_owner"]=None
         self.assertIsNone(pilot.public(row,"admin")["floor_speaker"])
 
+    def test_extended_intercom_role_scope_is_independent(self):
+        cur=MagicMock()
+        cur.fetchone.return_value={"school_name":"Test School"}
+        env={"VERIFYD_SAFETY_TEST_INTERCOM_ENABLED":"1","VERIFYD_SAFETY_TEST_INTERCOM_ADULT_ROLES_ENABLED":"1"}
+        with patch.dict(os.environ,env,clear=True):
+            for role in ("staff","response"):
+                with patch.object(pilot,"authorized_call_role",return_value=(role,False)):
+                    self.assertEqual(pilot.authorize_media_member(cur,"school","adult","intercom"),(role,False))
+                    for mode in ("radio","announcement","response_room","trip"):
+                        with self.assertRaises(HTTPException) as exc:
+                            pilot.authorize_media_member(cur,"school","adult",mode)
+                        self.assertEqual(exc.exception.status_code,403)
+            for role in ("student","guardian","district"):
+                with patch.object(pilot,"authorized_call_role",return_value=(role,False)):
+                    with self.assertRaises(HTTPException):
+                        pilot.intercom_member_role(cur,"school","other")
+            with patch.object(pilot,"authorized_call_role",return_value=("staff",False)):
+                cur.fetchone.return_value={"school_name":"Different School"}
+                with self.assertRaises(HTTPException):
+                    pilot.intercom_member_role(cur,"school","adult")
+        cur.fetchone.return_value={"school_name":"Test School"}
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_INTERCOM_ENABLED":"1"},clear=True),patch.object(pilot,"authorized_call_role",return_value=("staff",False)):
+            with self.assertRaises(HTTPException):
+                pilot.intercom_member_role(cur,"school","adult")
+
+    def test_intercom_adult_roster_is_current_and_explicitly_gated(self):
+        cur=MagicMock()
+        cur.fetchall.return_value=[{"identity_id":"approved"}]
+        with patch.dict(os.environ,{},clear=True):
+            self.assertEqual(pilot.intercom_adults(cur,"school"),{"approved"})
+            self.assertEqual(cur.execute.call_args.args[1][-1],["admin"])
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_INTERCOM_ENABLED":"1","VERIFYD_SAFETY_TEST_INTERCOM_ADULT_ROLES_ENABLED":"1"},clear=True):
+            self.assertEqual(pilot.intercom_adults(cur,"school"),{"approved"})
+            self.assertEqual(cur.execute.call_args.args[1][-1],["admin","staff","response"])
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
