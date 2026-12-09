@@ -79,7 +79,7 @@ class PilotPolicy(unittest.TestCase):
 
     def test_unknown_mode_denied(self):
         with self.assertRaises(HTTPException):
-            pilot.permissions("radio",True)
+            pilot.permissions("unknown",True)
 
     def test_room_names_isolated(self):
         self.assertNotEqual(pilot.room_name("a","x"),pilot.room_name("b","x"))
@@ -149,10 +149,38 @@ class PilotPolicy(unittest.TestCase):
                 cur.fetchone.return_value=None
                 self.assertFalse(pilot.invalid_room(cur,row))
 
+    def test_new_modes_default_off(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(pilot.mode_enabled("radio"))
+            self.assertFalse(pilot.mode_enabled("intercom"))
+            self.assertTrue(pilot.mode_enabled("announcement"))
+            self.assertTrue(pilot.mode_enabled("response_room"))
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_RADIO_ENABLED":"1"},clear=True):
+            self.assertTrue(pilot.mode_enabled("radio"))
+            self.assertFalse(pilot.mode_enabled("intercom"))
+
+    def test_radio_initial_token_is_listen_only(self):
+        for creator in (True,False):
+            rights=pilot.permissions("radio",creator)
+            self.assertFalse(rights["can_publish"])
+            self.assertFalse(rights["can_publish_data"])
+            self.assertEqual(rights["can_publish_sources"],[])
+
+    def test_intercom_audio_only(self):
+        self.assertEqual(pilot.permissions("intercom",True)["can_publish_sources"],["microphone"])
+
+    def test_intercom_target_must_be_current_admin_and_unique(self):
+        cur=MagicMock()
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"assignments":[{"label":"Office","staff_id":"other"}]}}]
+        self.assertEqual(pilot.intercom_recipients(cur,"school","caller","Office",{"caller","other"}),{"caller","other"})
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"assignments":[{"label":"Office","staff_id":"other"}]}}]
+        with self.assertRaises(HTTPException):
+            pilot.intercom_recipients(cur,"school","caller","Office",{"caller"})
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
-        for mode in ("announcement","radio"):
+        for mode in ("announcement","intercom","unknown"):
             with self.subTest(mode=mode), self.assertRaises(ValidationError):
                 pilot.PilotRequest(mode=mode,client_id=uuid.uuid4())
 
