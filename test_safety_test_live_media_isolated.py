@@ -345,6 +345,48 @@ class PilotPolicy(unittest.TestCase):
         with patch.object(pilot,"intercom_adults",return_value={"principal"}),patch.object(pilot,"student_intercom_enabled",return_value=True),patch.object(pilot,"student_intercom_member",side_effect=HTTPException(403)):
             self.assertEqual(pilot.intercom_targets(cur,"school","Room"),{"principal"})
 
+    def test_district_requires_named_verified_relationship(self):
+        import sys,types
+        cur=MagicMock()
+        district=types.ModuleType("trust_voice_school_district_store")
+        district.dashboard_schools=MagicMock(return_value=[])
+        env={"VERIFYD_SAFETY_TEST_INTERCOM_ENABLED":"1",
+             "VERIFYD_SAFETY_TEST_DISTRICT_MEDIA_ENABLED":"1",
+             "VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"}
+        with patch.dict(os.environ,{},clear=True):
+            with self.assertRaises(HTTPException):
+                pilot.district_contact(cur,"synthetic-school","district","contact")
+        cur.fetchone.return_value={"school_name":"Test School"}
+        with patch.dict(os.environ,env,clear=True),patch.dict(sys.modules,{"trust_voice_school_district_store":district}):
+            with self.assertRaises(HTTPException) as exc:
+                pilot.district_contact(cur,"synthetic-school","district","contact")
+            self.assertEqual(exc.exception.status_code,403)
+            district.dashboard_schools.assert_called_once_with(cur,"district","contact")
+            district.dashboard_schools.return_value=["synthetic-school"]
+            cur.fetchone.side_effect=[{"school_name":"Test School"},{"role":"superintendent","handle":"synthetic"}]
+            self.assertEqual(pilot.district_contact(cur,"synthetic-school","district","contact")["role"],"superintendent")
+
+    def test_district_session_is_not_ordinary_school_intercom(self):
+        import uuid
+        cur=MagicMock()
+        cur.fetchone.return_value={"mode":"intercom","district_id":"district","creator_id":"principal"}
+        with patch.object(pilot,"mode_enabled",return_value=True):
+            for device in (False,True):
+                with self.assertRaises(HTTPException) as exc:
+                    pilot.member_session(cur,"school",uuid.uuid4(),"other",student_device=device)
+                self.assertEqual(exc.exception.status_code,404)
+
+    def test_district_room_closes_on_relationship_revocation(self):
+        import uuid
+        cur=MagicMock()
+        row={"mode":"intercom","school_id":"synthetic-school","session_id":uuid.uuid4(),
+             "creator_id":"principal","district_id":"district","district_recipient_id":"contact","expired":False}
+        cur.fetchall.return_value=[{"identity_id":"principal"},{"identity_id":"contact"}]
+        with patch.object(pilot,"pilot_enabled",return_value=True),patch.object(pilot,"mode_enabled",return_value=True),\
+             patch.object(pilot,"authorize",return_value=True),patch.object(pilot,"district_media_enabled",return_value=True),\
+             patch.object(pilot,"district_contact",side_effect=HTTPException(403)):
+            self.assertTrue(pilot.invalid_room(cur,row))
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
