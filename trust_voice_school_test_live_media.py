@@ -77,6 +77,7 @@ def ensure(cur):
     cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS endpoint_label TEXT NOT NULL DEFAULT ''""")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_owner TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_expires_at TIMESTAMPTZ")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_id UUID")
     cur.execute("""SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='verifyd_safety_test_live_media'::regclass AND conname='verifyd_safety_test_live_media_mode_check'""")
     constraint=cur.fetchone()
     if constraint and "radio" not in constraint["definition"]:
@@ -457,14 +458,17 @@ async def set_radio_floor(room, target=None):
         return len(publishers)==1 and publishers[0].identity==target and list(publishers[0].permission.can_publish_sources)==[api.TrackSource.MICROPHONE] and not any(p.permission.can_publish_data for p in current)
 
 
+class FloorRequest(BaseModel, extra="forbid"):
+    lease_id: uuid.UUID
+
+
 @router.post("/schools/{school}/test-live-media/sessions/{sid}/floor/{action}")
-def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],authorization:Optional[str]=Header(None)):
+def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],body:FloorRequest,authorization:Optional[str]=Header(None)):
     import asyncio
     identity=prepare(school,authorization)
     ref=session_ref(authorization,identity)
-    failed=False
-    with get_db() as conn:
-        cur=conn.cursor()
+    lease=str(body.lease_id)
+    def checked(cur):
         authorize(cur,school,identity)
         ensure(cur)
         require_worker(cur)
@@ -472,22 +476,39 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],aut
         if row["mode"]!="radio":
             fail(403,"radio_session_required")
         record_grant(cur,school,sid,identity,ref)
-        if row.get("floor_owner") and row["floor_owner"]!=identity:
-            fail(409,"radio_floor_busy")
+        return row
+    # Persist a bounded reservation before any provider side effect. If the
+    # process dies mid-promotion, the worker still finds the lease and closes
+    # the room. Never renew a previously granted lease.
+    if action=="acquire":
+        with get_db() as conn:
+            cur=conn.cursor()
+            row=checked(cur)
+            if row.get("floor_owner"):
+                fail(409,"radio_floor_busy")
+            cur.execute("""UPDATE verifyd_safety_test_live_media SET floor_owner=%s,
+              floor_id=%s,floor_expires_at=clock_timestamp()+interval '15 seconds'
+              WHERE session_id=%s""",(identity,lease,str(sid)))
+    failed=False
+    with get_db() as conn:
+        cur=conn.cursor()
+        row=checked(cur)
+        if row.get("floor_owner")!=identity or str(row.get("floor_id"))!=lease:
+            fail(409,"radio_lease_changed")
+        cur.execute("""SELECT floor_expires_at>clock_timestamp() AS fresh
+          FROM verifyd_safety_test_live_media WHERE session_id=%s""",(str(sid),))
+        fresh=bool(cur.fetchone()["fresh"])
         room=room_name(school,sid)
         target=sha256((room+"/"+identity).encode()).hexdigest() if action=="acquire" else None
         try:
-            verified=asyncio.run(asyncio.wait_for(set_radio_floor(room,target),timeout=5))
+            verified=asyncio.run(asyncio.wait_for(set_radio_floor(room,target),timeout=5)) if fresh else False
         except Exception:
             verified=False
         if not verified:
             cur.execute("UPDATE verifyd_safety_test_live_media SET closed_at=clock_timestamp() WHERE session_id=%s",(str(sid),))
             failed=True
-        elif action=="acquire":
-            cur.execute("""UPDATE verifyd_safety_test_live_media SET floor_owner=%s,
-                floor_expires_at=clock_timestamp()+interval '15 seconds' WHERE session_id=%s""",(identity,str(sid)))
-        else:
-            cur.execute("UPDATE verifyd_safety_test_live_media SET floor_owner=NULL,floor_expires_at=NULL WHERE session_id=%s",(str(sid),))
+        elif action=="release":
+            cur.execute("UPDATE verifyd_safety_test_live_media SET floor_owner=NULL,floor_id=NULL,floor_expires_at=NULL WHERE session_id=%s",(str(sid),))
     if failed:
         fail(503,"radio_floor_failed_room_closed")
-    return json_response({"ok":True,"granted":action=="acquire","lease_seconds":15 if action=="acquire" else 0})
+    return json_response({"ok":True,"granted":action=="acquire","lease_id":lease})
