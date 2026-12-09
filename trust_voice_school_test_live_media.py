@@ -138,7 +138,7 @@ def invalid_room(cur, row):
         return True
     try:
         creator_principal = authorize(cur, school, row["creator_id"])
-        if row["mode"] == "announcement" and not creator_principal:
+        if row["mode"] in {"announcement","trip"} and not creator_principal:
             return True
         cur.execute("""SELECT identity_id FROM verifyd_safety_test_live_media_members
           WHERE school_id=%s AND session_id=%s""",(school,sid))
@@ -261,7 +261,11 @@ def member_session(cur, school, sid, identity):
     if not mode_enabled(row["mode"]):
         fail(404,"not_found")
     # Creator revocation also stops issuing grants to every recipient.
-    authorize(cur, school, row["creator_id"])
+    principal=authorize(cur, school, row["creator_id"])
+    if row["mode"] in {"announcement","trip"} and not principal:
+        fail(403,"principal_required")
+    if row["mode"] in {"radio","intercom","trip"} and invalid_room(cur,{**row,"expired":False}):
+        fail(409,"current_media_scope_changed")
     return row
 
 
