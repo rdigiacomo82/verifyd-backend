@@ -615,3 +615,42 @@ def update_trip_attendance(school:str,sid:uuid.UUID,student_id:str,body:Attendan
         if not row:
             fail(404,"trip_student_not_found")
     return json_response({"ok":True,"attendance":dict(row),"emergency_status_changed":False})
+
+
+@router.get("/schools/{school}/test-live-media/district-readiness")
+def district_readiness(school:str,authorization:Optional[str]=Header(None)):
+    """Read-only diagnostics. Does not create or approve a district relationship."""
+    from trust_voice_school_district_store import dashboard_schools
+    identity=prepare(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        if not authorize(cur,school,identity):
+            fail(403,"principal_required")
+        cur.execute("""SELECT to_regclass('verifyd_safety_district_school_links') AS links,
+            to_regclass('verifyd_safety_district_invitations') AS invitations,
+            to_regclass('verifyd_safety_district_members') AS members,
+            to_regclass('verifyd_safety_districts') AS districts""")
+        registry=cur.fetchone()
+        linked=False
+        eligible=[]
+        if all(registry.values()):
+            cur.execute("""SELECT l.district_id FROM verifyd_safety_district_school_links l
+                JOIN verifyd_safety_districts d USING(district_id)
+                WHERE l.school_id=%s AND l.verified_at IS NOT NULL AND l.verified_by IS NOT NULL
+                AND l.revoked_at IS NULL AND l.dashboard_allowed AND l.school_accepted_at IS NOT NULL
+                AND l.district_accepted_at IS NOT NULL AND d.verified_at IS NOT NULL
+                AND d.verified_by IS NOT NULL AND d.revoked_at IS NULL""",(school,))
+            link=cur.fetchone()
+            if link:
+                linked=True
+                cur.execute("""SELECT m.identity_id,m.role,i.handle FROM verifyd_safety_district_members m
+                    JOIN verifyd_identities i ON i.id=m.identity_id
+                    WHERE m.district_id=%s AND m.verified_at IS NOT NULL AND m.verified_by IS NOT NULL
+                    AND m.accepted_at IS NOT NULL AND m.revoked_at IS NULL AND i.status='active'
+                    AND i.email_verified ORDER BY i.handle LIMIT 100""",(link["district_id"],))
+                for candidate in cur.fetchall():
+                    if school in dashboard_schools(cur,link["district_id"],candidate["identity_id"]):
+                        eligible.append({"role":candidate["role"],"handle":candidate["handle"]})
+    return json_response({"ok":True,"verified_school_link":linked,"verified_contacts":eligible,
+        "communications_available":False,"incident_invitation_required":True,
+        "test_only":True})
