@@ -19,7 +19,7 @@ from trust_voice_school_call_invites import actor, authorized_call_role, fail, t
 from trust_voice_school_broadcasts import ROLE_SQL, POLICY_VERSION
 
 router = APIRouter()
-MODES = {"announcement", "response_room"}
+MODES = {"announcement", "response_room", "radio", "intercom"}
 SESSION_MINUTES = 15
 WORKER_MAX_AGE_SECONDS = 15
 GRANT_TTL_SECONDS = 30
@@ -27,15 +27,22 @@ CLEANUP_REPLAY_WINDOW_SECONDS = 60
 
 
 class PilotRequest(BaseModel, extra="forbid"):
-    mode: Literal["announcement", "response_room"]
+    mode: Literal["announcement", "response_room", "radio", "intercom"]
     client_id: uuid.UUID
     written_instruction: str = Field(default="", max_length=1500)
+    endpoint_label: str = Field(default="", max_length=100)
 
     @model_validator(mode="after")
     def require_instruction(self):
         if self.mode == "announcement" and not self.written_instruction.strip():
             raise ValueError("Written instructions are required")
+        if (self.mode == "intercom") != bool(self.endpoint_label.strip()):
+            raise ValueError("Intercom requires an assigned endpoint")
         return self
+
+
+def mode_enabled(mode):
+    return mode in {"announcement","response_room"} or (mode in {"radio","intercom"} and os.getenv("VERIFYD_SAFETY_TEST_"+mode.upper()+"_ENABLED")=="1")
 
 
 def pilot_enabled(school):
@@ -64,9 +71,17 @@ def ensure(cur):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_safety_test_live_media_v1'))")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media (
       school_id TEXT NOT NULL, session_id UUID PRIMARY KEY, creator_id TEXT NOT NULL,
-      client_id UUID NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('announcement','response_room')),
+      client_id UUID NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('announcement','response_room','radio','intercom')),
       written_instruction TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
       closed_at TIMESTAMPTZ, UNIQUE(school_id,creator_id,client_id), UNIQUE(school_id,session_id))""")
+    cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS endpoint_label TEXT NOT NULL DEFAULT ''""")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_owner TEXT")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_expires_at TIMESTAMPTZ")
+    cur.execute("""SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint WHERE conrelid='verifyd_safety_test_live_media'::regclass AND conname='verifyd_safety_test_live_media_mode_check'""")
+    constraint=cur.fetchone()
+    if constraint and "radio" not in constraint["definition"]:
+        cur.execute("ALTER TABLE verifyd_safety_test_live_media DROP CONSTRAINT verifyd_safety_test_live_media_mode_check")
+        cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD CONSTRAINT verifyd_safety_test_live_media_mode_check CHECK(mode IN ('announcement','response_room','radio','intercom'))")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media_members (
       school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
       acknowledged_at TIMESTAMPTZ, PRIMARY KEY(session_id,identity_id),
@@ -110,9 +125,11 @@ def record_grant(cur, school, sid, identity, ref):
 
 
 def invalid_room(cur, row):
-    if not pilot_enabled(row["school_id"]) or row["expired"]:
+    if not pilot_enabled(row["school_id"]) or row["expired"] or not mode_enabled(row.get("mode","response_room")):
         return True
     school, sid = row["school_id"], str(row["session_id"])
+    if row["mode"]=="radio" and row.get("floor_owner") and row.get("floor_expired"):
+        return True
     try:
         creator_principal = authorize(cur, school, row["creator_id"])
         if row["mode"] == "announcement" and not creator_principal:
@@ -159,7 +176,7 @@ def reconcile_once():
         if not registry and os.getenv("VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED")!="1":
             return {"closed":0,"pending":0}
         ensure(cur)
-        cur.execute("""SELECT *,expires_at<=clock_timestamp() AS expired
+        cur.execute("""SELECT *,expires_at<=clock_timestamp() AS expired,floor_expires_at<=clock_timestamp() AS floor_expired
           FROM verifyd_safety_test_live_media WHERE closed_at IS NULL
           ORDER BY expires_at LIMIT 20 FOR UPDATE""")
         for row in cur.fetchall():
@@ -202,7 +219,7 @@ def permissions(mode, creator):
         fail(403, "unknown_mode")
     # Announcement recipients cannot publish microphone, camera, or data.
     sources = ["microphone"] if mode == "announcement" and creator else (
-        ["microphone", "camera"] if mode == "response_room" else [])
+        ["microphone", "camera"] if mode == "response_room" else ["microphone"] if mode == "intercom" else [])
     return {"can_subscribe": True, "can_publish": bool(sources),
             "can_publish_data": False, "can_publish_sources": sources}
 
@@ -211,7 +228,7 @@ def public(row, identity):
     return {"session_id": str(row["session_id"]), "mode": row["mode"],
             "written_instruction": row["written_instruction"], "expires_at": row["expires_at"],
             "closed_at": row["closed_at"], "is_creator": row["creator_id"] == identity,
-            "test_only": True}
+            "test_only": True, "endpoint_label":row.get("endpoint_label",""), "floor_held":bool(row.get("floor_owner")), "floor_is_mine":row.get("floor_owner")==identity}
 
 
 def member_session(cur, school, sid, identity):
@@ -223,6 +240,8 @@ def member_session(cur, school, sid, identity):
     row = cur.fetchone()
     if not row:
         fail(404, "active_pilot_session_required")
+    if not mode_enabled(row["mode"]):
+        fail(404,"not_found")
     # Creator revocation also stops issuing grants to every recipient.
     authorize(cur, school, row["creator_id"])
     return row
@@ -249,6 +268,8 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
         sessions = []
         from fastapi import HTTPException
         for row in rows:
+            if not mode_enabled(row["mode"]):
+                continue
             try:
                 authorize(cur,school,row["creator_id"])
             except HTTPException as exc:
@@ -258,6 +279,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
             sessions.append(public(row,identity))
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
         "can_announce":principal and lifecycle_ready,"can_start_room":lifecycle_ready,"sessions":sessions,
+        "can_start_radio":lifecycle_ready and mode_enabled("radio"),"can_start_intercom":lifecycle_ready and mode_enabled("intercom"),
         "native_delivery_verified":False,"revocation_verified":False})
 
 
@@ -266,6 +288,8 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
     from trust_voice_group_video import _configured
     identity = prepare(school, authorization)
     ref=session_ref(authorization,identity)
+    if not mode_enabled(body.mode):
+        fail(404,"not_found")
     with get_db() as conn:
         cur = conn.cursor()
         principal = authorize(cur,school,identity)
@@ -280,7 +304,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
             (school,identity,str(body.client_id)))
         row=cur.fetchone()
         if row:
-            if row["mode"] != body.mode or row["written_instruction"] != body.written_instruction:
+            if row["mode"] != body.mode or row["written_instruction"] != body.written_instruction or row.get("endpoint_label","") != body.endpoint_label:
                 fail(409,"client_id_conflict")
             return json_response({"ok":True,"session":public(row,identity),"created":False})
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_test_live_media
@@ -290,14 +314,16 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         cur.execute("SELECT identity_id FROM ("+ROLE_SQL+") q WHERE q.kind='admin'",
                     (POLICY_VERSION,POLICY_VERSION,school))
         recipients={str(r["identity_id"]) for r in cur.fetchall()}
+        if body.mode=="intercom":
+            recipients=intercom_recipients(cur,school,identity,body.endpoint_label,recipients)
         if identity not in recipients or len(recipients)>10:
             fail(409,"pilot_administrator_roster_limit")
         sid=str(uuid.uuid4())
         cur.execute("""INSERT INTO verifyd_safety_test_live_media
-            (school_id,session_id,creator_id,client_id,mode,written_instruction,expires_at)
-            VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()+%s) RETURNING *""",
+            (school_id,session_id,creator_id,client_id,mode,written_instruction,expires_at,endpoint_label)
+            VALUES (%s,%s,%s,%s,%s,%s,clock_timestamp()+%s,%s) RETURNING *""",
             (school,sid,identity,str(body.client_id),body.mode,body.written_instruction,
-             timedelta(minutes=SESSION_MINUTES)))
+             timedelta(minutes=SESSION_MINUTES),body.endpoint_label))
         row=cur.fetchone()
         for member in sorted(recipients):
             cur.execute("""INSERT INTO verifyd_safety_test_live_media_members
@@ -364,3 +390,78 @@ def close(school: str, sid: uuid.UUID, tasks: BackgroundTasks, authorization: Op
     tasks.add_task(_delete_room_quietly,room_name(school,sid))
     return json_response({"ok":True,"closed":True,"media_disconnection_verified":False,
                           "emergency_status_changed":False})
+
+
+def intercom_recipients(cur, school, identity, label, admins):
+    cur.execute("SELECT to_regclass('verifyd_safety_comms_setup') AS registry")
+    if not (cur.fetchone() or {}).get("registry"):
+        fail(409,"intercom_assignment_required")
+    cur.execute("""SELECT settings FROM verifyd_safety_comms_setup
+      WHERE school_id=%s AND channel='school' AND tool='intercom'""",(school,))
+    matches=[a for a in ((cur.fetchone() or {}).get("settings") or {}).get("assignments",[]) if a.get("label")==label]
+    if len(matches)!=1:
+        fail(409,"intercom_assignment_required")
+    target=matches[0].get("staff_id")
+    if target not in admins or target==identity:
+        fail(403,"intercom_target_not_authorized")
+    return {identity,target}
+
+
+async def set_radio_floor(room, target=None):
+    from livekit import api
+    from trust_voice_group_video import _livekit_api_url, _livekit_key, _livekit_secret
+    async with api.LiveKitAPI(_livekit_api_url(),api_key=_livekit_key(),api_secret=_livekit_secret()) as client:
+        async def people():
+            return (await client.room.list_participants(api.ListParticipantsRequest(room=room))).participants
+        for p in await people():
+            if p.permission.can_publish or p.permission.can_publish_data or p.permission.can_publish_sources:
+                await client.room.update_participant(api.UpdateParticipantRequest(room=room,identity=p.identity,
+                    permission=api.ParticipantPermission(can_subscribe=True,can_publish=False,can_publish_data=False,can_publish_sources=[])))
+        current=await people()
+        if any(p.permission.can_publish or p.permission.can_publish_data or p.permission.can_publish_sources for p in current):
+            return False
+        if target is None:
+            return True
+        if not any(p.identity==target for p in current):
+            return False
+        await client.room.update_participant(api.UpdateParticipantRequest(room=room,identity=target,
+            permission=api.ParticipantPermission(can_subscribe=True,can_publish=True,can_publish_data=False,can_publish_sources=[api.TrackSource.MICROPHONE])))
+        current=await people()
+        publishers=[p for p in current if p.permission.can_publish or p.permission.can_publish_sources]
+        return len(publishers)==1 and publishers[0].identity==target and list(publishers[0].permission.can_publish_sources)==[api.TrackSource.MICROPHONE] and not any(p.permission.can_publish_data for p in current)
+
+
+@router.post("/schools/{school}/test-live-media/sessions/{sid}/floor/{action}")
+def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","release"],authorization:Optional[str]=Header(None)):
+    import asyncio
+    identity=prepare(school,authorization)
+    ref=session_ref(authorization,identity)
+    failed=False
+    with get_db() as conn:
+        cur=conn.cursor()
+        authorize(cur,school,identity)
+        ensure(cur)
+        require_worker(cur)
+        row=member_session(cur,school,sid,identity)
+        if row["mode"]!="radio":
+            fail(403,"radio_session_required")
+        record_grant(cur,school,sid,identity,ref)
+        if row.get("floor_owner") and row["floor_owner"]!=identity:
+            fail(409,"radio_floor_busy")
+        room=room_name(school,sid)
+        target=sha256((room+"/"+identity).encode()).hexdigest() if action=="acquire" else None
+        try:
+            verified=asyncio.run(asyncio.wait_for(set_radio_floor(room,target),timeout=5))
+        except Exception:
+            verified=False
+        if not verified:
+            cur.execute("UPDATE verifyd_safety_test_live_media SET closed_at=clock_timestamp() WHERE session_id=%s",(str(sid),))
+            failed=True
+        elif action=="acquire":
+            cur.execute("""UPDATE verifyd_safety_test_live_media SET floor_owner=%s,
+                floor_expires_at=clock_timestamp()+interval '15 seconds' WHERE session_id=%s""",(identity,str(sid)))
+        else:
+            cur.execute("UPDATE verifyd_safety_test_live_media SET floor_owner=NULL,floor_expires_at=NULL WHERE session_id=%s",(str(sid),))
+    if failed:
+        fail(503,"radio_floor_failed_room_closed")
+    return json_response({"ok":True,"granted":action=="acquire","lease_seconds":15 if action=="acquire" else 0})
