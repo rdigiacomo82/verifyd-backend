@@ -387,6 +387,21 @@ class PilotPolicy(unittest.TestCase):
              patch.object(pilot,"district_contact",side_effect=HTTPException(403)):
             self.assertTrue(pilot.invalid_room(cur,row))
 
+    def test_intercom_auto_listen_is_receive_only_and_not_an_answer(self):
+        row={"mode":"intercom","creator_id":"principal","acknowledged_at":None}
+        rights=pilot.intercom_connection_rights(row,"recipient",True)
+        self.assertTrue(rights["can_subscribe"])
+        self.assertFalse(rights["can_publish"])
+        self.assertFalse(rights["can_publish_data"])
+        self.assertEqual(rights["can_publish_sources"],[])
+        self.assertIsNone(row["acknowledged_at"])
+        self.assertTrue(pilot.intercom_connection_rights(row,"principal",False)["can_publish"])
+        for mode in ("announcement","radio","response_room","trip"):
+            with self.assertRaises(HTTPException):
+                pilot.intercom_connection_rights({**row,"mode":mode},"recipient",True)
+        with self.assertRaises(HTTPException):
+            pilot.intercom_connection_rights(row,"principal",True)
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
