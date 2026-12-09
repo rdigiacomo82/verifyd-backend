@@ -122,23 +122,27 @@ def intercom_adults(cur,school):
     return {str(r["identity_id"]) for r in cur.fetchall()}
 
 
-def intercom_targets(cur,school):
+def intercom_targets(cur,school,label):
     adults=intercom_adults(cur,school)
     if not student_intercom_enabled():
         return adults
-    cur.execute("SELECT identity_id FROM ("+ROLE_SQL+") q WHERE q.kind='student'",(POLICY_VERSION,POLICY_VERSION,school))
-    candidates=cur.fetchall()
-    for row in candidates:
-        identity=str(row["identity_id"])
-        try:
-            student_intercom_member(cur,school,identity)
-        except HTTPException as exc:
-            if exc.status_code in (401,403,404,409):
-                continue
+    cur.execute("SELECT to_regclass('verifyd_safety_comms_setup') AS registry")
+    if not (cur.fetchone() or {}).get("registry"):
+        return adults
+    cur.execute("""SELECT settings FROM verifyd_safety_comms_setup
+      WHERE school_id=%s AND channel='school' AND tool='intercom'""",(school,))
+    assignments=((cur.fetchone() or {}).get("settings") or {}).get("assignments",[])
+    matches=[a.get("staff_id") for a in assignments if a.get("label")==label]
+    if len(matches)!=1 or not matches[0] or matches[0] in adults:
+        return adults
+    try:
+        student_intercom_member(cur,school,matches[0])
+    except HTTPException as exc:
+        if exc.status_code not in (401,403,404,409):
             raise
-        adults.add(identity)
+    else:
+        adults.add(matches[0])
     return adults
-
 
 def ensure(cur):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_safety_test_live_media_v1'))")
@@ -232,7 +236,7 @@ def invalid_room(cur, row):
                 return True
         if row["mode"] in {"intercom","radio"}:
             ids={m["identity_id"] for m in members}
-            expected=(intercom_recipients(cur,school,row["creator_id"],row["endpoint_label"],intercom_targets(cur,school))
+            expected=(intercom_recipients(cur,school,row["creator_id"],row["endpoint_label"],intercom_targets(cur,school,row["endpoint_label"]))
                       if row["mode"]=="intercom" else radio_recipients(cur,school,row["creator_id"],ids))
             if expected!=ids:
                 return True
@@ -450,7 +454,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         if body.mode=="trip":
             recipients,students,deadline=trip_roster(cur,school,identity,recipients)
         if body.mode=="intercom":
-            recipients=intercom_recipients(cur,school,identity,body.endpoint_label,intercom_targets(cur,school))
+            recipients=intercom_recipients(cur,school,identity,body.endpoint_label,intercom_targets(cur,school,body.endpoint_label))
             for target in recipients-{identity}:
                 try:
                     intercom_member_role(cur,school,target)
