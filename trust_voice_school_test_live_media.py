@@ -139,8 +139,14 @@ def invalid_room(cur, row):
         members=cur.fetchall()
         for member in members:
             authorize(cur,school,member["identity_id"])
+        if row["mode"] in {"intercom","radio"}:
+            ids={m["identity_id"] for m in members}
+            expected=(intercom_recipients(cur,school,row["creator_id"],row["endpoint_label"],ids)
+                      if row["mode"]=="intercom" else radio_recipients(cur,school,row["creator_id"],ids))
+            if expected!=ids:
+                return True
     except HTTPException as exc:
-        if exc.status_code in (401,403,404):
+        if exc.status_code in (401,403,404,409):
             return True
         raise
     cur.execute("""SELECT 1 FROM verifyd_safety_test_live_media_grants g
@@ -316,6 +322,8 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
         recipients={str(r["identity_id"]) for r in cur.fetchall()}
         if body.mode=="intercom":
             recipients=intercom_recipients(cur,school,identity,body.endpoint_label,recipients)
+        elif body.mode=="radio":
+            recipients=radio_recipients(cur,school,identity,recipients)
         if identity not in recipients or len(recipients)>10:
             fail(409,"pilot_administrator_roster_limit")
         sid=str(uuid.uuid4())
@@ -390,6 +398,24 @@ def close(school: str, sid: uuid.UUID, tasks: BackgroundTasks, authorization: Op
     tasks.add_task(_delete_room_quietly,room_name(school,sid))
     return json_response({"ok":True,"closed":True,"media_disconnection_verified":False,
                           "emergency_status_changed":False})
+
+
+def radio_recipients(cur,school,identity,admins):
+    cur.execute("SELECT to_regclass('verifyd_safety_comms_setup') AS registry")
+    if not (cur.fetchone() or {}).get("registry"):
+        fail(409,"radio_roster_required")
+    cur.execute("""SELECT settings FROM verifyd_safety_comms_setup
+      WHERE school_id=%s AND channel='school' AND tool='radio'""",(school,))
+    settings=(cur.fetchone() or {}).get("settings") or {}
+    selected=set(settings.get("individuals",[]))
+    for group in settings.get("groups",[]):
+        selected.update(group.get("members",[]))
+    if not selected or not selected.issubset(admins):
+        fail(409,"radio_administrator_roster_required")
+    result=selected|{identity}
+    if len(result)<2 or identity not in admins:
+        fail(409,"radio_administrator_roster_required")
+    return result
 
 
 def intercom_recipients(cur, school, identity, label, admins):
