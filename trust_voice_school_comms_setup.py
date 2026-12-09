@@ -106,10 +106,10 @@ def ensure(cur):
         PRIMARY KEY(school_id,channel,tool))""")
 
 def roster(cur,sid):
-    cur.execute("SELECT q.identity_id,q.kind,i.handle FROM ("+ROLE_SQL+
+    cur.execute("SELECT q.identity_id,q.kind,i.handle,CASE WHEN q.kind='admin' THEN CASE WHEN EXISTS (SELECT 1 FROM verifyd_safety_training_members m WHERE m.school_id=%s AND m.identity_id=q.identity_id AND m.role='principal') THEN 'principal' ELSE 'approved_admin' END ELSE NULL END AS admin_kind FROM ("+ROLE_SQL+
         ") q JOIN verifyd_identities i ON i.id=q.identity_id WHERE q.kind IN ('admin','response','staff','student') AND (q.kind='student' OR i.email_verified) ORDER BY i.handle",
-        (POLICY_VERSION,POLICY_VERSION,sid))
-    return [{"identity_id":str(x["identity_id"]),"role":x["kind"],"handle":str(x["handle"])} for x in cur.fetchall()]
+        (sid,POLICY_VERSION,POLICY_VERSION,sid))
+    return [{"identity_id":str(x["identity_id"]),"role":x["kind"],"handle":str(x["handle"]),"admin_kind":x.get("admin_kind")} for x in cur.fetchall()]
 
 def validate(tool,channel,settings,people):
     model=MODELS[tool].model_validate(settings)
