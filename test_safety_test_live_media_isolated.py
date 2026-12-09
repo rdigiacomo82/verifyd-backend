@@ -216,6 +216,59 @@ class PilotPolicy(unittest.TestCase):
         with self.assertRaises(HTTPException):
             pilot.trip_roster(cur,"school","caller",{"caller"})
 
+    def test_radio_renewal_bound_to_verified_lease_and_session(self):
+        import uuid
+        from contextlib import nullcontext
+        sid,lease=uuid.uuid4(),uuid.uuid4()
+        cur=MagicMock()
+        conn=MagicMock()
+        conn.cursor.return_value=cur
+        row={"mode":"radio","floor_owner":"admin","floor_id":lease,
+             "floor_session_ref":"trusted-session","floor_ready":True}
+        cur.fetchone.return_value={"fresh":True}
+        with patch.object(pilot,"prepare",return_value="admin"), \
+             patch.object(pilot,"session_ref",return_value="trusted-session"), \
+             patch.object(pilot,"get_db",side_effect=lambda:nullcontext(conn)), \
+             patch.object(pilot,"authorize"),patch.object(pilot,"ensure"), \
+             patch.object(pilot,"require_worker"),patch.object(pilot,"record_grant"), \
+             patch.object(pilot,"member_session",return_value=row), \
+             patch.object(pilot,"set_radio_floor") as provider:
+            body=pilot.FloorRequest(lease_id=lease)
+            result=pilot.radio_floor("school",sid,"renew",body,"Bearer synthetic")
+            self.assertIn(b'"granted":true',result.body)
+            self.assertIn(b'"lease_seconds":15',result.body)
+            self.assertIn("LEAST(expires_at",cur.execute.call_args.args[0])
+            # Repeat across multiple heartbeat periods without changing permissions.
+            for _ in range(6):
+                result=pilot.radio_floor("school",sid,"renew",body,"Bearer synthetic")
+                self.assertEqual(result.status_code,200)
+            provider.assert_not_called()
+            for field,bad in (("floor_owner","other"),("floor_id",uuid.uuid4()),
+                              ("floor_session_ref","other-device"),("floor_ready",False)):
+                original=row[field];row[field]=bad
+                with self.assertRaises(HTTPException) as exc:
+                    pilot.radio_floor("school",sid,"renew",body,"Bearer synthetic")
+                self.assertEqual(exc.exception.status_code,409)
+                row[field]=original
+            cur.fetchone.return_value={"fresh":False}
+            with self.assertRaises(HTTPException) as exc:
+                pilot.radio_floor("school",sid,"renew",body,"Bearer synthetic")
+            self.assertEqual(exc.exception.status_code,409)
+            provider.assert_not_called()
+
+    def test_radio_speaker_status_is_not_a_publish_grant(self):
+        from datetime import datetime,timezone,timedelta
+        row={"session_id":"room","mode":"radio","written_instruction":"","expires_at":datetime.now(timezone.utc)+timedelta(minutes=1),
+             "closed_at":None,"creator_id":"principal","floor_owner":"admin","floor_speaker":"ApprovedAdmin"}
+        data=pilot.public(row,"principal")
+        self.assertTrue(data["floor_held"])
+        self.assertFalse(data["floor_is_mine"])
+        self.assertEqual(data["floor_speaker"],"ApprovedAdmin")
+        self.assertFalse(pilot.permissions("radio",False)["can_publish"])
+        self.assertTrue(pilot.public(row,"admin")["floor_is_mine"])
+        row["floor_owner"]=None
+        self.assertIsNone(pilot.public(row,"admin")["floor_speaker"])
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
