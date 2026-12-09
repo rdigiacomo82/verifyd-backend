@@ -331,7 +331,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
                 if row["mode"]=="intercom" and invalid_room(cur,{**row,"expired":False}):
                     continue
             except HTTPException as exc:
-                if exc.status_code == 403:
+                if exc.status_code in (401,403,404,409):
                     continue
                 raise
             sessions.append(public(row,identity))
