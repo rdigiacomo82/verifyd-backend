@@ -377,6 +377,39 @@ def member_session(cur, school, sid, identity, *, student_device=False):
     return row
 
 
+def available_intercom_endpoints(cur,school,identity,principal):
+    if not mode_enabled("intercom"):
+        return []
+    cur.execute("SELECT to_regclass('verifyd_safety_comms_setup') AS registry")
+    if not (cur.fetchone() or {}).get("registry"):
+        return []
+    cur.execute("""SELECT settings FROM verifyd_safety_comms_setup
+        WHERE school_id=%s AND channel='school' AND tool='intercom'""",(school,))
+    assignments=((cur.fetchone() or {}).get("settings") or {}).get("assignments",[])
+    adults=intercom_adults(cur,school)
+    result=[]
+    seen=set()
+    for assignment in assignments:
+        label=assignment.get("label","")
+        target=assignment.get("staff_id")
+        if not label or label in seen or target==identity or sum(a.get("label")==label for a in assignments)!=1:
+            continue
+        seen.add(label)
+        try:
+            if target in adults:
+                kind,_=intercom_member_role(cur,school,target)
+            elif principal and student_intercom_enabled():
+                kind,_=student_intercom_member(cur,school,target)
+            else:
+                continue
+        except HTTPException as exc:
+            if exc.status_code in (401,403,404,409):
+                continue
+            raise
+        result.append({"label":label,"recipient_role":kind,"receive_only":kind=="student"})
+    return result
+
+
 def json_response(obj):
     return JSONResponse(jsonable_encoder(obj), headers={"Cache-Control":"no-store"})
 
@@ -410,10 +443,11 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
                     continue
                 raise
             sessions.append(public(row,identity))
+        endpoints=available_intercom_endpoints(cur,school,identity,principal) if admin and lifecycle_ready else []
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
         "can_announce":admin and principal and lifecycle_ready,"can_start_room":admin and lifecycle_ready,"sessions":sessions,
         "can_start_radio":admin and lifecycle_ready and mode_enabled("radio"),"radio_floor_renewal":True,"can_start_intercom":admin and lifecycle_ready and mode_enabled("intercom"),
-        "can_receive_intercom":lifecycle_ready and mode_enabled("intercom"),"intercom_adult_roles_enabled":extended_intercom_enabled(),"intercom_recipient_only":not admin,
+        "can_receive_intercom":lifecycle_ready and mode_enabled("intercom"),"intercom_endpoints":endpoints,"intercom_student_receive_available":student_intercom_enabled(),"intercom_adult_roles_enabled":extended_intercom_enabled(),"intercom_recipient_only":not admin,
         "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),
         "native_delivery_verified":False,"revocation_verified":False})
 
