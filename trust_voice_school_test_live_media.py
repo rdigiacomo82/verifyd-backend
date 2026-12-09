@@ -227,7 +227,9 @@ def invalid_room(cur, row):
           WHERE school_id=%s AND session_id=%s""",(school,sid))
         members=cur.fetchall()
         for member in members:
-            authorize_media_member(cur,school,member["identity_id"],row["mode"],allow_student=True)
+            kind,_=authorize_media_member(cur,school,member["identity_id"],row["mode"],allow_student=True)
+            if kind=="student" and not creator_principal:
+                return True
         if row["mode"]=="trip":
             ids={m["identity_id"] for m in members}
             staff,students,deadline=trip_roster(cur,school,row["creator_id"],ids)
