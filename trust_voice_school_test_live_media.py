@@ -250,7 +250,7 @@ def public(row, identity):
 
 
 def member_session(cur, school, sid, identity):
-    cur.execute("""SELECT s.*,m.acknowledged_at FROM verifyd_safety_test_live_media s
+    cur.execute("""SELECT s.*,m.acknowledged_at, s.floor_expires_at<=clock_timestamp() AS floor_expired FROM verifyd_safety_test_live_media s
         JOIN verifyd_safety_test_live_media_members m USING(school_id,session_id)
         WHERE s.school_id=%s AND s.session_id=%s AND m.identity_id=%s
         AND s.closed_at IS NULL AND s.expires_at>clock_timestamp() FOR SHARE OF s""",
@@ -302,7 +302,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
         "can_announce":principal and lifecycle_ready,"can_start_room":lifecycle_ready,"sessions":sessions,
         "can_start_radio":lifecycle_ready and mode_enabled("radio"),"can_start_intercom":lifecycle_ready and mode_enabled("intercom"),
-        "can_start_trip":lifecycle_ready and mode_enabled("trip"),
+        "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),
         "native_delivery_verified":False,"revocation_verified":False})
 
 
