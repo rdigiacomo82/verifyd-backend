@@ -5,6 +5,7 @@ on:
       - 'trust_voice_school_test_live_media.py'
       - 'trust_voice_school_live_comms.py'
       - 'test_safety_test_live_media_isolated.py'
+      - 'test_safety_media_migration_sdk.py'
       - '.github/workflows/safety-test-live-media.yml'
 jobs:
   isolated-policy:
@@ -17,3 +18,29 @@ jobs:
       - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3'
       - run: python -m py_compile trust_voice_school_test_live_media.py trust_voice_school_live_comms.py
       - run: python -m unittest -v test_safety_test_live_media_isolated
+
+  postgres-sdk:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: safety_test
+          POSTGRES_PASSWORD: disposable-only
+          POSTGRES_DB: safety_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SAFETY_TEST_POSTGRES_DSN: postgresql://safety_test:disposable-only@127.0.0.1:5432/safety_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9.0' 'livekit-api==1.2.1'
+      - run: python -m unittest -v test_safety_media_migration_sdk
