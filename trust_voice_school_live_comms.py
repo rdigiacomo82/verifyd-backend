@@ -116,3 +116,5 @@ router.include_router(school_calls_router)
 # Separately gated synthetic Test School media pilot; does not enable live emergency delivery.
 from trust_voice_school_test_live_media import router as test_live_media_router
 router.include_router(test_live_media_router)
+from trust_voice_school_native_media import router as native_school_media_router
+router.include_router(native_school_media_router)
