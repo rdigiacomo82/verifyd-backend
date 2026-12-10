@@ -151,5 +151,140 @@ class SetupContract(unittest.TestCase):
             cur.execute("UPDATE verifyd_safety_district_invitations SET revoked_at=NOW() WHERE invitation_id='inv'")
             self.assertEqual(self.district.dashboard_schools(cur,"district","d"),[])
 
+
+class DistrictOnboardingContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not URL:
+            raise unittest.SkipTest("requires disposable PostgreSQL database")
+        cls.namespace="test_district_onboard_"+uuid.uuid4().hex
+        with psycopg2.connect(URL) as conn:
+            conn.cursor().execute("CREATE SCHEMA "+cls.namespace)
+        @contextmanager
+        def db():
+            conn=psycopg2.connect(URL,cursor_factory=RealDictCursor,options="-c search_path="+cls.namespace)
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+        cls.db=staticmethod(db)
+        with db() as conn:
+            cur=conn.cursor()
+            cur.execute("""CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,handle TEXT,handle_lower TEXT,
+                email_lower TEXT,status TEXT,email_verified BOOLEAN);
+                CREATE TABLE verifyd_safety_training_schools(school_id TEXT PRIMARY KEY,school_name TEXT);
+                CREATE TABLE verifyd_safety_training_members(school_id TEXT,identity_id TEXT,role TEXT);
+                INSERT INTO verifyd_safety_training_schools VALUES('school_a','Fictional School');
+                INSERT INTO verifyd_identities VALUES
+                    ('p','principal','principal','p@example.invalid','active',TRUE),
+                    ('d','district','district','d@example.invalid','active',TRUE),
+                    ('e','existing','existing','e@example.invalid','active',TRUE),
+                    ('owner','owner','owner','owner@example.invalid','active',TRUE);
+                INSERT INTO verifyd_safety_training_members VALUES('school_a','p','principal');""")
+        def load(name,modules):
+            spec=importlib.util.spec_from_file_location(name,ROOT/(name+".py"))
+            mod=importlib.util.module_from_spec(spec)
+            with patch.dict(sys.modules,{**modules,name:mod}):
+                spec.loader.exec_module(mod)
+            return mod
+        modules={"database":types.SimpleNamespace(get_db=db,is_valid_email=lambda email:"@" in email)}
+        cls.store=load("trust_voice_school_district_store",modules)
+        cls.store.ensure_schema()
+        def prepare(token):
+            with db() as conn:
+                cur=conn.cursor()
+                cur.execute("SELECT * FROM verifyd_identities WHERE id=%s AND status='active' AND email_verified",(token,))
+                row=cur.fetchone()
+                if not row:
+                    raise HTTPException(403)
+                return dict(row)
+        def admin(cur,sid,aid):
+            return "principal" if (sid,aid)==("school_a","p") else "other"
+        def operator(actor):
+            if actor["id"]!="owner":
+                raise HTTPException(403)
+        cls.api=load("trust_voice_school_district_invitations",{
+            **modules,"trust_voice_school_district_registration":types.SimpleNamespace(prepare=prepare),
+            "trust_voice_school_safety_training":types.SimpleNamespace(_operator=operator),
+            "trust_voice_school_safety_registration":types.SimpleNamespace(_school_admin=admin),
+            "trust_voice_school_comms_extensions_policy":types.SimpleNamespace(enabled=lambda sid,tool:sid=="school_a")})
+        cls.env=patch.dict(os.environ,{"VERIFYD_SAFETY_DISTRICT_INVITATIONS_ENABLED":"1","RESEND_API_KEY":""})
+        cls.env.start()
+        with db() as conn:
+            cur=conn.cursor()
+            cur.execute("""INSERT INTO verifyd_safety_districts(district_id,display_name,verified_at,verified_by)
+                VALUES('district','Fictional District',NOW(),'owner');
+                INSERT INTO verifyd_safety_district_school_links(school_id,district_id,proposed_by,
+                school_accepted_at,district_accepted_at,verified_at,verified_by,dashboard_allowed)
+                VALUES('school_a','district','p',NOW(),NOW(),NOW(),'owner',TRUE)""")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.stop()
+        with psycopg2.connect(URL) as conn:
+            conn.cursor().execute("DROP SCHEMA "+cls.namespace+" CASCADE")
+
+    def test_invitation_identity_and_independent_member_workflow(self):
+        api=self.api
+        with self.assertRaises(HTTPException) as err:
+            api.invite("school_a",api.Invite(full_name="Example Person",email="e@example.invalid",handle="district",role="deputy"),"p")
+        self.assertEqual(err.exception.status_code,422)
+        result=api.invite("school_a",api.Invite(full_name="Example Person",email="e@example.invalid",role="deputy"),"p")
+        iid=result["invitation_id"]
+        self.assertFalse(result["school_access_granted"])
+        self.assertEqual(result["handle_status"],"assigned_after_verification")
+        self.assertEqual(api.my_invites("d")["invitations"],[])
+        self.assertEqual(api.my_invites("e")["invitations"][0]["linked_district_id"],"district")
+        body=api.MemberRequest(authority_reference="https://example.invalid/authority")
+        with self.assertRaises(HTTPException):
+            api.request_membership(iid,body,"d")
+        api.request_membership(iid,body,"e")
+        self.assertEqual(api.member_requests("owner")["requests"][0]["invitation_id"],iid)
+        with self.assertRaises(HTTPException):
+            api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        with self.assertRaises(HTTPException):
+            api.review_membership(iid,api.MemberDecision(decision="approve"),"owner")
+        with self.assertRaises(HTTPException):
+            api.review_membership(iid,api.MemberDecision(decision="approve",authority_verified=True),"p")
+        api.review_membership(iid,api.MemberDecision(decision="approve",authority_verified=True),"owner")
+        with self.db() as conn:
+            cur=conn.cursor()
+            self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
+            cur.execute("UPDATE verifyd_safety_district_members SET accepted_at=NOW() WHERE identity_id='e'")
+        api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        with self.db() as conn:
+            cur=conn.cursor()
+            self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
+            cur.execute("SELECT handle_lower FROM verifyd_safety_district_invitations WHERE invitation_id=%s",(iid,))
+            self.assertEqual(cur.fetchone()["handle_lower"],"existing")
+        api.approve("school_a",iid,"p")
+        with self.db() as conn:
+            self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),["school_a"])
+        api.revoke("school_a",iid,"p")
+        with self.db() as conn:
+            self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),[])
+
+    def test_auto_handle_shape_and_otp_delegation(self):
+        import re
+        api=self.api
+        for role,prefix in (("superintendent","SUP"),("deputy","DEP"),("safety_coordinator","DSC"),("communications","DCS")):
+            self.assertRegex(api.new_district_handle(role),r"^VFD_"+prefix+r"[0-9A-F]{12}$")
+        from unittest.mock import Mock
+        claim=Mock(return_value={"created":True,"identity":{"handle":"@VFD_SUP123456789ABC"}})
+        avail=Mock(return_value={"available":True})
+        identity=types.SimpleNamespace(claim_identity=claim,ClaimIdentityRequest=lambda **kw:kw,handle_availability=avail)
+        payload=api.InviteClaim(invitation_id="dinv_"+"a"*32,email="d@example.invalid",code="123456",display_name="Example Person",confirm_registration=True)
+        with patch.dict(sys.modules,{"trust_voice_identity":identity}),patch.object(api,"onboarding_invitation",return_value=("d@example.invalid",{"role":"superintendent","handle_lower":""})):
+            result=api.invitation_registration_claim(payload)
+            self.assertFalse(result["school_access_granted"])
+            self.assertEqual(claim.call_args.args[0]["code"],"123456")
+            self.assertEqual(claim.call_args.args[0]["email"],"d@example.invalid")
+        claim.reset_mock()
+        with patch.dict(sys.modules,{"trust_voice_identity":identity}),patch.object(api,"onboarding_invitation",return_value=("d@example.invalid",{"role":"superintendent","handle_lower":"district"})):
+            with self.assertRaises(HTTPException):
+                api.invitation_registration_claim(payload)
+        claim.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()
