@@ -19,6 +19,8 @@ import re
 import ssl
 import sys
 import time
+
+import psycopg2
 from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr
@@ -38,6 +40,8 @@ _REPLAY_BATCH = 12
 # Single-run, non-sensitive diagnostic stage. Never log messages, addresses,
 # server responses or IMAP provider exception texts in production logs.
 _STAGE = "startup"
+_SCHEMA_READY = False
+_INITIAL_RETRY_BUDGET_SECONDS = 90
 
 
 def _stage(name: str) -> None:
@@ -155,6 +159,9 @@ def parse_catchall(raw: bytes, trusted_hosts: frozenset[str]):
 
 
 def _schema():
+    global _SCHEMA_READY
+    if _SCHEMA_READY:
+        return
     from database import get_db
     from trust_voice_circle_email_inbound import ensure_inbound_schema
     ensure_inbound_schema()
@@ -178,6 +185,8 @@ def _schema():
             ADD COLUMN IF NOT EXISTS replay_policy_hash TEXT""")
         c.execute("""ALTER TABLE verifyd_circle_email_apex_cursor
             ADD COLUMN IF NOT EXISTS skipped_repair_version TEXT""")
+    # Set only after both schema operations have committed successfully.
+    _SCHEMA_READY = True
 
 
 def _check_cursor(mailbox_hash: str, uidvalidity: str) -> int:
@@ -654,26 +663,60 @@ def _probe_private_attachment_storage() -> None:
     log.info("Circle public-email private R2 verified=%s", passed)
 
 
-def _initial_batch_with_retry() -> dict:
-    """Retry a single initial IMAP transport timeout before any UID work.
+def _retryable_startup_error(exc, stage):
+    """Classify only errors before any UID lookup, mail write or checkpoint.
 
-    A failed ingest releases its advisory lock before returning here. Never
-    retry authentication rejection, TLS validation, database errors or any
-    timeout during UID search, message writes, checkpointing or recovery.
-    Leave those failures visible and let the next scheduled run recover.
+    libpq connection failures often have no SQLSTATE. A single startup retry
+    is acceptable for those errors except known credential/config/TLS failures.
+    Never log the exception message used for this classification.
     """
+    if stage in {"schema", "advisory_lock"} and isinstance(exc, psycopg2.OperationalError):
+        code = getattr(exc, "pgcode", None)
+        if code:
+            return code in {"08000", "08001", "08003", "08006", "57P01", "57P02", "57P03", "53300", "55P03", "40001", "40P01"}
+        message = str(exc).lower()
+        if any(term in message for term in (
+            "authentication failed", "password authentication", "no password supplied",
+            "no pg_hba.conf entry", "certificate", "ssl is required", "sslmode",
+            "invalid connection option", "invalid dsn", "invalid integer value",
+            "invalid port", "does not exist", "invalid ssl", "server does not support ssl",
+        )):
+            return False
+        return True
+    if stage in {"imap_connect", "imap_login"}:
+        return _imap_transport_error(exc)
+    return False
+
+
+def _imap_transport_error(exc):
+    # IMAP4.error (e.g. authentication rejected) and SSL verification errors
+    # are intentionally not retried.
+    return isinstance(exc, (TimeoutError, ConnectionError, imaplib.IMAP4.abort)) and not isinstance(exc, ssl.SSLError)
+
+
+def _initial_batch_with_retry() -> dict:
+    """At most one retry for a recoverable startup error; never replay UID work.
+
+    The failed transaction and advisory lock have unwound before we retry.
+    Keep the elapsed startup retry budget bounded; the scheduled next run
+    remains the fallback for persistent failures.
+    """
+    began = time.monotonic()
     for attempt in range(2):
         _stage("startup")
         try:
             result = ingest_batch()
-        except TimeoutError:
-            if attempt != 0 or _STAGE not in {"imap_connect", "imap_login"}:
+        except Exception as exc:
+            if attempt != 0 or not _retryable_startup_error(exc, _STAGE):
                 raise
-            log.warning("Hostinger initial IMAP timeout stage=%s; retrying once after 3 seconds", _STAGE)
+            if time.monotonic() - began >= _INITIAL_RETRY_BUDGET_SECONDS:
+                raise
+            log.warning("Hostinger initial retry stage=%s error=%s; retrying once after 3 seconds",
+                        _STAGE, type(exc).__name__)
             time.sleep(3)
         else:
             if attempt:
-                log.info("Hostinger initial IMAP retry completed status=%s", result["status"])
+                log.info("Hostinger initial retry completed status=%s", result["status"])
             return result
 
 
