@@ -8,6 +8,8 @@ import re
 import uuid
 import secrets
 import json
+import logging
+from urllib.error import HTTPError, URLError
 from urllib import request as urlrequest
 from typing import Optional, Literal
 from fastapi import APIRouter, Header, HTTPException
@@ -19,6 +21,7 @@ from trust_voice_school_safety_registration import _school_admin
 from trust_voice_school_comms_extensions_policy import enabled
 
 router=APIRouter(prefix="/trust-voice/school-safety",tags=["District invitations"])
+log=logging.getLogger(__name__)
 
 def fail(status,code):
     raise HTTPException(status,detail={"error":code})
@@ -45,6 +48,10 @@ def setup(authorization):
             revoked_at TIMESTAMPTZ,
             email_status TEXT NOT NULL DEFAULT 'pending'
         )""")
+        cur.execute("""ALTER TABLE verifyd_safety_district_invitations
+            ADD COLUMN IF NOT EXISTS email_attempts INTEGER NOT NULL DEFAULT 1,
+            ADD COLUMN IF NOT EXISTS email_last_attempt_at TIMESTAMPTZ,
+            ADD COLUMN IF NOT EXISTS email_failure_category TEXT""")
         cur.execute("""CREATE INDEX IF NOT EXISTS district_invitation_school_idx
             ON verifyd_safety_district_invitations(school_id,created_at)""")
         cur.execute("""CREATE INDEX IF NOT EXISTS district_invitation_email_idx
@@ -86,6 +93,34 @@ def member(cur,did,aid,role):
         (did,aid,role))
     return bool(cur.fetchone())
 
+def send_invitation_email(iid,email):
+    # Stable provider idempotency key and identical message for all retries.
+    # Never log recipients, message contents, URLs, provider bodies or secrets.
+    try:
+        key=os.getenv("RESEND_API_KEY","").strip()
+        if not key:
+            return "failed","resend_not_configured"
+        data=json.dumps({"from":"VeriFYD Safety <noreply@vfvid.com>","to":[email],
+            "subject":"VeriFYD Safety district invitation",
+            "text":"A school principal has invited you to register as a district representative. Sign in with this verified email at https://vfvid.com/Safety/district/setup?invitation="+iid+" . If you have no account, verify your email to receive a new handle. Independent district verification and school approval are required. No school access has been granted."}).encode()
+        req=urlrequest.Request("https://api.resend.com/emails",data=data,method="POST",
+            headers={"Authorization":"Bearer "+key,"Content-Type":"application/json",
+                "User-Agent":"VeriFYD-Safety-Transactional/1.0","Idempotency-Key":iid})
+        with urlrequest.urlopen(req,timeout=8) as resp:
+            if not 200<=resp.status<300:
+                return "failed","provider_rejected"
+            provider_id=json.loads(resp.read(4096)).get("id")
+            if not provider_id:
+                return "failed","provider_response_missing_id"
+        return "provider_accepted",None
+    except HTTPError as exc:
+        return "failed","provider_http_"+str(exc.code) if 400<=exc.code<=599 else "provider_http_other"
+    except (URLError,TimeoutError):
+        return "failed","provider_network_error"
+    except Exception:
+        return "failed","provider_other_error"
+
+
 @router.post("/schools/{school_id}/district-invitations")
 def invite(school_id:str,payload:Invite,authorization:Optional[str]=Header(default=None)):
     actor=setup(authorization);aid=str(actor["id"])
@@ -99,46 +134,49 @@ def invite(school_id:str,payload:Invite,authorization:Optional[str]=Header(defau
     with get_db() as conn:
         cur=conn.cursor();principal(cur,school_id,aid)
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_invites:"+school_id,))
-        cur.execute("""SELECT COUNT(*) AS n FROM verifyd_safety_district_invitations
-            WHERE school_id=%s AND created_at>NOW()-interval '24 hours'""",(school_id,))
-        if cur.fetchone()["n"]>=5:
-            fail(429,"district_invitation_daily_limit")
-        cur.execute("""SELECT 1 FROM verifyd_safety_district_invitations
+        cur.execute("""SELECT *,COALESCE(email_last_attempt_at,created_at)>NOW()-interval '60 seconds' AS cooling
+            FROM verifyd_safety_district_invitations
             WHERE school_id=%s AND email=%s AND revoked_at IS NULL
-            AND (approved_at IS NOT NULL OR expires_at>NOW())""",(school_id,email))
-        if cur.fetchone():
-            fail(409,"existing_invitation")
-        # Optional supplied handle must belong to the exact verified invited email.
-        # Never disclose the handle of an unrelated account.
-        if handle:
-            cur.execute("""SELECT 1 FROM verifyd_identities WHERE email_lower=%s
-                AND handle_lower=%s AND status='active' AND email_verified""",(email,handle))
-            if not cur.fetchone():
-                fail(422,"invitation_handle_email_mismatch")
-        iid="dinv_"+uuid.uuid4().hex
-        cur.execute("""INSERT INTO verifyd_safety_district_invitations
-            (invitation_id,school_id,invited_by,full_name,email,handle_lower,role)
-            VALUES(%s,%s,%s,%s,%s,%s,%s)""",(iid,school_id,aid,name,email,handle,payload.role))
-    # Generic sign-in URL; no bearer token or personally identifying data in link.
-    # Verified email matching is mandatory on acceptance.
-    status="failed"
-    try:
-        key=os.getenv("RESEND_API_KEY","").strip()
-        if key:
-            data=json.dumps({"from":"VeriFYD Safety <noreply@vfvid.com>","to":[email],
-                "subject":"VeriFYD Safety district invitation",
-                "text":"A school principal has invited you to register as a district representative. Sign in with this verified email at https://vfvid.com/Safety/district/setup?invitation="+iid+" . If you have no account, verify your email to receive a new handle. Independent district verification and school approval are required. No school access has been granted."}).encode()
-            req=urlrequest.Request("https://api.resend.com/emails",data=data,method="POST",
-                headers={"Authorization":"Bearer "+key,"Content-Type":"application/json",
-                "Idempotency-Key":iid})
-            with urlrequest.urlopen(req,timeout=8) as resp:
-                if 200<=resp.status<300 and json.loads(resp.read(4096)).get("id"):
-                    status="provider_accepted"
-    except Exception:
-        pass
+            AND (approved_at IS NOT NULL OR expires_at>NOW()) FOR UPDATE""",(school_id,email))
+        existing=cur.fetchone()
+        retry=False
+        if existing:
+            # Only recover a failed, unaccepted, unchanged invitation. Do not
+            # create another record, extend expiration or grant any access.
+            if (existing["email_status"]!="failed" or existing["accepted_at"] or existing["approved_at"]
+                or existing["role"]!=payload.role or existing["full_name"]!=name
+                or existing["handle_lower"]!=handle):
+                fail(409,"existing_invitation")
+            if existing["email_attempts"]>=3 or existing["cooling"]:
+                fail(429,"district_invitation_retry_limit")
+            iid=existing["invitation_id"];retry=True
+            cur.execute("""UPDATE verifyd_safety_district_invitations SET email_status='sending',
+                email_attempts=email_attempts+1,email_last_attempt_at=NOW(),email_failure_category=NULL
+                WHERE invitation_id=%s""",(iid,))
+        else:
+            cur.execute("""SELECT COUNT(*) AS n FROM verifyd_safety_district_invitations
+                WHERE school_id=%s AND created_at>NOW()-interval '24 hours'""",(school_id,))
+            if cur.fetchone()["n"]>=5:
+                fail(429,"district_invitation_daily_limit")
+            if handle:
+                cur.execute("""SELECT 1 FROM verifyd_identities WHERE email_lower=%s
+                    AND handle_lower=%s AND status='active' AND email_verified""",(email,handle))
+                if not cur.fetchone():
+                    fail(422,"invitation_handle_email_mismatch")
+            iid="dinv_"+uuid.uuid4().hex
+            cur.execute("""INSERT INTO verifyd_safety_district_invitations
+                (invitation_id,school_id,invited_by,full_name,email,handle_lower,role,email_status,email_last_attempt_at)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,'sending',NOW())""",(iid,school_id,aid,name,email,handle,payload.role))
+    status,category=send_invitation_email(iid,email)
+    if category:
+        log.warning("district_invitation_email_failed category=%s",category)
     with get_db() as conn:
-        conn.cursor().execute("UPDATE verifyd_safety_district_invitations SET email_status=%s WHERE invitation_id=%s",(status,iid))
-    return {"ok":True,"invitation_id":iid,"email_status":status,"handle_status":"provided" if handle else "assigned_after_verification","school_access_granted":False}
+        conn.cursor().execute("""UPDATE verifyd_safety_district_invitations
+            SET email_status=%s,email_failure_category=%s WHERE invitation_id=%s AND email_status='sending'""",
+            (status,category,iid))
+    return {"ok":True,"invitation_id":iid,"email_status":status,"email_retried":retry,
+            "handle_status":"provided" if handle else "assigned_after_verification","school_access_granted":False}
+
 
 @router.get("/schools/{school_id}/district-invitations")
 def school_invites(school_id:str,authorization:Optional[str]=Header(default=None)):
@@ -146,7 +184,7 @@ def school_invites(school_id:str,authorization:Optional[str]=Header(default=None
     with get_db() as conn:
         cur=conn.cursor();principal(cur,school_id,str(actor["id"]))
         cur.execute("""SELECT invitation_id,full_name,email,handle_lower,role,created_at,expires_at,
-            accepted_at,approved_at,revoked_at,email_status FROM verifyd_safety_district_invitations
+            accepted_at,approved_at,revoked_at,email_status,email_attempts,email_failure_category FROM verifyd_safety_district_invitations
             WHERE school_id=%s ORDER BY created_at DESC LIMIT 100""",(school_id,))
         rows=[dict(r) for r in cur.fetchall()]
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_safety_district_invitations
