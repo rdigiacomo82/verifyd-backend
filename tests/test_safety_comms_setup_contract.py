@@ -225,6 +225,21 @@ class DistrictOnboardingContract(unittest.TestCase):
         with psycopg2.connect(URL) as conn:
             conn.cursor().execute("DROP SCHEMA "+cls.namespace+" CASCADE")
 
+    def setUp(self):
+        # Each test must start from the same synthetic district and school.
+        # This connection is bound to the randomly named disposable CI schema
+        # created by setUpClass; never use production tables for cleanup.
+        with self.db() as conn:
+            cur=conn.cursor()
+            cur.execute("SELECT current_schema() AS name")
+            if cur.fetchone()["name"]!=self.namespace:
+                raise RuntimeError("unexpected test schema")
+            cur.execute("SELECT to_regclass('verifyd_safety_district_member_requests') AS present")
+            if cur.fetchone()["present"]:
+                cur.execute("DELETE FROM verifyd_safety_district_member_requests")
+            cur.execute("DELETE FROM verifyd_safety_district_invitations")
+            cur.execute("DELETE FROM verifyd_safety_district_members")
+
     def test_invitation_identity_and_independent_member_workflow(self):
         api=self.api
         with self.assertRaises(HTTPException) as err:
