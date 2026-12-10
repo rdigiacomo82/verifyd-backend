@@ -149,11 +149,19 @@ def school_invites(school_id:str,authorization:Optional[str]=Header(default=None
             accepted_at,approved_at,revoked_at,email_status FROM verifyd_safety_district_invitations
             WHERE school_id=%s ORDER BY created_at DESC LIMIT 100""",(school_id,))
         rows=[dict(r) for r in cur.fetchall()]
-        cur.execute("""SELECT COUNT(*) AS n FROM verifyd_safety_district_invitations
-            WHERE school_id=%s AND accepted_at IS NOT NULL AND approved_at IS NULL
+        # School-scoped outstanding invitations include those awaiting recipient
+        # action. Keep actionable principal approvals a separate count.
+        cur.execute("""SELECT COUNT(*) FILTER (WHERE accepted_at IS NOT NULL) AS approval_count,
+            COUNT(*) FILTER (WHERE accepted_at IS NULL) AS waiting_count,
+            COUNT(*) FILTER (WHERE accepted_at IS NULL AND email_status='failed') AS failed_count
+            FROM verifyd_safety_district_invitations
+            WHERE school_id=%s AND approved_at IS NULL
             AND revoked_at IS NULL AND expires_at>NOW()""",(school_id,))
-        count=cur.fetchone()["n"]
-    return {"ok":True,"invitations":rows,"pending_approval_count":count}
+        counts=cur.fetchone()
+    return {"ok":True,"invitations":rows,"pending_approval_count":counts["approval_count"],
+            "pending_recipient_count":counts["waiting_count"],
+            "pending_invitation_count":counts["approval_count"]+counts["waiting_count"],
+            "pending_email_failure_count":counts["failed_count"]}
 
 @router.get("/districts/invitations/mine")
 def my_invites(authorization:Optional[str]=Header(default=None)):

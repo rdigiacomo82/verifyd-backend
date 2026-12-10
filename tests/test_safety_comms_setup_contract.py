@@ -234,6 +234,13 @@ class DistrictOnboardingContract(unittest.TestCase):
         iid=result["invitation_id"]
         self.assertFalse(result["school_access_granted"])
         self.assertEqual(result["handle_status"],"assigned_after_verification")
+        counts=api.school_invites("school_a","p")
+        self.assertEqual(counts["pending_approval_count"],0)
+        self.assertEqual(counts["pending_recipient_count"],1)
+        self.assertEqual(counts["pending_invitation_count"],1)
+        self.assertEqual(counts["pending_email_failure_count"],1)
+        with self.assertRaises(HTTPException):
+            api.school_invites("school_a","d")
         self.assertEqual(api.my_invites("d")["invitations"],[])
         self.assertEqual(api.my_invites("e")["invitations"][0]["linked_district_id"],"district")
         body=api.MemberRequest(authority_reference="https://example.invalid/authority")
@@ -243,6 +250,7 @@ class DistrictOnboardingContract(unittest.TestCase):
         self.assertEqual(api.member_requests("owner")["requests"][0]["invitation_id"],iid)
         with self.assertRaises(HTTPException):
             api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        self.assertEqual(api.school_invites("school_a","p")["pending_recipient_count"],1)
         with self.assertRaises(HTTPException):
             api.review_membership(iid,api.MemberDecision(decision="approve"),"owner")
         with self.assertRaises(HTTPException):
@@ -253,12 +261,18 @@ class DistrictOnboardingContract(unittest.TestCase):
             self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
             cur.execute("UPDATE verifyd_safety_district_members SET accepted_at=NOW() WHERE identity_id='e'")
         api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        counts=api.school_invites("school_a","p")
+        self.assertEqual(counts["pending_approval_count"],1)
+        self.assertEqual(counts["pending_recipient_count"],0)
+        self.assertEqual(counts["pending_invitation_count"],1)
+        self.assertEqual(counts["pending_email_failure_count"],0)
         with self.db() as conn:
             cur=conn.cursor()
             self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
             cur.execute("SELECT handle_lower FROM verifyd_safety_district_invitations WHERE invitation_id=%s",(iid,))
             self.assertEqual(cur.fetchone()["handle_lower"],"existing")
         api.approve("school_a",iid,"p")
+        self.assertEqual(api.school_invites("school_a","p")["pending_invitation_count"],0)
         with self.db() as conn:
             self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),["school_a"])
         api.revoke("school_a",iid,"p")
