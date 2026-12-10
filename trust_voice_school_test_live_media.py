@@ -182,6 +182,10 @@ def ensure(cur):
       school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
       device_session_hash TEXT NOT NULL, PRIMARY KEY(session_id,identity_id,device_session_hash),
       FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_ptt_channels (
+      school_id TEXT NOT NULL, device_hash TEXT NOT NULL, identity_id TEXT NOT NULL,
+      channel_id UUID NOT NULL, ciphertext TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY(school_id,device_hash))""")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_native_media_grants (
       school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
       device_hash TEXT NOT NULL, PRIMARY KEY(session_id,identity_id,device_hash),
@@ -743,6 +747,9 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","renew","relea
         from trust_voice_school_native_media import dispatch_native_notice,native_listen_enabled
         if native_listen_enabled(school):
             tasks.add_task(dispatch_native_notice,school,str(sid),identity,True)
+        from trust_voice_school_native_media import dispatch_ptt_radio, ptt_enabled
+        if ptt_enabled(school):
+            tasks.add_task(dispatch_ptt_radio,school,str(sid),identity,lease)
     return json_response({"ok":True,"granted":action=="acquire","lease_id":lease,"lease_seconds":RADIO_LEASE_SECONDS if action=="acquire" else 0})
 
 
