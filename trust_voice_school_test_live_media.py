@@ -182,6 +182,10 @@ def ensure(cur):
       school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
       device_session_hash TEXT NOT NULL, PRIMARY KEY(session_id,identity_id,device_session_hash),
       FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_native_media_grants (
+      school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
+      device_hash TEXT NOT NULL, PRIMARY KEY(session_id,identity_id,device_hash),
+      FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media_worker (
       singleton BOOLEAN PRIMARY KEY CHECK(singleton), healthy_at TIMESTAMPTZ NOT NULL)""")
 
@@ -259,6 +263,14 @@ def invalid_room(cur, row):
           AND v.identity_id=g.identity_id AND v.revoked_at IS NULL) LIMIT 1""",(school,sid))
     if cur.fetchone():
         return True
+    if row["mode"] in {"announcement","radio","intercom"}:
+        cur.execute("""SELECT identity_id,device_hash FROM verifyd_safety_test_native_media_grants
+          WHERE school_id=%s AND session_id=%s""",(school,sid))
+        native_grants=cur.fetchall()
+        if native_grants:
+            from trust_voice_school_native_media import native_listen_enabled, native_device_valid
+            if not native_listen_enabled(school) or any(not native_device_valid(cur,school,g["identity_id"],g["device_hash"]) for g in native_grants):
+                return True
     if row["mode"]=="intercom":
         cur.execute("""SELECT identity_id,device_session_hash FROM verifyd_safety_test_student_media_grants
           WHERE school_id=%s AND session_id=%s""",(school,sid))
@@ -462,7 +474,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
 
 
 @router.post("/schools/{school}/test-live-media/sessions")
-def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = Header(None)):
+def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = Header(None), tasks: BackgroundTasks = None):
     from trust_voice_group_video import _configured
     identity = prepare(school, authorization)
     ref=session_ref(authorization,identity)
@@ -528,6 +540,10 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
             row=dict(row)
             row["acknowledged_at"]=True
         record_grant(cur,school,sid,identity,ref)
+    if tasks is not None and body.mode in {"announcement","radio","intercom"}:
+        from trust_voice_school_native_media import dispatch_native_notice, native_listen_enabled
+        if native_listen_enabled(school):
+            tasks.add_task(dispatch_native_notice,school,sid,identity)
     return json_response({"ok":True,"session":public(row,identity),"created":True})
 
 
@@ -665,7 +681,7 @@ class FloorRequest(BaseModel, extra="forbid"):
 
 
 @router.post("/schools/{school}/test-live-media/sessions/{sid}/floor/{action}")
-def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","renew","release"],body:FloorRequest,authorization:Optional[str]=Header(None)):
+def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","renew","release"],body:FloorRequest,authorization:Optional[str]=Header(None),tasks:BackgroundTasks=None):
     import asyncio
     identity=prepare(school,authorization)
     ref=session_ref(authorization,identity)
@@ -723,6 +739,10 @@ def radio_floor(school:str,sid:uuid.UUID,action:Literal["acquire","renew","relea
               floor_expires_at=LEAST(expires_at,clock_timestamp()+(%s*interval '1 second')) WHERE session_id=%s""",(RADIO_LEASE_SECONDS,str(sid)))
     if failed:
         fail(503,"radio_floor_failed_room_closed")
+    if action=="acquire" and tasks is not None:
+        from trust_voice_school_native_media import dispatch_native_notice,native_listen_enabled
+        if native_listen_enabled(school):
+            tasks.add_task(dispatch_native_notice,school,str(sid),identity,True)
     return json_response({"ok":True,"granted":action=="acquire","lease_id":lease,"lease_seconds":RADIO_LEASE_SECONDS if action=="acquire" else 0})
 
 
