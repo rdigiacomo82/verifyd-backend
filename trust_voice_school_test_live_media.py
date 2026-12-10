@@ -479,6 +479,18 @@ def trip_start_readiness(cur,school,identity):
     return {"ready":True,"adult_count":len(staff),"student_count":len(students),"return_at":end}
 
 
+def trip_assignment(cur,school,identity):
+    # Only called for a currently authorized administrator. A saved roster
+    # does not grant a media connection or disclose other students/adults.
+    cur.execute("SELECT to_regclass('verifyd_safety_comms_setup') AS registry")
+    if not (cur.fetchone() or {}).get("registry"):
+        return False
+    cur.execute("""SELECT settings FROM verifyd_safety_comms_setup
+      WHERE school_id=%s AND channel='school' AND tool='trip'""",(school,))
+    settings=(cur.fetchone() or {}).get("settings") or {}
+    return identity in settings.get("staff_ids",[]) and bool(settings.get("name","").strip())
+
+
 @router.get("/schools/{school}/test-live-media/sessions")
 def list_pilot(school: str, authorization: Optional[str] = Header(None)):
     from trust_voice_group_video import _configured
@@ -501,7 +513,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
                 continue
             try:
                 authorize(cur,school,row["creator_id"])
-                if row["mode"]=="intercom" and invalid_room(cur,{**row,"expired":False}):
+                if row["mode"] in {"intercom","trip"} and invalid_room(cur,{**row,"expired":False}):
                     continue
             except HTTPException as exc:
                 if exc.status_code in (401,403,404,409):
@@ -510,11 +522,13 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
             sessions.append(public(row,identity))
         endpoints=available_intercom_endpoints(cur,school,identity,principal) if admin and lifecycle_ready else []
         trip_ready=trip_start_readiness(cur,school,identity) if principal and lifecycle_ready and mode_enabled("trip") else {"ready":False,"reason":"trip_not_enabled_or_authorized"}
+        trip_assigned=admin and mode_enabled("trip") and trip_assignment(cur,school,identity)
+        trip_join=admin and lifecycle_ready and mode_enabled("trip") and any(s["mode"]=="trip" and not s["is_creator"] for s in sessions)
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
         "can_announce":admin and principal and lifecycle_ready,"can_start_room":admin and lifecycle_ready,"sessions":sessions,
         "can_start_radio":admin and lifecycle_ready and mode_enabled("radio"),"radio_floor_renewal":True,"can_start_intercom":admin and lifecycle_ready and mode_enabled("intercom"),
         "can_receive_intercom":lifecycle_ready and mode_enabled("intercom"),"intercom_auto_listen_available":True,"intercom_endpoints":endpoints,"intercom_student_receive_available":student_intercom_enabled(),"intercom_adult_roles_enabled":extended_intercom_enabled(),"intercom_recipient_only":not admin,
-        "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),"trip_readiness":trip_ready,"trip_max_hours":TRIP_MAX_HOURS,"trip_location_available":admin and lifecycle_ready and mode_enabled("trip") and trip_location_enabled(),
+        "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),"trip_assigned":trip_assigned,"can_join_trip":bool(trip_join and _configured()),"trip_auto_listen_available":bool(trip_join and _configured()),"trip_readiness":trip_ready,"trip_max_hours":TRIP_MAX_HOURS,"trip_location_available":admin and lifecycle_ready and mode_enabled("trip") and trip_location_enabled(),
         "native_delivery_verified":False,"revocation_verified":False})
 
 
@@ -613,8 +627,18 @@ def intercom_connection_rights(row,identity,listen_only):
     return permissions(row["mode"],row["creator_id"]==identity)
 
 
+def trip_connection_rights(row,identity,listen_only=False,trip_listen_only=False):
+    if trip_listen_only:
+        if listen_only or row["mode"]!="trip" or row["creator_id"]==identity:
+            fail(403,"trip_recipient_listen_only")
+        # member_session already checked current assigned adult membership and
+        # creator authorization. Listening does not accept attendance assignment.
+        return student_receive_permissions()
+    return intercom_connection_rights(row,identity,listen_only)
+
+
 @router.post("/schools/{school}/test-live-media/sessions/{sid}/media/connection")
-def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(None), listen_only: bool = False):
+def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(None), listen_only: bool = False, trip_listen_only: bool = False):
     from livekit import api
     from trust_voice_group_video import _configured, _livekit_url, _livekit_key, _livekit_secret
     identity=prepare(school,authorization)
@@ -624,12 +648,12 @@ def connect(school: str, sid: uuid.UUID, authorization: Optional[str] = Header(N
         ensure(cur)
         require_worker(cur)
         row=member_session(cur,school,sid,identity)
-        rights=intercom_connection_rights(row,identity,listen_only)
+        rights=trip_connection_rights(row,identity,listen_only,trip_listen_only)
         if row["mode"]=="intercom" and row["creator_id"]!=identity and not row.get("acknowledged_at") and not listen_only:
             kind,_=intercom_member_role(cur,school,identity)
             if kind!="admin":
                 fail(403,"intercom_answer_required")
-        if row["mode"]=="trip" and not row.get("acknowledged_at"):
+        if row["mode"]=="trip" and not row.get("acknowledged_at") and not trip_listen_only:
             fail(403,"trip_membership_acceptance_required")
         record_grant(cur,school,sid,identity,ref)
         if not _configured():

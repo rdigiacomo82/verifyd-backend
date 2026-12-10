@@ -249,6 +249,27 @@ class PilotPolicy(unittest.TestCase):
             attendance.assert_called_once_with(cur,"school","trip","chaperone")
             self.assertEqual(cur.execute.call_args.args[1],("current","chaperone"))
 
+    def test_trip_passive_grant_cannot_publish_or_accept_attendance(self):
+        row={"mode":"trip","creator_id":"principal","acknowledged_at":None}
+        self.assertEqual(pilot.trip_connection_rights(row,"chaperone",trip_listen_only=True),pilot.student_receive_permissions())
+        self.assertIsNone(row["acknowledged_at"])
+        self.assertTrue(pilot.trip_connection_rights(row,"chaperone")["can_publish"])
+        for mode in ("announcement","radio","intercom","response_room"):
+            with self.assertRaises(HTTPException):
+                pilot.trip_connection_rights({**row,"mode":mode},"chaperone",trip_listen_only=True)
+        with self.assertRaises(HTTPException):
+            pilot.trip_connection_rights(row,"principal",trip_listen_only=True)
+        with self.assertRaises(HTTPException):
+            pilot.trip_connection_rights(row,"chaperone",listen_only=True,trip_listen_only=True)
+
+    def test_trip_assignment_only_matches_saved_adult_id(self):
+        cur=MagicMock()
+        for identity,expected in (("assigned",True),("other",False),("child",False)):
+            cur.fetchone.side_effect=[{"registry":"present"},{"settings":{"name":"Trip","staff_ids":["assigned"],"student_ids":["child"]}}]
+            self.assertEqual(pilot.trip_assignment(cur,"school",identity),expected)
+        cur.fetchone.side_effect=[{"registry":None}]
+        self.assertFalse(pilot.trip_assignment(cur,"school","assigned"))
+
     def test_trip_staff_media_never_grants_camera(self):
         self.assertEqual(pilot.permissions("trip",True)["can_publish_sources"],["microphone"])
         self.assertFalse(pilot.mode_enabled("trip"))
