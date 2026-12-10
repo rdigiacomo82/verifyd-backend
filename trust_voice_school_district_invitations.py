@@ -49,6 +49,14 @@ def setup(authorization):
             ON verifyd_safety_district_invitations(school_id,created_at)""")
         cur.execute("""CREATE INDEX IF NOT EXISTS district_invitation_email_idx
             ON verifyd_safety_district_invitations(email)""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_district_member_requests (
+            invitation_id TEXT PRIMARY KEY REFERENCES verifyd_safety_district_invitations(invitation_id),
+            identity_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+            district_id TEXT NOT NULL REFERENCES verifyd_safety_districts(district_id),
+            authority_reference TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            reviewed_at TIMESTAMPTZ, reviewed_by TEXT REFERENCES verifyd_identities(id))""")
     return actor
 
 def principal(cur,sid,aid):
@@ -154,11 +162,21 @@ def my_invites(authorization:Optional[str]=Header(default=None)):
     handle=str(actor.get("handle_lower") or "").lower()
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT invitation_id,role,created_at,expires_at,accepted_at,approved_at
-            FROM verifyd_safety_district_invitations WHERE email=%s
-            AND (handle_lower='' OR handle_lower=%s) AND revoked_at IS NULL
-            AND (recipient_id IS NULL OR recipient_id=%s)
-            AND (approved_at IS NOT NULL OR expires_at>NOW()) ORDER BY created_at DESC LIMIT 100""",(email,handle,str(actor["id"])))
+        cur.execute("""SELECT v.invitation_id,v.role,v.created_at,v.expires_at,v.accepted_at,v.approved_at,
+            l.district_id AS linked_district_id,d.display_name AS district_name,
+            q.status AS membership_request_status,m.verified_at AS membership_verified_at,
+            m.accepted_at AS membership_accepted_at
+            FROM verifyd_safety_district_invitations v
+            LEFT JOIN verifyd_safety_district_school_links l ON l.school_id=v.school_id AND l.revoked_at IS NULL
+                AND l.verified_at IS NOT NULL AND l.verified_by IS NOT NULL AND l.dashboard_allowed
+            LEFT JOIN verifyd_safety_districts d ON d.district_id=l.district_id AND d.revoked_at IS NULL
+                AND d.verified_at IS NOT NULL AND d.verified_by IS NOT NULL
+            LEFT JOIN verifyd_safety_district_member_requests q ON q.invitation_id=v.invitation_id
+            LEFT JOIN verifyd_safety_district_members m ON m.district_id=d.district_id AND m.identity_id=%s
+                AND m.role=v.role AND m.revoked_at IS NULL AND m.verified_by IS NOT NULL
+            WHERE v.email=%s AND (v.handle_lower='' OR v.handle_lower=%s) AND v.revoked_at IS NULL
+            AND (v.recipient_id IS NULL OR v.recipient_id=%s)
+            AND (v.approved_at IS NOT NULL OR v.expires_at>NOW()) ORDER BY v.created_at DESC LIMIT 100""",(str(actor["id"]),email,handle,str(actor["id"])))
         rows=[dict(r) for r in cur.fetchall()]
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_safety_district_invitations
             WHERE email=%s AND (handle_lower='' OR handle_lower=%s)
@@ -358,3 +376,96 @@ def invitation_registration_claim(payload:InviteClaim):
         fail(409,"existing_account_sign_in_required")
     return {"ok":True,"handle":result["identity"]["handle"],"sign_in_required":True,
             "school_access_granted":False}
+
+
+class MemberRequest(BaseModel):
+    authority_reference: str = Field(min_length=10,max_length=800)
+
+class MemberDecision(BaseModel):
+    decision: Literal["approve","reject"]
+    authority_verified: bool = False
+
+def linked_invitation(cur, invitation_id):
+    cur.execute("""SELECT v.*,l.district_id AS linked_district_id
+        FROM verifyd_safety_district_invitations v
+        JOIN verifyd_safety_district_school_links l ON l.school_id=v.school_id
+        JOIN verifyd_safety_districts d ON d.district_id=l.district_id
+        WHERE v.invitation_id=%s AND v.revoked_at IS NULL AND v.expires_at>NOW()
+        AND v.accepted_at IS NULL AND l.revoked_at IS NULL AND l.verified_at IS NOT NULL
+        AND l.verified_by IS NOT NULL AND l.dashboard_allowed AND l.school_accepted_at IS NOT NULL
+        AND l.district_accepted_at IS NOT NULL AND d.revoked_at IS NULL
+        AND d.verified_at IS NOT NULL AND d.verified_by IS NOT NULL FOR UPDATE OF v,l,d""",(invitation_id,))
+    row=cur.fetchone()
+    if not row or not enabled(row["school_id"],"district_connect"):
+        fail(404,"verified_linked_invitation_required")
+    return row
+
+@router.post("/districts/invitations/{invitation_id}/request-membership")
+def request_membership(invitation_id:str,payload:MemberRequest,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor();v=linked_invitation(cur,invitation_id)
+        if (v["invited_by"]==aid or v["email"]!=str(actor.get("email_lower") or "").lower()
+            or (v["handle_lower"] and v["handle_lower"]!=str(actor.get("handle_lower") or "").lower())
+            or (v["recipient_id"] and v["recipient_id"]!=aid)):
+            fail(404,"invitation_not_found")
+        cur.execute("""SELECT 1 FROM verifyd_safety_district_members WHERE district_id=%s AND identity_id=%s""",
+                    (v["linked_district_id"],aid))
+        if cur.fetchone():
+            fail(409,"existing_district_membership_requires_review")
+        cur.execute("""INSERT INTO verifyd_safety_district_member_requests
+            (invitation_id,identity_id,district_id,authority_reference) VALUES(%s,%s,%s,%s)
+            ON CONFLICT(invitation_id) DO NOTHING RETURNING invitation_id""",
+            (invitation_id,aid,v["linked_district_id"],payload.authority_reference.strip()))
+        if not cur.fetchone():
+            fail(409,"membership_request_already_submitted")
+    return {"ok":True,"school_access_granted":False}
+
+@router.get("/districts/owner/member-requests")
+def member_requests(authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);_operator(actor)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT q.invitation_id,q.authority_reference,v.full_name,v.email,v.role,
+            i.handle,d.display_name AS district_name
+            FROM verifyd_safety_district_member_requests q
+            JOIN verifyd_safety_district_invitations v USING(invitation_id)
+            JOIN verifyd_identities i ON i.id=q.identity_id
+            JOIN verifyd_safety_districts d ON d.district_id=q.district_id
+            JOIN verifyd_safety_district_school_links l ON l.school_id=v.school_id AND l.district_id=q.district_id
+            WHERE q.status='pending' AND v.revoked_at IS NULL AND v.expires_at>NOW()
+            AND i.status='active' AND i.email_verified AND v.email=i.email_lower
+            AND (v.handle_lower='' OR v.handle_lower=i.handle_lower)
+            AND l.verified_at IS NOT NULL AND l.revoked_at IS NULL AND d.revoked_at IS NULL
+            ORDER BY q.created_at LIMIT 100""")
+        return {"ok":True,"requests":[dict(r) for r in cur.fetchall()]}
+
+@router.post("/districts/owner/member-requests/{invitation_id}/review")
+def review_membership(invitation_id:str,payload:MemberDecision,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);_operator(actor);aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor();v=linked_invitation(cur,invitation_id)
+        cur.execute("""SELECT q.*,i.email_lower,i.handle_lower FROM verifyd_safety_district_member_requests q
+            JOIN verifyd_identities i ON i.id=q.identity_id
+            WHERE q.invitation_id=%s AND q.status='pending' AND i.status='active' AND i.email_verified
+            FOR UPDATE OF q""",(invitation_id,))
+        q=cur.fetchone()
+        if not q or q["district_id"]!=v["linked_district_id"] or q["email_lower"]!=v["email"] or (v["handle_lower"] and v["handle_lower"]!=q["handle_lower"]):
+            fail(409,"current_membership_request_required")
+        if aid in {q["identity_id"],v["invited_by"]}:
+            fail(403,"independent_owner_required")
+        status="rejected"
+        if payload.decision=="approve":
+            if not payload.authority_verified:
+                fail(422,"independent_authority_verification_required")
+            cur.execute("""INSERT INTO verifyd_safety_district_members
+                (district_id,identity_id,role,verified_at,verified_by)
+                VALUES(%s,%s,%s,NOW(),%s) ON CONFLICT(district_id,identity_id) DO NOTHING
+                RETURNING identity_id""",(q["district_id"],q["identity_id"],v["role"],aid))
+            if not cur.fetchone():
+                fail(409,"existing_district_membership_requires_review")
+            status="approved"
+        cur.execute("""UPDATE verifyd_safety_district_member_requests
+            SET status=%s,reviewed_at=NOW(),reviewed_by=%s WHERE invitation_id=%s""",
+            (status,aid,invitation_id))
+    return {"ok":True,"status":status,"school_access_granted":False}
