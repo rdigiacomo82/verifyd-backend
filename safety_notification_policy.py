@@ -22,7 +22,8 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     text = {"urgent": "An urgent school safety notification requires your attention.",
             "routine": "Open VeriFYD Safety to view an update.",
             "message": "You have a new Safety message. Open the app to view it.",
-            "all_clear": "Open VeriFYD Safety for the authorized all-clear."}[category]
+            "all_clear": "Open VeriFYD Safety for the authorized all-clear.",
+            "school_media": "Incoming school communication. Open VeriFYD Safety to listen."}[category]
     key = hashlib.sha256(tag.encode()).hexdigest()
     urgent = category == "urgent"
     aps = {"alert": {"title": "VeriFYD Safety", "body": text}, "sound": "default",
@@ -32,7 +33,7 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
                     "interruption-level": "critical"})
     android = {"priority": "HIGH" if urgent else "NORMAL", "ttl": f"{ttl}s",
                "restricted_package_name": "com.verifyd.safety",
-               "data": {"type": "routine" if category == "message" else category, "key": key, "expires_at": str(expires_at)}}
+               "data": {"type": "routine" if category in {"message","school_media"} else category, "key": key, "expires_at": str(expires_at)}}
     # Older Safety builds display a normal generic update. Newer builds use
     # the dedicated message notification channel, never the VoIP channel.
     if category == "message":

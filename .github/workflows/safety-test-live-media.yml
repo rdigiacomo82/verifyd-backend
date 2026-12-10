@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - 'trust_voice_school_test_live_media.py'
+      - 'trust_voice_school_native_media.py'
+      - 'trust_voice_safety_native_push.py'
+      - 'safety_notification_policy.py'
       - 'trust_voice_school_live_comms.py'
       - 'test_safety_test_live_media_isolated.py'
       - 'test_safety_media_migration_sdk.py'
