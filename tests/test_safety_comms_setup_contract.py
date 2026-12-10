@@ -300,5 +300,60 @@ class DistrictOnboardingContract(unittest.TestCase):
                 api.invitation_registration_claim(payload)
         claim.assert_not_called()
 
+    def test_district_email_recovery_preserves_invitation_and_permissions(self):
+        from unittest.mock import Mock
+        # The isolated loader restores sys.modules; use the same exception class
+        # imported by the adapter, not a separately reloaded urllib module.
+        api=self.api
+        body=api.Invite(full_name="Email Recovery Fixture",email="recover@example.invalid",role="superintendent")
+        with patch.dict(os.environ,{"RESEND_API_KEY":"synthetic-only"}),patch.object(api.urlrequest,"urlopen",side_effect=api.HTTPError("https://example.invalid",403,"Forbidden",None,None)) as sender:
+            first=api.invite("school_a",body,"p")
+            self.assertEqual(first["email_status"],"failed")
+            req=sender.call_args.args[0]
+            self.assertEqual(req.get_header("User-agent"),"VeriFYD-Safety-Transactional/1.0")
+            self.assertEqual(req.get_header("Idempotency-key"),first["invitation_id"])
+            original_body=req.data
+        with self.db() as conn:
+            cur=conn.cursor()
+            cur.execute("SELECT email_attempts,email_failure_category,expires_at FROM verifyd_safety_district_invitations WHERE invitation_id=%s",(first["invitation_id"],))
+            row=cur.fetchone()
+            expiry=row["expires_at"]
+            self.assertEqual(row["email_attempts"],1)
+            self.assertEqual(row["email_failure_category"],"provider_http_403")
+        with self.assertRaises(HTTPException) as err:
+            api.invite("school_a",body,"p")
+        self.assertEqual(err.exception.status_code,429)
+        with self.db() as conn:
+            conn.cursor().execute("UPDATE verifyd_safety_district_invitations SET email_last_attempt_at=NOW()-interval '2 minutes' WHERE invitation_id=%s",(first["invitation_id"],))
+        with self.assertRaises(HTTPException):
+            api.invite("school_a",body,"d")
+        with self.assertRaises(HTTPException):
+            api.invite("school_a",api.Invite(full_name=body.full_name,email=body.email,role="deputy"),"p")
+        response=Mock(status=200)
+        response.read.return_value=b'{"id":"synthetic-provider-id"}'
+        from unittest.mock import MagicMock
+        manager=MagicMock()
+        manager.__enter__.return_value=response
+        with patch.dict(os.environ,{"RESEND_API_KEY":"synthetic-only"}),patch.object(api.urlrequest,"urlopen",return_value=manager) as sender:
+            retry=api.invite("school_a",body,"p")
+            self.assertEqual(retry["invitation_id"],first["invitation_id"])
+            self.assertEqual(retry["email_status"],"provider_accepted")
+            self.assertTrue(retry["email_retried"])
+            self.assertFalse(retry["school_access_granted"])
+            self.assertEqual(sender.call_args.args[0].data,original_body)
+            self.assertEqual(sender.call_args.args[0].get_header("Idempotency-key"),first["invitation_id"])
+        with self.db() as conn:
+            cur=conn.cursor()
+            cur.execute("SELECT email_attempts,email_failure_category,expires_at,accepted_at,approved_at FROM verifyd_safety_district_invitations WHERE invitation_id=%s",(first["invitation_id"],))
+            row=cur.fetchone()
+            self.assertEqual(row["email_attempts"],2)
+            self.assertIsNone(row["email_failure_category"])
+            self.assertEqual(row["expires_at"],expiry)
+            self.assertIsNone(row["accepted_at"])
+            self.assertIsNone(row["approved_at"])
+        with self.assertRaises(HTTPException) as err:
+            api.invite("school_a",body,"p")
+        self.assertEqual(err.exception.status_code,409)
+
 if __name__=="__main__":
     unittest.main()
