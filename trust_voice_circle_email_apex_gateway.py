@@ -20,7 +20,6 @@ import ssl
 import sys
 import time
 
-import psycopg2
 from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr
@@ -670,7 +669,11 @@ def _retryable_startup_error(exc, stage):
     is acceptable for those errors except known credential/config/TLS failures.
     Never log the exception message used for this classification.
     """
-    if stage in {"schema", "advisory_lock"} and isinstance(exc, psycopg2.OperationalError):
+    if stage in {"schema", "advisory_lock"}:
+        # Keep parsing/recovery-only imports free of database dependencies.
+        from psycopg2 import OperationalError
+        if not isinstance(exc, OperationalError):
+            return False
         code = getattr(exc, "pgcode", None)
         if code:
             return code in {"08000", "08001", "08003", "08006", "57P01", "57P02", "57P03", "53300", "55P03", "40001", "40P01"}
