@@ -1,0 +1,42 @@
+name: Safety reviewer workspace
+on:
+  pull_request:
+    paths:
+      - 'universal_app_review.py'
+      - 'trust_voice_reviewer_login.py'
+      - 'test_safety_review_workspace_isolated.py'
+      - '.github/workflows/safety-review-workspace.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'universal_app_review.py'
+      - 'test_safety_review_workspace_isolated.py'
+permissions:
+  contents: read
+jobs:
+  reviewer-isolation:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: review_test
+          POSTGRES_PASSWORD: disposable-only
+          POSTGRES_DB: review_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SAFETY_REVIEW_TEST_DSN: postgresql://review_test:disposable-only@127.0.0.1:5432/review_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi>=0.115,<1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9,<3'
+      - run: python -m py_compile universal_app_review.py test_safety_review_workspace_isolated.py
+      - run: python -m unittest -v test_safety_review_workspace_isolated
