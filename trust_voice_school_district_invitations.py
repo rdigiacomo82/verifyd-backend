@@ -163,12 +163,13 @@ def my_invites(authorization:Optional[str]=Header(default=None)):
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT v.invitation_id,v.role,v.created_at,v.expires_at,v.accepted_at,v.approved_at,
-            l.district_id AS linked_district_id,d.display_name AS district_name,
+            d.district_id AS linked_district_id,d.display_name AS district_name,
             q.status AS membership_request_status,m.verified_at AS membership_verified_at,
             m.accepted_at AS membership_accepted_at
             FROM verifyd_safety_district_invitations v
             LEFT JOIN verifyd_safety_district_school_links l ON l.school_id=v.school_id AND l.revoked_at IS NULL
                 AND l.verified_at IS NOT NULL AND l.verified_by IS NOT NULL AND l.dashboard_allowed
+                AND l.school_accepted_at IS NOT NULL AND l.district_accepted_at IS NOT NULL
             LEFT JOIN verifyd_safety_districts d ON d.district_id=l.district_id AND d.revoked_at IS NULL
                 AND d.verified_at IS NOT NULL AND d.verified_by IS NOT NULL
             LEFT JOIN verifyd_safety_district_member_requests q ON q.invitation_id=v.invitation_id
@@ -374,6 +375,14 @@ def invitation_registration_claim(payload:InviteClaim):
         handle=handle,display_name=payload.display_name,display_emoji=""))
     if not result.get("created"):
         fail(409,"existing_account_sign_in_required")
+    # Bind the newly registered handle only to the exact still-current
+    # invitation. This does not accept it or create a district membership.
+    assigned=str(result["identity"]["handle"]).strip().lstrip("@").lower()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""UPDATE verifyd_safety_district_invitations SET handle_lower=%s
+            WHERE invitation_id=%s AND email=%s AND handle_lower='' AND revoked_at IS NULL
+            AND accepted_at IS NULL AND expires_at>NOW()""",(assigned,payload.invitation_id,email))
     return {"ok":True,"handle":result["identity"]["handle"],"sign_in_required":True,
             "school_access_granted":False}
 
@@ -403,6 +412,8 @@ def linked_invitation(cur, invitation_id):
 @router.post("/districts/invitations/{invitation_id}/request-membership")
 def request_membership(invitation_id:str,payload:MemberRequest,authorization:Optional[str]=Header(default=None)):
     actor=setup(authorization);aid=str(actor["id"])
+    if len(payload.authority_reference.strip())<10:
+        fail(422,"authority_reference_required")
     with get_db() as conn:
         cur=conn.cursor();v=linked_invitation(cur,invitation_id)
         if (v["invited_by"]==aid or v["email"]!=str(actor.get("email_lower") or "").lower()
