@@ -94,7 +94,7 @@ def has_active_registration(identity_id):
         return False
 
 
-def deliver(identity_id, category, tag, ttl):
+def deliver(identity_id, category, tag, ttl, *, apns_only=False):
     if not enabled():
         return 0, 0
     accepted = attempted = 0
@@ -110,7 +110,7 @@ def deliver(identity_id, category, tag, ttl):
             cur.execute("""SELECT d.* FROM verifyd_safety_native_devices d
                 JOIN verifyd_voice_sessions s USING (session_id,identity_id)
                 WHERE d.identity_id=%s AND s.revoked_at IS NULL LIMIT 8""", (identity_id,))
-            devices = list(cur.fetchall())
+            devices = [d for d in cur.fetchall() if not apns_only or d["transport"].startswith("apns-")]
         ttl = max(0, min(int(ttl), 86400))
         expires = int(time.time()) + ttl
         apns, android = native_payloads(category, tag, ttl, expires)
