@@ -6,6 +6,7 @@ membership, accept the invitation and receive explicit principal approval.
 import os
 import re
 import uuid
+import secrets
 import json
 from urllib import request as urlrequest
 from typing import Optional, Literal
@@ -99,6 +100,13 @@ def invite(school_id:str,payload:Invite,authorization:Optional[str]=Header(defau
             AND (approved_at IS NOT NULL OR expires_at>NOW())""",(school_id,email))
         if cur.fetchone():
             fail(409,"existing_invitation")
+        # Optional supplied handle must belong to the exact verified invited email.
+        # Never disclose the handle of an unrelated account.
+        if handle:
+            cur.execute("""SELECT 1 FROM verifyd_identities WHERE email_lower=%s
+                AND handle_lower=%s AND status='active' AND email_verified""",(email,handle))
+            if not cur.fetchone():
+                fail(422,"invitation_handle_email_mismatch")
         iid="dinv_"+uuid.uuid4().hex
         cur.execute("""INSERT INTO verifyd_safety_district_invitations
             (invitation_id,school_id,invited_by,full_name,email,handle_lower,role)
@@ -111,7 +119,7 @@ def invite(school_id:str,payload:Invite,authorization:Optional[str]=Header(defau
         if key:
             data=json.dumps({"from":"VeriFYD Safety <noreply@vfvid.com>","to":[email],
                 "subject":"VeriFYD Safety district invitation",
-                "text":"A school principal has invited you to register as a district representative. Sign in with this verified email at https://vfvid.com/Safety/district/setup . Independent district verification and school approval are required. No school access has been granted."}).encode()
+                "text":"A school principal has invited you to register as a district representative. Sign in with this verified email at https://vfvid.com/Safety/district/setup?invitation="+iid+" . If you have no account, verify your email to receive a new handle. Independent district verification and school approval are required. No school access has been granted."}).encode()
             req=urlrequest.Request("https://api.resend.com/emails",data=data,method="POST",
                 headers={"Authorization":"Bearer "+key,"Content-Type":"application/json",
                 "Idempotency-Key":iid})
@@ -122,7 +130,7 @@ def invite(school_id:str,payload:Invite,authorization:Optional[str]=Header(defau
         pass
     with get_db() as conn:
         conn.cursor().execute("UPDATE verifyd_safety_district_invitations SET email_status=%s WHERE invitation_id=%s",(status,iid))
-    return {"ok":True,"invitation_id":iid,"email_status":status,"school_access_granted":False}
+    return {"ok":True,"invitation_id":iid,"email_status":status,"handle_status":"provided" if handle else "assigned_after_verification","school_access_granted":False}
 
 @router.get("/schools/{school_id}/district-invitations")
 def school_invites(school_id:str,authorization:Optional[str]=Header(default=None)):
@@ -176,7 +184,7 @@ def accept_invite(invitation_id:str,payload:Acceptance,authorization:Optional[st
         if row["accepted_at"] and row["district_id"]!=payload.district_id:
             fail(409,"invitation_already_accepted")
         cur.execute("""UPDATE verifyd_safety_district_invitations SET recipient_id=%s,district_id=%s,
-            accepted_at=COALESCE(accepted_at,NOW()) WHERE invitation_id=%s""",(aid,payload.district_id,invitation_id))
+            accepted_at=COALESCE(accepted_at,NOW()),handle_lower=%s WHERE invitation_id=%s""",(aid,payload.district_id,str(actor.get("handle_lower") or "").lower(),invitation_id))
     return {"ok":True,"school_access_granted":False}
 
 @router.post("/schools/{school_id}/district-invitations/{invitation_id}/approve")
@@ -278,3 +286,75 @@ def owner_school_links(authorization:Optional[str]=Header(default=None)):
             ORDER BY l.proposed_at""",(aid,aid))
         rows=[dict(row) for row in cur.fetchall() if enabled(row["school_id"],"district_connect")]
     return {"ok":True,"links":rows[:100],"pending_review_count":len(rows)}
+
+
+# Invitation-scoped identity onboarding. The ordinary identity service remains
+# the sole allocator and OTP verifier; this endpoint grants NO district role.
+class InviteCode(BaseModel):
+    invitation_id: str = Field(pattern=r"^dinv_[0-9a-f]{32}$")
+    email: str = Field(min_length=6,max_length=254)
+
+class InviteClaim(InviteCode):
+    code: str = Field(min_length=6,max_length=12)
+    display_name: str = Field(min_length=1,max_length=80)
+    confirm_registration: bool = False
+
+def onboarding_invitation(payload):
+    from trust_voice_school_district_dashboard import dashboard_enabled
+    if not dashboard_enabled() or os.getenv("VERIFYD_SAFETY_DISTRICT_INVITATIONS_ENABLED","").lower() not in {"1","true","yes","on"}:
+        fail(404,"not_found")
+    email=payload.email.strip().lower()
+    if not is_valid_email(email):
+        fail(422,"invalid_email")
+    # Table is created by the principal's invitation path.
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('public.verifyd_safety_district_invitations') AS present")
+        if not cur.fetchone()["present"]:
+            fail(404,"invitation_not_found")
+        cur.execute("""SELECT school_id,role,handle_lower FROM verifyd_safety_district_invitations
+            WHERE invitation_id=%s AND email=%s AND revoked_at IS NULL
+            AND accepted_at IS NULL AND expires_at>NOW()""",(payload.invitation_id,email))
+        row=cur.fetchone()
+        if not row or not enabled(row["school_id"],"district_connect"):
+            fail(404,"invitation_not_found")
+    return email,row
+
+def new_district_handle(role):
+    # Role is a cosmetic naming hint, not proof of authority. Never use a
+    # school-managed prefix (those namespaces protect student identities).
+    prefix={"superintendent":"VFD_SUP","deputy":"VFD_DEP",
+            "safety_coordinator":"VFD_DSC","communications":"VFD_DCS"}[role]
+    return prefix+secrets.token_hex(6).upper()
+
+@router.post("/districts/invitation-registration/request-code")
+def invitation_registration_code(payload:InviteCode):
+    from trust_voice_identity import request_identity_code, RequestIdentityCode
+    email,_=onboarding_invitation(payload)
+    result=request_identity_code(RequestIdentityCode(email=email))
+    return {"ok":True,"expires_minutes":result["expires_minutes"]}
+
+@router.post("/districts/invitation-registration/claim")
+def invitation_registration_claim(payload:InviteClaim):
+    from trust_voice_identity import claim_identity, ClaimIdentityRequest, handle_availability
+    if not payload.confirm_registration:
+        fail(422,"registration_confirmation_required")
+    email,row=onboarding_invitation(payload)
+    # A supplied existing handle is never replaced. Existing users sign in
+    # with the ordinary account flow; no identity ownership is disclosed.
+    if row["handle_lower"]:
+        fail(409,"existing_account_sign_in_required")
+    for _ in range(8):
+        handle=new_district_handle(row["role"])
+        if handle_availability(handle)["available"]:
+            break
+    else:
+        fail(503,"handle_allocation_unavailable")
+    # The canonical claim checks OTP, existing email, retired handles,
+    # universal registry and school namespaces again before insertion.
+    result=claim_identity(ClaimIdentityRequest(email=email,code=payload.code,
+        handle=handle,display_name=payload.display_name,display_emoji=""))
+    if not result.get("created"):
+        fail(409,"existing_account_sign_in_required")
+    return {"ok":True,"handle":result["identity"]["handle"],"sign_in_required":True,
+            "school_access_granted":False}
