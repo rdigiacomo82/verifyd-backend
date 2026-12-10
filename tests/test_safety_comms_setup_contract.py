@@ -240,6 +240,97 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
 
+    def test_conditional_principal_approval_keeps_independent_gates(self):
+        api=self.api
+        result=api.invite("school_a",api.Invite(full_name="Conditional Example",
+            email="e@example.invalid",role="deputy"),"p")
+        iid=result["invitation_id"]
+        with self.assertRaises(HTTPException):
+            api.preapprove("school_a",iid,"d")
+        with self.assertRaises(HTTPException):
+            api.preapprove("school_b",iid,"p")
+        result=api.preapprove("school_a",iid,"p")
+        self.assertTrue(result["conditional_approval_recorded"])
+        self.assertFalse(result["school_access_granted"])
+        current=api.school_invites("school_a","p")
+        row=current["invitations"][0]
+        self.assertIsNotNone(row["conditional_approved_at"])
+        self.assertIsNone(row["approved_at"])
+        self.assertIsNone(row["accepted_at"])
+        self.assertEqual(current["pending_recipient_count"],1)
+        self.assertEqual(current["pending_approval_count"],0)
+        with self.assertRaises(HTTPException):
+            api.accept_invite(iid,api.Acceptance(district_id="district"),"d")
+        with self.assertRaises(HTTPException):
+            api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        with self.db() as conn:
+            cur=conn.cursor()
+            cur.execute("""INSERT INTO verifyd_safety_district_members
+                (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+                VALUES('district','e','deputy',NOW(),'owner',NOW())""")
+            self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
+        # A newly established link must remain unverified even after the two
+        # parties' acceptance. Restore the shared synthetic fixture afterward.
+        with self.db() as conn:
+            conn.cursor().execute("DELETE FROM verifyd_safety_district_school_links WHERE school_id='school_a'")
+        try:
+            result=api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+            self.assertTrue(result["principal_approved"])
+            self.assertFalse(result["school_access_granted"])
+            with self.db() as conn:
+                cur=conn.cursor()
+                self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
+                cur.execute("SELECT verified_at,dashboard_allowed FROM verifyd_safety_district_school_links WHERE school_id='school_a'")
+                row=cur.fetchone()
+                self.assertIsNone(row["verified_at"])
+                self.assertFalse(row["dashboard_allowed"])
+            with self.assertRaises(HTTPException):
+                api.verify_link("school_a",api.LinkReview(authority_verified=True),"p")
+            api.verify_link("school_a",api.LinkReview(authority_verified=True),"owner")
+            with self.db() as conn:
+                self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),["school_a"])
+            api.revoke("school_a",iid,"p")
+            with self.db() as conn:
+                self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),[])
+        finally:
+            with self.db() as conn:
+                cur=conn.cursor()
+                cur.execute("DELETE FROM verifyd_safety_district_school_links WHERE school_id='school_a'")
+                cur.execute("""INSERT INTO verifyd_safety_district_school_links
+                    (school_id,district_id,proposed_by,school_accepted_at,district_accepted_at,
+                    verified_at,verified_by,dashboard_allowed)
+                    VALUES('school_a','district','p',NOW(),NOW(),NOW(),'owner',TRUE)""")
+
+    def test_conditional_approval_rechecks_principal_and_expiry(self):
+        api=self.api
+        iid=api.invite("school_a",api.Invite(full_name="Conditional Example",
+            email="e@example.invalid",role="deputy"),"p")["invitation_id"]
+        api.preapprove("school_a",iid,"p")
+        with self.db() as conn:
+            cur=conn.cursor()
+            cur.execute("""INSERT INTO verifyd_safety_district_members
+                (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+                VALUES('district','e','deputy',NOW(),'owner',NOW())""")
+            cur.execute("UPDATE verifyd_identities SET status='disabled' WHERE id='p'")
+        try:
+            result=api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+            self.assertFalse(result["principal_approved"])
+            with self.db() as conn:
+                self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),[])
+        finally:
+            with self.db() as conn:
+                conn.cursor().execute("UPDATE verifyd_identities SET status='active' WHERE id='p'")
+        api.approve("school_a",iid,"p")
+        with self.db() as conn:
+            self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),["school_a"])
+        api.revoke("school_a",iid,"p")
+        other=api.invite("school_a",api.Invite(full_name="Expired Example",
+            email="d@example.invalid",role="superintendent"),"p")["invitation_id"]
+        with self.db() as conn:
+            conn.cursor().execute("UPDATE verifyd_safety_district_invitations SET expires_at=NOW()-interval '1 second' WHERE invitation_id=%s",(other,))
+        with self.assertRaises(HTTPException):
+            api.preapprove("school_a",other,"p")
+
     def test_invitation_identity_and_independent_member_workflow(self):
         api=self.api
         with self.assertRaises(HTTPException) as err:
