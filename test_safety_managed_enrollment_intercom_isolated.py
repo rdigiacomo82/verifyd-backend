@@ -86,5 +86,18 @@ class IntercomSetup(unittest.TestCase):
         result=setup.validate("intercom","school",{"assignments":[{"label":"Room","staff_id":"p"}]},people)
         self.assertEqual(result["assignments"][0]["staff_id"],"p")
 
+class TripSetup(unittest.TestCase):
+    def test_valid_pilot_plan_and_invalid_fields(self):
+        people=[{"identity_id":"admin","role":"admin"},{"identity_id":"teacher","role":"staff"},{"identity_id":"child","role":"student"}]
+        plan={"name":"Synthetic test trip","destination":"Test destination","departure":"2026-12-10T09:00:00-05:00","return_at":"2026-12-10T15:00:00-05:00","staff_ids":["admin"],"student_ids":["child"]}
+        result=setup.validate("trip","school",plan,people,trip_pilot=True)
+        self.assertEqual(result["staff_ids"],["admin"])
+        self.assertEqual(result["student_ids"],["child"])
+        for delta in ({"name":""},{"departure":None},{"return_at":"2026-12-11T01:00:00-05:00"},{"staff_ids":[]},{"student_ids":[]},{"staff_ids":["teacher"]},{"student_ids":["missing"]}):
+            with self.assertRaises(ValueError):
+                setup.validate("trip","school",{**plan,**delta},people,trip_pilot=True)
+        # Existing non-pilot preparation may still save a draft.
+        self.assertEqual(setup.validate("trip","school",{},people)["name"],"")
+
 if __name__=="__main__":
     unittest.main()
