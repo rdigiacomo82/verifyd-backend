@@ -191,19 +191,29 @@ def school_invites(school_id:str,authorization:Optional[str]=Header(default=None
             conditional_approved_at,conditional_approved_by FROM verifyd_safety_district_invitations
             WHERE school_id=%s ORDER BY created_at DESC LIMIT 100""",(school_id,))
         rows=[dict(r) for r in cur.fetchall()]
-        # School-scoped outstanding invitations include those awaiting recipient
-        # action. Keep actionable principal approvals a separate count.
-        cur.execute("""SELECT COUNT(*) FILTER (WHERE accepted_at IS NOT NULL) AS approval_count,
-            COUNT(*) FILTER (WHERE accepted_at IS NULL) AS waiting_count,
-            COUNT(*) FILTER (WHERE accepted_at IS NULL AND email_status='failed') AS failed_count
+        # A badge counts only school-side work, not a recipient's remaining
+        # verification. Keep the previous informational totals for older clients.
+        cur.execute("""SELECT
+            COUNT(*) FILTER (WHERE approved_at IS NULL AND accepted_at IS NOT NULL) AS approval_count,
+            COUNT(*) FILTER (WHERE approved_at IS NULL AND accepted_at IS NULL) AS waiting_count,
+            COUNT(*) FILTER (WHERE approved_at IS NULL AND accepted_at IS NULL AND email_status='failed') AS failed_count,
+            COUNT(*) FILTER (WHERE approved_at IS NULL AND accepted_at IS NULL AND conditional_approved_at IS NULL) AS advance_count,
+            COUNT(*) FILTER (WHERE approved_at IS NULL AND accepted_at IS NULL AND conditional_approved_at IS NOT NULL) AS advance_recorded_count,
+            COUNT(*) FILTER (WHERE approved_at IS NULL AND
+                (accepted_at IS NOT NULL OR conditional_approved_at IS NULL OR email_status='failed')) AS action_count,
+            COUNT(*) FILTER (WHERE approved_at IS NOT NULL OR conditional_approved_at IS NOT NULL) AS configured_count
             FROM verifyd_safety_district_invitations
-            WHERE school_id=%s AND approved_at IS NULL
-            AND revoked_at IS NULL AND expires_at>NOW()""",(school_id,))
+            WHERE school_id=%s AND revoked_at IS NULL
+            AND (approved_at IS NOT NULL OR expires_at>NOW())""",(school_id,))
         counts=cur.fetchone()
     return {"ok":True,"invitations":rows,"pending_approval_count":counts["approval_count"],
             "pending_recipient_count":counts["waiting_count"],
             "pending_invitation_count":counts["approval_count"]+counts["waiting_count"],
-            "pending_email_failure_count":counts["failed_count"]}
+            "pending_email_failure_count":counts["failed_count"],
+            "pending_advance_approval_count":counts["advance_count"],
+            "conditional_approval_waiting_count":counts["advance_recorded_count"],
+            "principal_action_count":counts["action_count"],
+            "configured_invitation_count":counts["configured_count"]}
 
 @router.get("/districts/invitations/mine")
 def my_invites(authorization:Optional[str]=Header(default=None)):
