@@ -404,7 +404,7 @@ class PilotPolicy(unittest.TestCase):
 
     def test_native_listener_is_independently_gated(self):
         import importlib
-        with patch.dict(sys.modules,{"database":database}):
+        with patch.dict(sys.modules,{"database":database,"trust_voice_school_test_live_media":pilot}):
             native=importlib.import_module("trust_voice_school_native_media")
         cur=MagicMock()
         with patch.dict(os.environ,{},clear=True):
@@ -424,7 +424,7 @@ class PilotPolicy(unittest.TestCase):
 
     def test_native_listener_cannot_join_other_modes_or_create_microphone(self):
         import importlib
-        with patch.dict(sys.modules,{"database":database}):
+        with patch.dict(sys.modules,{"database":database,"trust_voice_school_test_live_media":pilot}):
             native=importlib.import_module("trust_voice_school_native_media")
         cur=MagicMock()
         for mode in ("response_room","trip","unknown"):
