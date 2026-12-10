@@ -21,6 +21,7 @@ from trust_voice_school_broadcasts import ROLE_SQL, POLICY_VERSION
 router = APIRouter()
 MODES = {"announcement", "response_room", "radio", "intercom", "trip"}
 SESSION_MINUTES = 15
+TRIP_MAX_HOURS = 12
 WORKER_MAX_AGE_SECONDS = 15
 GRANT_TTL_SECONDS = 30
 RADIO_LEASE_SECONDS = 15
@@ -439,6 +440,27 @@ def json_response(obj):
     return JSONResponse(jsonable_encoder(obj), headers={"Cache-Control":"no-store"})
 
 
+def trip_duration(mode):
+    # A scheduled day trip can remain active while staff switch networks.
+    # Other communication rooms retain their existing 15-minute limit.
+    return timedelta(hours=TRIP_MAX_HOURS) if mode=="trip" else timedelta(minutes=SESSION_MINUTES)
+
+
+def trip_start_readiness(cur,school,identity):
+    cur.execute("SELECT identity_id FROM ("+ROLE_SQL+") q WHERE q.kind='admin'",
+                (POLICY_VERSION,POLICY_VERSION,school))
+    admins={str(r["identity_id"]) for r in cur.fetchall()}
+    try:
+        staff,students,end=trip_roster(cur,school,identity,admins)
+    except HTTPException as exc:
+        if exc.status_code!=409:
+            raise
+        return {"ready":False,"reason":exc.detail.get("error","trip_setup_required") if isinstance(exc.detail,dict) else "trip_setup_required"}
+    if len(staff)>10:
+        return {"ready":False,"reason":"pilot_administrator_roster_limit"}
+    return {"ready":True,"adult_count":len(staff),"student_count":len(students),"return_at":end}
+
+
 @router.get("/schools/{school}/test-live-media/sessions")
 def list_pilot(school: str, authorization: Optional[str] = Header(None)):
     from trust_voice_group_video import _configured
@@ -469,11 +491,12 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
                 raise
             sessions.append(public(row,identity))
         endpoints=available_intercom_endpoints(cur,school,identity,principal) if admin and lifecycle_ready else []
+        trip_ready=trip_start_readiness(cur,school,identity) if principal and lifecycle_ready and mode_enabled("trip") else {"ready":False,"reason":"trip_not_enabled_or_authorized"}
     return json_response({"ok":True,"test_only":True,"media_configured":bool(_configured() and lifecycle_ready),
         "can_announce":admin and principal and lifecycle_ready,"can_start_room":admin and lifecycle_ready,"sessions":sessions,
         "can_start_radio":admin and lifecycle_ready and mode_enabled("radio"),"radio_floor_renewal":True,"can_start_intercom":admin and lifecycle_ready and mode_enabled("intercom"),
         "can_receive_intercom":lifecycle_ready and mode_enabled("intercom"),"intercom_auto_listen_available":True,"intercom_endpoints":endpoints,"intercom_student_receive_available":student_intercom_enabled(),"intercom_adult_roles_enabled":extended_intercom_enabled(),"intercom_recipient_only":not admin,
-        "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),
+        "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),"trip_readiness":trip_ready,"trip_max_hours":TRIP_MAX_HOURS,
         "native_delivery_verified":False,"revocation_verified":False})
 
 
@@ -530,7 +553,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
             (school_id,session_id,creator_id,client_id,mode,written_instruction,expires_at,endpoint_label)
             VALUES (%s,%s,%s,%s,%s,%s,LEAST(clock_timestamp()+%s,COALESCE(%s,clock_timestamp()+interval '15 minutes')),%s) RETURNING *""",
             (school,sid,identity,str(body.client_id),body.mode,body.written_instruction,
-             timedelta(minutes=SESSION_MINUTES),deadline,body.endpoint_label))
+             trip_duration(body.mode),deadline,body.endpoint_label))
         row=cur.fetchone()
         for member in sorted(recipients):
             cur.execute("""INSERT INTO verifyd_safety_test_live_media_members
@@ -997,6 +1020,8 @@ def trip_roster(cur,school,identity,admins):
     now=cur.fetchone()["now"]
     if not settings.get("name","").strip() or not start<=now<end:
         fail(409,"trip_not_in_scheduled_window")
+    if end-start>timedelta(hours=TRIP_MAX_HOURS):
+        fail(409,"trip_schedule_exceeds_day_limit")
     staff=set(settings.get("staff_ids",[]))
     students=set(settings.get("student_ids",[]))
     if not staff or not staff.issubset(admins) or identity not in admins or not students or len(students)>250:

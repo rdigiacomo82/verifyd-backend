@@ -189,6 +189,37 @@ class PilotPolicy(unittest.TestCase):
         with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1","VERIFYD_SAFETY_TEST_RADIO_ENABLED":"1"},clear=True):
             self.assertTrue(pilot.invalid_room(MagicMock(),{"school_id":"synthetic-school","session_id":"room","expired":False,"mode":"radio","floor_owner":"admin","floor_expired":True}))
 
+    def test_trip_duration_is_bounded_independently_of_other_modes(self):
+        from datetime import timedelta
+        self.assertEqual(pilot.trip_duration("trip"),timedelta(hours=12))
+        for mode in ("announcement","radio","response_room","intercom"):
+            self.assertEqual(pilot.trip_duration(mode),timedelta(minutes=15))
+
+    def test_trip_readiness_requires_current_approved_roster(self):
+        from datetime import datetime,timezone,timedelta
+        now=datetime.now(timezone.utc)
+        cur=MagicMock()
+        cur.fetchall.return_value=[{"identity_id":"principal"},{"identity_id":"backup"}]
+        with patch.object(pilot,"trip_roster",return_value=({"principal","backup"},{"child"},now+timedelta(hours=2))):
+            state=pilot.trip_start_readiness(cur,"school","principal")
+            self.assertTrue(state["ready"])
+            self.assertEqual(state["adult_count"],2)
+            self.assertEqual(state["student_count"],1)
+        with patch.object(pilot,"trip_roster",side_effect=HTTPException(409,detail={"error":"trip_not_in_scheduled_window"})):
+            self.assertEqual(pilot.trip_start_readiness(cur,"school","principal"),{"ready":False,"reason":"trip_not_in_scheduled_window"})
+        with patch.object(pilot,"trip_roster",return_value=({str(i) for i in range(11)},{"child"},now)):
+            self.assertFalse(pilot.trip_start_readiness(cur,"school","principal")["ready"])
+
+    def test_trip_schedule_longer_than_day_limit_denied(self):
+        from datetime import datetime,timezone,timedelta
+        now=datetime.now(timezone.utc)
+        cur=MagicMock()
+        settings={"name":"Synthetic trip","departure":(now-timedelta(hours=1)).isoformat(),
+                  "return_at":(now+timedelta(hours=12)).isoformat(),"staff_ids":["backup"],"student_ids":["child"]}
+        cur.fetchone.side_effect=[{"registry":"present"},{"settings":settings},{"now":now}]
+        with self.assertRaises(HTTPException):
+            pilot.trip_roster(cur,"school","principal",{"principal","backup"})
+
     def test_trip_staff_media_never_grants_camera(self):
         self.assertEqual(pilot.permissions("trip",True)["can_publish_sources"],["microphone"])
         self.assertFalse(pilot.mode_enabled("trip"))
