@@ -220,6 +220,35 @@ class PilotPolicy(unittest.TestCase):
         with self.assertRaises(HTTPException):
             pilot.trip_roster(cur,"school","principal",{"principal","backup"})
 
+    def test_trip_location_checkin_requires_finite_valid_coordinates(self):
+        from pydantic import ValidationError
+        self.assertEqual(pilot.TripLocationCheckIn(latitude=40.1,longitude=-73.2,accuracy_m=20).latitude,40.1)
+        for change in ({"latitude":91},{"longitude":-181},{"accuracy_m":-1},{"latitude":float("nan")},{"longitude":float("inf")},{"student_id":"child"}):
+            with self.assertRaises(ValidationError):
+                pilot.TripLocationCheckIn(**{**{"latitude":40.1,"longitude":-73.2,"accuracy_m":20},**change})
+
+    def test_trip_location_gate_and_existing_accepted_membership(self):
+        cur=MagicMock()
+        with patch.dict(os.environ,{},clear=True),patch.object(pilot,"attendance_scope") as attendance:
+            with self.assertRaises(HTTPException):
+                pilot.trip_location_scope(cur,"school","trip","adult","Bearer synthetic")
+            attendance.assert_not_called()
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_TRIP_LOCATION_ENABLED":"1"},clear=True),patch.object(pilot,"attendance_scope",side_effect=HTTPException(403)):
+            with self.assertRaises(HTTPException):
+                pilot.trip_location_scope(cur,"school","trip","nonmember","Bearer synthetic")
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_TRIP_LOCATION_ENABLED":"1"},clear=True),patch.object(pilot,"attendance_scope"),patch.object(pilot,"session_ref",return_value="revoked"):
+            cur.fetchone.return_value=None
+            with self.assertRaises(HTTPException):
+                pilot.trip_location_scope(cur,"school","trip","adult","Bearer synthetic")
+
+    def test_trip_location_scope_requires_current_session_and_distinguishes_principal(self):
+        cur=MagicMock()
+        cur.fetchone.return_value={"exists":1}
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_TRIP_LOCATION_ENABLED":"1"},clear=True),patch.object(pilot,"attendance_scope") as attendance,patch.object(pilot,"session_ref",return_value="current"),patch.object(pilot,"authorize",return_value=False):
+            self.assertEqual(pilot.trip_location_scope(cur,"school","trip","chaperone","Bearer synthetic"),("current",False))
+            attendance.assert_called_once_with(cur,"school","trip","chaperone")
+            self.assertEqual(cur.execute.call_args.args[1],("current","chaperone"))
+
     def test_trip_staff_media_never_grants_camera(self):
         self.assertEqual(pilot.permissions("trip",True)["can_publish_sources"],["microphone"])
         self.assertFalse(pilot.mode_enabled("trip"))
