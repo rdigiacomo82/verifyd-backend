@@ -402,6 +402,53 @@ class PilotPolicy(unittest.TestCase):
         with self.assertRaises(HTTPException):
             pilot.intercom_connection_rights(row,"principal",True)
 
+    def test_native_listener_is_independently_gated(self):
+        import importlib
+        with patch.dict(sys.modules,{"database":database}):
+            native=importlib.import_module("trust_voice_school_native_media")
+        cur=MagicMock()
+        with patch.dict(os.environ,{},clear=True):
+            with self.assertRaises(HTTPException):
+                native.device(cur,"synthetic-school","a"*64)
+            cur.execute.assert_not_called()
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_NATIVE_MEDIA_ENABLED":"1","VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1"},clear=True):
+            with self.assertRaises(HTTPException):
+                native.device(cur,"another-school","a"*64)
+            cur.execute.assert_not_called()
+            cur.fetchone.return_value=None
+            with self.assertRaises(HTTPException):
+                native.device(cur,"synthetic-school","a"*64)
+            self.assertIn("NOT d.student",cur.execute.call_args.args[0])
+            self.assertIn("v.revoked_at IS NULL",cur.execute.call_args.args[0])
+            self.assertNotIn("a"*64,str(cur.execute.call_args.args[1]))
+
+    def test_native_listener_cannot_join_other_modes_or_create_microphone(self):
+        import importlib
+        with patch.dict(sys.modules,{"database":database}):
+            native=importlib.import_module("trust_voice_school_native_media")
+        cur=MagicMock()
+        for mode in ("response_room","trip","unknown"):
+            with patch.object(pilot,"member_session",return_value={"mode":mode,"creator_id":"principal"}):
+                with self.assertRaises(HTTPException):
+                    native.scoped_session(cur,"school","room","listener")
+        for row in ({"mode":"intercom","creator_id":"listener"},{"mode":"announcement","creator_id":"listener"},
+                    {"mode":"intercom","creator_id":"principal","district_id":"other-district"}):
+            with patch.object(pilot,"member_session",return_value=row):
+                with self.assertRaises(HTTPException):
+                    native.scoped_session(cur,"school","room","listener")
+        with patch.object(pilot,"member_session",return_value={"mode":"radio","creator_id":"principal"}),patch.object(pilot,"invalid_room",return_value=False):
+            self.assertEqual(native.scoped_session(cur,"school","room","listener")["mode"],"radio")
+        self.assertFalse(pilot.student_receive_permissions()["can_publish"])
+
+    def test_native_media_alert_is_not_voip_or_critical(self):
+        from safety_notification_policy import native_payloads
+        apns,fcm=native_payloads("school_media","synthetic",30,123)
+        self.assertEqual(apns["aps"]["interruption-level"],"active")
+        self.assertEqual(fcm["priority"],"NORMAL")
+        self.assertEqual(fcm["data"]["type"],"routine")
+        self.assertNotIn("school",fcm["data"])
+        self.assertNotIn("session_id",fcm["data"])
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
