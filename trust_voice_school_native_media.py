@@ -52,7 +52,7 @@ def device(cur,school,credential):
 
 def scoped_session(cur,school,sid,identity):
     row=pilot.member_session(cur,school,sid,identity)
-    if row["mode"] not in MODES or row["creator_id"]==identity or row.get("district_id"):
+    if row["mode"] not in MODES or (row["mode"]!="radio" and row["creator_id"]==identity) or row.get("district_id"):
         pilot.fail(403,"native_listener_recipient_required")
     if pilot.invalid_room(cur,{**row,"expired":False}):
         pilot.fail(409,"current_media_scope_changed")
@@ -128,10 +128,12 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
             if not cur.fetchone():
                 return
             cur.execute("""SELECT identity_id FROM verifyd_safety_test_live_media_members
-                WHERE school_id=%s AND session_id=%s AND identity_id<>%s AND identity_id<>%s""",
-                (school,str(sid),sender,row["creator_id"]))
+                WHERE school_id=%s AND session_id=%s AND identity_id<>%s""",
+                (school,str(sid),sender))
             recipients=[]
             for member in cur.fetchall():
+                if row["mode"]!="radio" and member["identity_id"]==row["creator_id"]:
+                    continue
                 try:
                     pilot.authorize_media_member(cur,school,member["identity_id"],row["mode"])
                     recipients.append(member["identity_id"])
