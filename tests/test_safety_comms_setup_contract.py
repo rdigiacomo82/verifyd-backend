@@ -250,11 +250,7 @@ class DistrictOnboardingContract(unittest.TestCase):
         self.assertEqual(api.member_requests("owner")["requests"][0]["invitation_id"],iid)
         with self.assertRaises(HTTPException):
             api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
-        counts=api.school_invites("school_a","p")
-        self.assertEqual(counts["pending_approval_count"],1)
-        self.assertEqual(counts["pending_recipient_count"],0)
-        self.assertEqual(counts["pending_invitation_count"],1)
-        self.assertEqual(counts["pending_email_failure_count"],0)
+        self.assertEqual(api.school_invites("school_a","p")["pending_recipient_count"],1)
         with self.assertRaises(HTTPException):
             api.review_membership(iid,api.MemberDecision(decision="approve"),"owner")
         with self.assertRaises(HTTPException):
@@ -265,6 +261,11 @@ class DistrictOnboardingContract(unittest.TestCase):
             self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
             cur.execute("UPDATE verifyd_safety_district_members SET accepted_at=NOW() WHERE identity_id='e'")
         api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        counts=api.school_invites("school_a","p")
+        self.assertEqual(counts["pending_approval_count"],1)
+        self.assertEqual(counts["pending_recipient_count"],0)
+        self.assertEqual(counts["pending_invitation_count"],1)
+        self.assertEqual(counts["pending_email_failure_count"],0)
         with self.db() as conn:
             cur=conn.cursor()
             self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
