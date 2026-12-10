@@ -174,6 +174,14 @@ def ensure(cur):
       status TEXT NOT NULL DEFAULT 'unconfirmed' CHECK(status IN ('unconfirmed','present','needs_followup')),
       updated_by TEXT, updated_at TIMESTAMPTZ, PRIMARY KEY(session_id,student_id),
       FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_trip_location (
+      school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
+      session_ref TEXT NOT NULL, latitude DOUBLE PRECISION NOT NULL CHECK(latitude BETWEEN -90 AND 90),
+      longitude DOUBLE PRECISION NOT NULL CHECK(longitude BETWEEN -180 AND 180),
+      accuracy_m DOUBLE PRECISION NOT NULL CHECK(accuracy_m BETWEEN 0 AND 100000),
+      shared_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+      PRIMARY KEY(session_id,identity_id),
+      FOREIGN KEY(school_id,session_id) REFERENCES verifyd_safety_test_live_media(school_id,session_id))""")
     cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS cleanup_verified_at TIMESTAMPTZ""")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_live_media_grants (
       school_id TEXT NOT NULL, session_id UUID NOT NULL, identity_id TEXT NOT NULL,
@@ -334,6 +342,16 @@ def reconcile_once():
           FROM verifyd_safety_test_live_media WHERE closed_at IS NOT NULL
           AND cleanup_verified_at IS NULL ORDER BY closed_at LIMIT 20""",(CLEANUP_REPLAY_WINDOW_SECONDS,))
         pending=cur.fetchall()
+        # Keep only an adult's latest short-lived check-in, never a location history.
+        cur.execute("""DELETE FROM verifyd_safety_test_trip_location l
+          WHERE l.expires_at<=clock_timestamp() OR NOT EXISTS(
+            SELECT 1 FROM verifyd_safety_test_live_media s WHERE s.school_id=l.school_id
+              AND s.session_id=l.session_id AND s.mode='trip' AND s.closed_at IS NULL
+              AND s.expires_at>clock_timestamp())
+          OR NOT EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.session_id=l.session_ref
+            AND v.identity_id=l.identity_id AND v.revoked_at IS NULL)""")
+        if not trip_location_enabled():
+            cur.execute("DELETE FROM verifyd_safety_test_trip_location")
     failed=False
     for row in pending:
         try:
@@ -496,7 +514,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
         "can_announce":admin and principal and lifecycle_ready,"can_start_room":admin and lifecycle_ready,"sessions":sessions,
         "can_start_radio":admin and lifecycle_ready and mode_enabled("radio"),"radio_floor_renewal":True,"can_start_intercom":admin and lifecycle_ready and mode_enabled("intercom"),
         "can_receive_intercom":lifecycle_ready and mode_enabled("intercom"),"intercom_auto_listen_available":True,"intercom_endpoints":endpoints,"intercom_student_receive_available":student_intercom_enabled(),"intercom_adult_roles_enabled":extended_intercom_enabled(),"intercom_recipient_only":not admin,
-        "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),"trip_readiness":trip_ready,"trip_max_hours":TRIP_MAX_HOURS,
+        "can_start_trip":principal and lifecycle_ready and mode_enabled("trip"),"trip_readiness":trip_ready,"trip_max_hours":TRIP_MAX_HOURS,"trip_location_available":admin and lifecycle_ready and mode_enabled("trip") and trip_location_enabled(),
         "native_delivery_verified":False,"revocation_verified":False})
 
 
@@ -641,6 +659,8 @@ def close(school: str, sid: uuid.UUID, tasks: BackgroundTasks, authorization: Op
         cur.execute("""UPDATE verifyd_safety_test_live_media
             SET closed_at=COALESCE(closed_at,clock_timestamp()) WHERE school_id=%s AND session_id=%s""",
             (school,str(sid)))
+        if row["mode"]=="trip":
+            cur.execute("DELETE FROM verifyd_safety_test_trip_location WHERE school_id=%s AND session_id=%s",(school,str(sid)))
     tasks.add_task(_delete_room_quietly,room_name(school,sid))
     return json_response({"ok":True,"closed":True,"media_disconnection_verified":False,
                           "emergency_status_changed":False})
@@ -1076,6 +1096,79 @@ def update_trip_attendance(school:str,sid:uuid.UUID,student_id:str,body:Attendan
         if not row:
             fail(404,"trip_student_not_found")
     return json_response({"ok":True,"attendance":dict(row),"emergency_status_changed":False})
+
+
+def trip_location_enabled():
+    return os.getenv("VERIFYD_SAFETY_TEST_TRIP_LOCATION_ENABLED")=="1"
+
+
+class TripLocationCheckIn(BaseModel,extra="forbid"):
+    latitude:float=Field(ge=-90,le=90,allow_inf_nan=False)
+    longitude:float=Field(ge=-180,le=180,allow_inf_nan=False)
+    accuracy_m:float=Field(ge=0,le=100000,allow_inf_nan=False)
+
+
+def trip_location_scope(cur,school,sid,identity,authorization):
+    if not trip_location_enabled():
+        fail(404,"not_found")
+    attendance_scope(cur,school,sid,identity)
+    ref=session_ref(authorization,identity)
+    cur.execute("SELECT 1 FROM verifyd_voice_sessions WHERE session_id=%s AND identity_id=%s AND revoked_at IS NULL",(ref,identity))
+    if not cur.fetchone():
+        fail(403,"persistent_school_session_required")
+    return ref,authorize(cur,school,identity)
+
+
+@router.get("/schools/{school}/test-live-media/sessions/{sid}/location")
+def trip_location_get(school:str,sid:uuid.UUID,authorization:Optional[str]=Header(None)):
+    identity=prepare(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        _,principal=trip_location_scope(cur,school,sid,identity,authorization)
+        cur.execute("""SELECT l.identity_id,i.handle,l.latitude,l.longitude,l.accuracy_m,l.shared_at,l.expires_at
+           FROM verifyd_safety_test_trip_location l JOIN verifyd_identities i ON i.id=l.identity_id
+           WHERE l.school_id=%s AND l.session_id=%s AND l.expires_at>clock_timestamp()
+           AND (%s OR l.identity_id=%s)
+           AND EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.session_id=l.session_ref
+              AND v.identity_id=l.identity_id AND v.revoked_at IS NULL)
+           ORDER BY l.shared_at DESC LIMIT 10""",(school,str(sid),principal,identity))
+        locations=[{**dict(row),"own":row["identity_id"]==identity} for row in cur.fetchall()]
+    return json_response({"ok":True,"principal_view":principal,"locations":locations,"retention_minutes":15})
+
+
+@router.put("/schools/{school}/test-live-media/sessions/{sid}/location")
+def trip_location_share(school:str,sid:uuid.UUID,body:TripLocationCheckIn,authorization:Optional[str]=Header(None)):
+    identity=prepare(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        ref,_=trip_location_scope(cur,school,sid,identity,authorization)
+        # Store no device identifier, route history or student location. Round
+        # to four decimal places (~11 m latitude); accuracy is a reported estimate.
+        cur.execute("""INSERT INTO verifyd_safety_test_trip_location
+          (school_id,session_id,identity_id,session_ref,latitude,longitude,accuracy_m,shared_at,expires_at)
+          SELECT school_id,session_id,%s,%s,%s,%s,%s,clock_timestamp(),
+            LEAST(expires_at,clock_timestamp()+interval '15 minutes')
+          FROM verifyd_safety_test_live_media WHERE school_id=%s AND session_id=%s
+          ON CONFLICT(session_id,identity_id) DO UPDATE SET session_ref=EXCLUDED.session_ref,
+            latitude=EXCLUDED.latitude,longitude=EXCLUDED.longitude,accuracy_m=EXCLUDED.accuracy_m,
+            shared_at=EXCLUDED.shared_at,expires_at=EXCLUDED.expires_at
+          RETURNING shared_at,expires_at""",
+          (identity,ref,round(body.latitude,4),round(body.longitude,4),max(15,round(body.accuracy_m)),school,str(sid)))
+        row=cur.fetchone()
+        if not row:
+            fail(404,"active_trip_required")
+    return json_response({"ok":True,"shared":True,**dict(row)})
+
+
+@router.delete("/schools/{school}/test-live-media/sessions/{sid}/location")
+def trip_location_remove(school:str,sid:uuid.UUID,authorization:Optional[str]=Header(None)):
+    identity=prepare(school,authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        # Withdrawal works even if the trip ended or location feature was disabled.
+        ensure(cur)
+        cur.execute("DELETE FROM verifyd_safety_test_trip_location WHERE school_id=%s AND session_id=%s AND identity_id=%s",(school,str(sid),identity))
+    return json_response({"ok":True,"removed":True})
 
 
 @router.get("/schools/{school}/test-live-media/district-readiness")
