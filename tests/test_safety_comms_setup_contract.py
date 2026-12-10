@@ -240,6 +240,35 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
 
+    def test_principal_action_badge_clears_after_advance_approval_and_email_recovery(self):
+        api=self.api
+        iid=api.invite("school_a",api.Invite(full_name="Badge Example",
+            email="e@example.invalid",role="deputy"),"p")["invitation_id"]
+        result=api.school_invites("school_a","p")
+        self.assertEqual(result["principal_action_count"],1)
+        self.assertEqual(result["configured_invitation_count"],0)
+        self.assertEqual(result["pending_advance_approval_count"],1)
+        api.preapprove("school_a",iid,"p")
+        result=api.school_invites("school_a","p")
+        self.assertEqual(result["principal_action_count"],1) # failed email still needs attention
+        self.assertEqual(result["configured_invitation_count"],1)
+        self.assertEqual(result["pending_advance_approval_count"],0)
+        self.assertEqual(result["conditional_approval_waiting_count"],1)
+        with self.db() as conn:
+            conn.cursor().execute("UPDATE verifyd_safety_district_invitations SET email_status='provider_accepted' WHERE invitation_id=%s",(iid,))
+        result=api.school_invites("school_a","p")
+        self.assertEqual(result["principal_action_count"],0)
+        self.assertEqual(result["pending_recipient_count"],1)
+        self.assertEqual(result["configured_invitation_count"],1)
+        self.assertEqual(result["pending_approval_count"],0)
+        self.assertEqual(result["conditional_approval_waiting_count"],1)
+        with self.db() as conn:
+            self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),[])
+        api.revoke("school_a",iid,"p")
+        result=api.school_invites("school_a","p")
+        self.assertEqual(result["principal_action_count"],0)
+        self.assertEqual(result["configured_invitation_count"],0)
+
     def test_conditional_principal_approval_keeps_independent_gates(self):
         api=self.api
         result=api.invite("school_a",api.Invite(full_name="Conditional Example",
