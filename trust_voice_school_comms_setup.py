@@ -5,7 +5,7 @@ authorization, trip activation or notification transmission from these routes.
 """
 from __future__ import annotations
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -122,7 +122,18 @@ def student_setup_allowed(cur,school_id):
     return bool(row and row["school_name"].strip().casefold()=="test school")
 
 
-def validate(tool,channel,settings,people,*,student_allowed=False):
+def trip_pilot_available(cur,school_id):
+    if os.getenv("VERIFYD_SAFETY_TEST_TRIP_ENABLED")!="1" or os.getenv("VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED")!="1":
+        return False
+    from trust_voice_school_call_invites import test_call_school
+    if not test_call_school(school_id):
+        return False
+    cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(school_id,))
+    row=cur.fetchone()
+    return bool(row and row["school_name"].strip().casefold()=="test school")
+
+
+def validate(tool,channel,settings,people,*,student_allowed=False,trip_pilot=False):
     model=MODELS[tool].model_validate(settings)
     roles={p["identity_id"]:p["role"] for p in people}
     adults={"admin","response","staff"}
@@ -154,8 +165,15 @@ def validate(tool,channel,settings,people,*,student_allowed=False):
         for item in model.assignments:
             check([item.staff_id],adults|({"student"} if student_allowed and channel=="school" else set()))
     elif tool=="trip":
-        check(model.staff_ids,adults)
+        check(model.staff_ids,{"admin"} if trip_pilot and channel=="school" else adults)
         check(model.student_ids,{"student"})
+        if trip_pilot and channel=="school":
+            if not model.name or not model.departure or not model.return_at:
+                raise ValueError("trip_name_and_schedule_required")
+            if model.return_at-model.departure>timedelta(hours=12):
+                raise ValueError("trip_schedule_exceeds_day_limit")
+            if not model.staff_ids or len(model.staff_ids)>9 or not model.student_ids:
+                raise ValueError("trip_authorized_roster_required")
     return model.model_dump(mode="json")
 
 @router.get("/schools/{school_id}/live-comms/setup")
@@ -167,20 +185,21 @@ def get_setup(school_id:str,authorization:Optional[str]=Header(default=None)):
         ensure(cur)
         people=roster(cur,school_id)
         student_allowed=student_setup_allowed(cur,school_id)
+        trip_available=trip_pilot_available(cur,school_id)
         cur.execute("""SELECT channel,tool,settings,revision,updated_at
             FROM verifyd_safety_comms_setup WHERE school_id=%s ORDER BY channel,tool""",(school_id,))
         configs=[]
         for row in cur.fetchall():
             item=dict(row)
             try:
-                validate(item["tool"],item["channel"],item["settings"],people,student_allowed=student_allowed)
+                validate(item["tool"],item["channel"],item["settings"],people,student_allowed=student_allowed,trip_pilot=trip_available)
                 item["needs_review"]=False
             except (ValidationError,ValueError):
                 item["needs_review"]=True
             configs.append(item)
     return {"ok":True,"school_id":school_id,"role":role,"roster":people,"configs":configs,
             "operational_ready":False,"media_available":False,
-            "device_assignments_verified":False,"trip_activation_available":False,
+            "device_assignments_verified":False,"trip_activation_available":trip_available,"trip_max_hours":12 if trip_available else None,
             "intercom_adult_roles_enabled":os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ENABLED")=="1" and os.getenv("VERIFYD_SAFETY_TEST_INTERCOM_ADULT_ROLES_ENABLED")=="1",
             "intercom_student_receive_available":student_allowed,"intercom_district_routing_available":False}
 
@@ -191,9 +210,12 @@ def save_setup(school_id:str,channel:Channel,tool:Tool,payload:Save,authorizatio
         cur=conn.cursor();_school_admin(cur,school_id,aid);ensure(cur)
         people=roster(cur,school_id)
         try:
-            data=validate(tool,channel,payload.settings,people,student_allowed=student_setup_allowed(cur,school_id))
-        except (ValidationError,ValueError):
+            data=validate(tool,channel,payload.settings,people,student_allowed=student_setup_allowed(cur,school_id),trip_pilot=(tool=="trip" and channel=="school" and trip_pilot_available(cur,school_id)))
+        except ValidationError:
             fail(422,"invalid_setup_or_roster_selection")
+        except ValueError as exc:
+            code=str(exc)
+            fail(422,code if tool=="trip" and code in {"trip_name_and_schedule_required","trip_schedule_exceeds_day_limit","trip_authorized_roster_required","invalid_or_revoked_roster_selection"} else "invalid_setup_or_roster_selection")
         cur.execute("""SELECT revision FROM verifyd_safety_comms_setup
             WHERE school_id=%s AND channel=%s AND tool=%s FOR UPDATE""",(school_id,channel,tool))
         current=cur.fetchone()
