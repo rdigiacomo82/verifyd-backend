@@ -20,6 +20,8 @@ import sys
 import threading
 import time
 
+import trust_voice_circle_email_apex_gateway as gateway
+
 from trust_voice_circle_email_apex_gateway import (
     _IMAP_HOST, _on, configured, ingest_batch,
 )
@@ -123,46 +125,71 @@ def watch_current_cron_window() -> None:
         log.info("Hostinger cron fast listener skipped; too near next run")
         return
     deadline = time.monotonic() + seconds
-    connection = None
-    try:
-        connection = imaplib.IMAP4_SSL(
-            _IMAP_HOST, 993, ssl_context=ssl.create_default_context(), timeout=30)
-        connection.login(actual,
-                         os.environ["VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_PASSWORD"])
-        status, _ = connection.select("INBOX", readonly=True)
-        if status != "OK" or not (b"IDLE" in connection.capabilities or "IDLE" in connection.capabilities):
-            raise RuntimeError("cron_idle_not_available")
-        if not callable(getattr(connection, "idle", None)):
-            raise RuntimeError("cron_idle_python_unavailable")
-        log.info("Hostinger cron fast listener active")
-        while not _STOP.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining < 2:
-                break
-            notified = False
-            # Recheck every ~30 seconds even if a provider notification is
-            # lost. Only a short amount of time is billed while idling.
-            with connection.idle(duration=min(30, remaining)) as idler:
-                for kind, _ in idler:
-                    if kind in ("EXISTS", "RECENT", b"EXISTS", b"RECENT"):
-                        notified = True
-                        break
-            if _STOP.is_set() or deadline - time.monotonic() < 2:
-                break
-            _ingest()
-            if notified:
-                log.info("Hostinger cron fast listener received new-mail signal")
-        log.info("Hostinger cron fast listener complete")
-    except (OSError, imaplib.IMAP4.error, RuntimeError, ValueError, KeyError) as exc:
-        # Never log raw IMAP details, sender data or credentials.
-        log.warning("Hostinger cron fast listener unavailable reason=%s",
-                    type(exc).__name__)
-    finally:
-        if connection is not None:
-            try:
-                connection.logout()
-            except (OSError, imaplib.IMAP4.error):
-                pass
+    # Optional listener only: reconnect once after a transport failure, and
+    # only if sufficient time remains for the 30-second socket operations.
+    # No replay of a batch that may already have touched UID checkpoints.
+    for attempt in range(2):
+        connection = None
+        phase = "listener"
+        retry = False
+        try:
+            connection = imaplib.IMAP4_SSL(
+                _IMAP_HOST, 993, ssl_context=ssl.create_default_context(), timeout=30)
+            connection.login(actual,
+                             os.environ["VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_PASSWORD"])
+            status, _ = connection.select("INBOX", readonly=True)
+            if status != "OK" or not (b"IDLE" in connection.capabilities or "IDLE" in connection.capabilities):
+                raise RuntimeError("cron_idle_not_available")
+            if not callable(getattr(connection, "idle", None)):
+                raise RuntimeError("cron_idle_python_unavailable")
+            log.info("Hostinger cron fast listener active")
+            # An interrupted IDLE connection may have missed notifications.
+            # On reconnect, catch up through the existing cursor and lock.
+            if attempt and deadline - time.monotonic() >= 2:
+                phase = "batch"
+                gateway._stage("startup")
+                _ingest()
+                phase = "listener"
+            while not _STOP.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining < 2:
+                    break
+                notified = False
+                with connection.idle(duration=min(30, remaining)) as idler:
+                    for kind, _ in idler:
+                        if kind in ("EXISTS", "RECENT", b"EXISTS", b"RECENT"):
+                            notified = True
+                            break
+                if _STOP.is_set() or deadline - time.monotonic() < 2:
+                    break
+                phase = "batch"
+                gateway._stage("startup")
+                _ingest()
+                phase = "listener"
+                if notified:
+                    log.info("Hostinger cron fast listener received new-mail signal")
+            log.info("Hostinger cron fast listener complete")
+            return
+        except Exception as exc:
+            recoverable = (gateway._imap_transport_error(exc) if phase == "listener"
+                           else gateway._retryable_startup_error(exc, gateway._STAGE))
+            if not recoverable and not isinstance(exc, (OSError, imaplib.IMAP4.error, RuntimeError, ValueError, KeyError)):
+                raise
+            log.warning("Hostinger cron fast listener unavailable reason=%s", type(exc).__name__)
+            retry = recoverable and attempt == 0 and not _STOP.is_set() and deadline - time.monotonic() >= 70
+        finally:
+            if connection is not None:
+                try:
+                    connection.logout()
+                except (OSError, imaplib.IMAP4.error):
+                    pass
+        if not retry or deadline - time.monotonic() < 70:
+            return
+        log.info("Hostinger cron fast listener reconnecting once")
+        if _STOP.wait(3):
+            return
+        if deadline - time.monotonic() < 65:
+            return
 
 
 def main() -> int:

@@ -1,7 +1,11 @@
 """Bounded initial IMAP timeout recovery; no real mail, credentials or network."""
 import imaplib
+import ssl
+import sys
+import types
+import psycopg2
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import trust_voice_circle_email_apex_gateway as gateway
 
 OK = {"status":"ok","processed":1,"quarantined":0}
@@ -79,3 +83,71 @@ class InitialIMAPRetry(unittest.TestCase):
                     run.assert_called_once()
         self.sleep.assert_not_called()
         self.listener.assert_called_once()
+
+
+class StartupDatabaseRecovery(unittest.TestCase):
+    def test_schema_connection_failure_recovers_once(self):
+        calls=[]
+        def ingest():
+            calls.append(1)
+            if len(calls)==1:
+                gateway._stage("schema")
+                raise psycopg2.OperationalError("server closed the connection unexpectedly: private-data")
+            return OK.copy()
+        with patch.object(gateway,"ingest_batch",side_effect=ingest) as batch, patch.object(gateway.time,"sleep") as sleep:
+            with self.assertLogs(gateway.log,level="INFO") as logs:
+                self.assertEqual(gateway._initial_batch_with_retry(),OK)
+            self.assertEqual(batch.call_count,2)
+            sleep.assert_called_once_with(3)
+            self.assertNotIn("private-data"," ".join(logs.output))
+
+    def test_persistent_db_startup_failure_still_raises(self):
+        def ingest():
+            gateway._stage("schema")
+            raise psycopg2.OperationalError("connection refused")
+        with patch.object(gateway,"ingest_batch",side_effect=ingest) as batch, patch.object(gateway.time,"sleep"):
+            with self.assertRaises(psycopg2.OperationalError):
+                gateway._initial_batch_with_retry()
+            self.assertEqual(batch.call_count,2)
+
+    def test_credential_tls_and_post_startup_failures_never_retry(self):
+        for stage,exc in (
+            ("schema",psycopg2.OperationalError("password authentication failed")),
+            ("schema",psycopg2.OperationalError("certificate verify failed")),
+            ("checkpoint",psycopg2.OperationalError("connection lost")),
+            ("store_received",psycopg2.OperationalError("connection lost")),
+            ("uid_search",ConnectionResetError()),
+            ("imap_connect",ssl.SSLCertVerificationError("verify failed")),
+            ("imap_login",imaplib.IMAP4.error("auth refused")),
+        ):
+            self.assertFalse(gateway._retryable_startup_error(exc,stage))
+        self.assertTrue(gateway._retryable_startup_error(ConnectionResetError(),"imap_connect"))
+        self.assertTrue(gateway._retryable_startup_error(imaplib.IMAP4.abort("disconnect"),"imap_login"))
+
+    def test_retry_budget_exhausted(self):
+        def ingest():
+            gateway._stage("imap_login")
+            raise TimeoutError()
+        with patch.object(gateway,"ingest_batch",side_effect=ingest) as batch, patch.object(gateway.time,"monotonic",side_effect=[0,91]), patch.object(gateway.time,"sleep") as sleep:
+            with self.assertRaises(TimeoutError):
+                gateway._initial_batch_with_retry()
+            batch.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_schema_cache_set_only_after_successful_commit(self):
+        db=MagicMock()
+        ctx=MagicMock()
+        ctx.__enter__.return_value=db
+        ctx.__exit__.side_effect=[psycopg2.OperationalError("commit failed"),False]
+        get_db=MagicMock(return_value=ctx)
+        schema=MagicMock()
+        with patch.dict(sys.modules,{"database":types.SimpleNamespace(get_db=get_db),
+                                     "trust_voice_circle_email_inbound":types.SimpleNamespace(ensure_inbound_schema=schema)}), patch.object(gateway,"_SCHEMA_READY",False):
+            with self.assertRaises(psycopg2.OperationalError):
+                gateway._schema()
+            self.assertFalse(gateway._SCHEMA_READY)
+            gateway._schema()
+            self.assertTrue(gateway._SCHEMA_READY)
+            gateway._schema()
+            self.assertEqual(get_db.call_count,2)
+            self.assertEqual(schema.call_count,2)
