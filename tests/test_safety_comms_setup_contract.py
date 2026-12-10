@@ -289,10 +289,11 @@ class DistrictOnboardingContract(unittest.TestCase):
 
     def test_district_email_recovery_preserves_invitation_and_permissions(self):
         from unittest.mock import Mock
-        from urllib.error import HTTPError
+        # The isolated loader restores sys.modules; use the same exception class
+        # imported by the adapter, not a separately reloaded urllib module.
         api=self.api
         body=api.Invite(full_name="Email Recovery Fixture",email="recover@example.invalid",role="superintendent")
-        with patch.dict(os.environ,{"RESEND_API_KEY":"synthetic-only"}),patch.object(api.urlrequest,"urlopen",side_effect=HTTPError("https://example.invalid",403,"Forbidden",None,None)) as sender:
+        with patch.dict(os.environ,{"RESEND_API_KEY":"synthetic-only"}),patch.object(api.urlrequest,"urlopen",side_effect=api.HTTPError("https://example.invalid",403,"Forbidden",None,None)) as sender:
             first=api.invite("school_a",body,"p")
             self.assertEqual(first["email_status"],"failed")
             req=sender.call_args.args[0]
