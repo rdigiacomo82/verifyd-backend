@@ -2,7 +2,7 @@
 import os
 import unittest
 from email.message import EmailMessage
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import trust_voice_circle_email_apex_gateway as gateway
 import trust_voice_circle_email_idle as idle
@@ -216,6 +216,36 @@ class CronWindowTests(unittest.TestCase):
         self.assertTrue(fake.logged_out)
         self.assertEqual(ingest.call_count, 1)
         self.assertEqual(fake.durations, [30])
+
+    def test_cron_listener_reconnects_once_and_catches_up(self):
+        clock=[0.0]
+        conn=MagicMock()
+        conn.capabilities=(b"IDLE",)
+        conn.select.return_value=("OK",[])
+        def catch_up():
+            clock[0]=240.0
+        with patch.dict(os.environ, {
+            "VERIFYD_CIRCLE_EMAIL_APEX_FAST_WINDOW_ENABLED":"true",
+            "VERIFYD_CIRCLE_EMAIL_IDLE_EXPECTED_USER":"circleinbound@vfvid.com",
+            "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_USER":"circleinbound@vfvid.com",
+            "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_PASSWORD":"test-only",
+        }), patch.object(idle.time,"time",return_value=3010), patch.object(idle.time,"monotonic",side_effect=lambda:clock[0]), patch.object(idle._STOP,"wait",return_value=False), patch.object(idle.imaplib,"IMAP4_SSL",side_effect=[TimeoutError(),conn]) as factory, patch.object(idle,"_ingest",side_effect=catch_up) as ingest:
+            idle.watch_current_cron_window()
+        self.assertEqual(factory.call_count,2)
+        ingest.assert_called_once()
+        conn.select.assert_called_once_with("INBOX",readonly=True)
+        conn.logout.assert_called_once()
+
+    def test_cron_listener_does_not_reconnect_near_cutoff(self):
+        with patch.dict(os.environ, {
+            "VERIFYD_CIRCLE_EMAIL_APEX_FAST_WINDOW_ENABLED":"true",
+            "VERIFYD_CIRCLE_EMAIL_IDLE_EXPECTED_USER":"circleinbound@vfvid.com",
+            "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_USER":"circleinbound@vfvid.com",
+            "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_PASSWORD":"test-only",
+        }), patch.object(idle.time,"time",return_value=3210), patch.object(idle.time,"monotonic",return_value=0), patch.object(idle.imaplib,"IMAP4_SSL",side_effect=TimeoutError()) as factory, patch.object(idle,"_ingest") as ingest:
+            idle.watch_current_cron_window()
+        factory.assert_called_once()
+        ingest.assert_not_called()
 
     def test_cron_gateway_calls_watcher_only_after_success(self):
         import trust_voice_circle_email_apex_gateway as gateway
