@@ -447,6 +447,62 @@ class PilotPolicy(unittest.TestCase):
             cur.fetchone.side_effect=[{"school_name":"Test School"},{"role":"superintendent","handle":"synthetic"}]
             self.assertEqual(pilot.district_contact(cur,"synthetic-school","district","contact")["role"],"superintendent")
 
+    def test_district_readiness_requires_verified_contact_activation_and_transport(self):
+        cur=MagicMock()
+        with patch.object(pilot,"district_media_enabled",return_value=False):
+            result=pilot.district_transport_readiness(cur,False,[])
+            self.assertFalse(result["communications_available"])
+            self.assertEqual(result["blockers"],["verified_school_link_required","verified_district_contact_required","district_media_disabled"])
+            cur.execute.assert_not_called()
+        media=types.ModuleType("trust_voice_group_video")
+        media._configured=MagicMock(return_value=True)
+        with patch.dict(sys.modules,{"trust_voice_group_video":media}),patch.object(pilot,"district_media_enabled",return_value=True),patch.object(pilot,"worker_ready",return_value=True) as worker:
+            cur.fetchone.return_value={"registry":None}
+            self.assertFalse(pilot.district_transport_readiness(cur,True,[{"identity_id":"contact"}])["communications_available"])
+            worker.assert_not_called()
+            cur.fetchone.return_value={"registry":"present"}
+            self.assertTrue(pilot.district_transport_readiness(cur,True,[{"identity_id":"contact"}])["communications_available"])
+            self.assertFalse(pilot.district_transport_readiness(cur,True,[])["communications_available"])
+            worker.return_value=False
+            self.assertIn("media_lifecycle_worker_unavailable",pilot.district_transport_readiness(cur,True,[{"identity_id":"contact"}])["blockers"])
+            media._configured.return_value=False
+            worker.return_value=True
+            self.assertIn("school_call_media_unavailable",pilot.district_transport_readiness(cur,True,[{"identity_id":"contact"}])["blockers"])
+
+    def test_district_answer_is_recipient_specific(self):
+        cur=MagicMock()
+        for answer in (None,{"acknowledged_at":None}):
+            cur.fetchone.return_value=answer
+            self.assertIsNone(pilot.district_recipient_answer(cur,"school","session","contact"))
+        cur.fetchone.return_value={"acknowledged_at":"accepted"}
+        self.assertEqual(pilot.district_recipient_answer(cur,"school","session","contact"),"accepted")
+        self.assertEqual(cur.execute.call_args.args[1],("school","session","contact"))
+        for creator in (True,False):
+            rights=pilot.permissions("intercom",creator)
+            self.assertEqual(rights["can_publish_sources"],["microphone"])
+            self.assertFalse(rights["can_publish_data"])
+
+    def test_district_retry_revalidates_session_and_reports_recipient_answer(self):
+        import uuid,json
+        cur=MagicMock()
+        sid=uuid.uuid4()
+        current={"session_id":sid,"district_id":"district","district_recipient_id":"contact",
+                 "creator_id":"principal","expires_at":"future","acknowledged_at":None}
+        cur.fetchone.return_value=current
+        media=types.ModuleType("trust_voice_group_video")
+        media._configured=lambda:True
+        body=pilot.DistrictCallRequest(client_id=uuid.uuid4(),district_id="district",recipient_id="contact")
+        with patch.dict(sys.modules,{"trust_voice_group_video":media}),patch.object(pilot,"get_db") as db,patch.object(pilot,"district_media_actor",return_value=("principal","ref")),patch.object(pilot,"ensure"),patch.object(pilot,"require_worker"),patch.object(pilot,"authorize",return_value=True),patch.object(pilot,"district_contact"),patch.object(pilot,"district_session",return_value=current) as session,patch.object(pilot,"record_grant") as grant,patch.object(pilot,"district_recipient_answer",return_value="accepted"):
+            db.return_value.__enter__.return_value.cursor.return_value=cur
+            result=json.loads(pilot.district_media_start("school",body,"Bearer synthetic").body)
+            self.assertFalse(result["created"])
+            self.assertTrue(result["session"]["answered"])
+            session.assert_called_once_with(cur,"school",sid,"principal")
+            grant.assert_called_once_with(cur,"school",sid,"principal","ref")
+            session.side_effect=HTTPException(404)
+            with self.assertRaises(HTTPException):
+                pilot.district_media_start("school",body,"Bearer synthetic")
+
     def test_district_session_is_not_ordinary_school_intercom(self):
         import uuid
         cur=MagicMock()

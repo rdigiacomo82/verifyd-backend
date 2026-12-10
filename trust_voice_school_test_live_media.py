@@ -975,7 +975,12 @@ def district_media_start(school:str,body:DistrictCallRequest,authorization:Optio
         if existing:
             if existing.get("district_id")!=body.district_id or existing.get("district_recipient_id")!=body.recipient_id:
                 fail(409,"client_id_conflict")
-            return json_response({"ok":True,"session":district_public(existing,identity),"created":False})
+            # An idempotent retry must still enforce current membership, expiry
+            # and revocable login, and report the recipient's actual answer.
+            current=district_session(cur,school,existing["session_id"],identity)
+            record_grant(cur,school,existing["session_id"],identity,ref)
+            current={**current,"recipient_answered_at":district_recipient_answer(cur,school,existing["session_id"],body.recipient_id)}
+            return json_response({"ok":True,"session":district_public(current,identity),"created":False})
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_test_live_media
             WHERE school_id=%s AND closed_at IS NULL AND expires_at>clock_timestamp()""",(school,))
         if cur.fetchone()["n"]>=2:
@@ -1007,6 +1012,12 @@ def district_media_answer(school:str,sid:uuid.UUID,authorization:Optional[str]=H
     return json_response({"ok":True,"answered":True})
 
 
+def district_recipient_answer(cur,school,sid,recipient):
+    cur.execute("""SELECT acknowledged_at FROM verifyd_safety_test_live_media_members
+        WHERE school_id=%s AND session_id=%s AND identity_id=%s""",(school,str(sid),recipient))
+    return (cur.fetchone() or {}).get("acknowledged_at")
+
+
 @router.post("/schools/{school}/district-intercom/sessions/{sid}/media/connection")
 def district_media_connect(school:str,sid:uuid.UUID,authorization:Optional[str]=Header(None)):
     from livekit import api
@@ -1015,10 +1026,7 @@ def district_media_connect(school:str,sid:uuid.UUID,authorization:Optional[str]=
     with get_db() as conn:
         cur=conn.cursor();ensure(cur);require_worker(cur)
         row=district_session(cur,school,sid,identity)
-        cur.execute("""SELECT acknowledged_at FROM verifyd_safety_test_live_media_members
-            WHERE school_id=%s AND session_id=%s AND identity_id=%s""",(school,str(sid),row["district_recipient_id"]))
-        answer=cur.fetchone()
-        if not answer or not answer["acknowledged_at"]:
+        if not district_recipient_answer(cur,school,sid,row["district_recipient_id"]):
             fail(409,"district_answer_required")
         record_grant(cur,school,sid,identity,ref)
         if not _configured():
@@ -1195,6 +1203,34 @@ def trip_location_remove(school:str,sid:uuid.UUID,authorization:Optional[str]=He
     return json_response({"ok":True,"removed":True})
 
 
+def district_transport_readiness(cur,linked,eligible):
+    """Do not advertise a callable district contact until transport is ready."""
+    activated=district_media_enabled()
+    configured=False
+    lifecycle_ready=False
+    if activated:
+        from trust_voice_group_video import _configured
+        configured=bool(_configured())
+        cur.execute("SELECT to_regclass('verifyd_safety_test_live_media_worker') AS registry")
+        if (cur.fetchone() or {}).get("registry"):
+            lifecycle_ready=worker_ready(cur)
+    blockers=[]
+    if not linked:
+        blockers.append("verified_school_link_required")
+    if not eligible:
+        blockers.append("verified_district_contact_required")
+    if not activated:
+        blockers.append("district_media_disabled")
+    else:
+        if not configured:
+            blockers.append("school_call_media_unavailable")
+        if not lifecycle_ready:
+            blockers.append("media_lifecycle_worker_unavailable")
+    return {"communications_available":not blockers,
+        "district_media_enabled":activated,"media_configured":configured,
+        "lifecycle_worker_ready":lifecycle_ready,"blockers":blockers}
+
+
 @router.get("/schools/{school}/test-live-media/district-readiness")
 def district_readiness(school:str,authorization:Optional[str]=Header(None)):
     """Read-only diagnostics. Does not create or approve a district relationship."""
@@ -1227,8 +1263,9 @@ def district_readiness(school:str,authorization:Optional[str]=Header(None)):
                     AND m.accepted_at IS NOT NULL AND m.revoked_at IS NULL AND i.status='active'
                     AND i.email_verified ORDER BY i.handle LIMIT 100""",(link["district_id"],))
                 for candidate in cur.fetchall():
-                    if school in dashboard_schools(cur,link["district_id"],candidate["identity_id"]):
+                    if candidate["identity_id"]!=identity and school in dashboard_schools(cur,link["district_id"],candidate["identity_id"]):
                         eligible.append({"role":candidate["role"],"handle":candidate["handle"],"identity_id":candidate["identity_id"],"district_id":link["district_id"]})
+        transport=district_transport_readiness(cur,linked,eligible)
     return json_response({"ok":True,"verified_school_link":linked,"verified_contacts":eligible,
-        "communications_available":bool(district_media_enabled() and linked and eligible),"incident_invitation_required":True,"individual_answer_required":True,
+        **transport,"incident_invitation_required":True,"individual_answer_required":True,
         "test_only":True})
