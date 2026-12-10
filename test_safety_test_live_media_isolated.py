@@ -449,6 +449,29 @@ class PilotPolicy(unittest.TestCase):
         self.assertNotIn("school",fcm["data"])
         self.assertNotIn("session_id",fcm["data"])
 
+    def test_ptt_requires_explicit_gate_and_current_radio_floor(self):
+        import importlib
+        with patch.dict(sys.modules,{"database":database,"trust_voice_school_test_live_media":pilot}):
+            native=importlib.import_module("trust_voice_school_native_media")
+        with patch.dict(os.environ,{},clear=True):
+            self.assertFalse(native.ptt_enabled("synthetic-school"))
+        env={"VERIFYD_SAFETY_TEST_LIVE_MEDIA_ENABLED":"1","VERIFYD_SAFETY_TEST_RADIO_ENABLED":"1",
+             "VERIFYD_SAFETY_TEST_NATIVE_MEDIA_ENABLED":"1","VERIFYD_SAFETY_TEST_IOS_PTT_ENABLED":"1"}
+        with patch.dict(os.environ,env,clear=True):
+            self.assertTrue(native.ptt_enabled("synthetic-school"))
+            self.assertFalse(native.ptt_enabled("other-school"))
+        row={"mode":"radio","floor_owner":"sender","floor_id":"lease","floor_ready":True,"floor_expired":False}
+        with patch.object(pilot,"member_session",return_value=row):
+            self.assertEqual(native.ptt_floor(MagicMock(),"school","room","listener","lease"),row)
+            for who,lease in (("sender","lease"),("listener","stale")):
+                with self.assertRaises(HTTPException):
+                    native.ptt_floor(MagicMock(),"school","room",who,lease)
+        for change in ({"floor_ready":False},{"floor_expired":True},{"mode":"intercom"},{"district_id":"district"}):
+            with patch.object(pilot,"member_session",return_value={**row,**change}):
+                with self.assertRaises(HTTPException):
+                    native.ptt_floor(MagicMock(),"school","room","listener","lease")
+        self.assertFalse(pilot.student_receive_permissions()["can_publish"])
+
     def test_request_rejects_radio_and_empty_instruction(self):
         import uuid
         from pydantic import ValidationError
