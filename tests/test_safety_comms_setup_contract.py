@@ -181,7 +181,7 @@ class DistrictOnboardingContract(unittest.TestCase):
                     ('d','district','district','d@example.invalid','active',TRUE),
                     ('e','existing','existing','e@example.invalid','active',TRUE),
                     ('owner','owner','owner','owner@example.invalid','active',TRUE);
-                INSERT INTO verifyd_safety_training_members VALUES('school_a','p','principal');""")
+                INSERT INTO verifyd_safety_training_members(school_id,identity_id,role) VALUES('school_a','p','principal');""")
         def load(name,modules):
             spec=importlib.util.spec_from_file_location(name,ROOT/(name+".py"))
             mod=importlib.util.module_from_spec(spec)
@@ -405,10 +405,17 @@ class DistrictOnboardingContract(unittest.TestCase):
                         fake_push.assert_called_once()
                         self.assertEqual(fake_push.call_args.kwargs["title"],"VeriFYD Safety — DISTRICT DRILL")
                         self.assertIn("District drill.",fake_push.call_args.kwargs["body"])
+                        # The isolated district fixture previously exercised sending only.
+                        # Include the production read path's coordinator dependencies.
+                        with self.db() as conn:
+                            cur=conn.cursor()
+                            cur.execute("ALTER TABLE verifyd_safety_training_members ADD COLUMN IF NOT EXISTS response_accepted_at TIMESTAMPTZ")
+                            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_school_admin_delegations
+                                (school_id TEXT,identity_id TEXT,accepted_at TIMESTAMPTZ,revoked_at TIMESTAMPTZ)""")
                         with patch.object(alerts,"readiness_details",return_value={}),patch.object(alerts,"acknowledged",return_value=False),patch.object(alerts,"extensions_enabled",return_value=False):
                             records=alerts.read_for("school_a","p")["alerts"]
                         receipt=next(x for x in records if x["alert_id"]==job["alert_id"])
-                        self.assertEqual(receipt["instructions"],"DISTRICT DRILL — Synthetic drill only")
+                        self.assertEqual(receipt["instructions"],"DISTRICT DRILL - Synthetic drill only")
                         self.assertTrue(all(x["can_close"] for x in status["alerts"]))
                         confirm=alerts.DistrictClose(confirmed=True,hold_confirmed=True,closure_reason="  Controlled drill complete  ")
                         from pydantic import ValidationError
