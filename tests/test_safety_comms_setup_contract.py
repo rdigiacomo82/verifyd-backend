@@ -403,7 +403,30 @@ class DistrictOnboardingContract(unittest.TestCase):
                         self.assertEqual(alerts._deliver(job),1)
                         role.assert_called_once_with(unittest.mock.ANY,"school_a","p")
                         fake_push.assert_called_once()
+                        self.assertTrue(all(x["can_close"] for x in status["alerts"]))
+                        confirm=alerts.DistrictClose(confirmed=True,hold_confirmed=True)
+                        other=result["alerts"][1]["alert_id"]
+                        for wrong in ("p","d","owner"):
+                            with self.assertRaises(HTTPException):
+                                alerts.district_broadcast_close("district",other,confirm,wrong)
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_close("foreign",other,confirm,"e")
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_close("district","unrelated",confirm,"e")
+                        with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_DISTRICT_BROADCASTS_ENABLED":"0"}):
+                            closed=alerts.district_broadcast_close("district",other,confirm,"e")
+                            self.assertTrue(closed["closed"])
+                            self.assertFalse(closed["all_clear_broadcast"])
+                            self.assertEqual(alerts.district_broadcast_close("district",other,confirm,"e")["closed_at"],closed["closed_at"])
+                        after=alerts.district_broadcast_read("district","e")
+                        self.assertEqual(sum(x["active_broadcasts"] for x in after["schools"]),1)
+                        self.assertFalse(next(x for x in after["alerts"] if x["alert_id"]==other)["can_close"])
+                        self.assertEqual(len(after["alerts"]),2)
+                        self.assertEqual(alerts._deliver({**job,"alert_id":other,"school_id":"school_b"}),0)
+                        self.assertEqual(fake_push.call_count,1)
                         api.revoke("school_a",iid,"p")
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_close("district",job["alert_id"],confirm,"e")
                         self.assertEqual(alerts._deliver(job),0)
                         self.assertEqual(fake_push.call_count,1)
             finally:
