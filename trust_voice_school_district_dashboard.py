@@ -1,4 +1,4 @@
-"""Read-only district dashboard. Disabled by default; no incident or media access."""
+"""Verified district directory and read-only routing readiness. No incident grants."""
 import os
 from typing import Optional
 from fastapi import APIRouter, Header, HTTPException
@@ -44,6 +44,36 @@ def district_dashboard(authorization: Optional[str] = Header(default=None)):
                 row = cur.fetchone()
                 if row:
                     schools.append({"school_id":sid,"school_name":row["school_name"]})
-            result.append({**district,"schools":schools})
+            # Only expose directory entries in the viewer's verified district.
+            # A shared current, consented school connection is required for
+            # other members. No emails, phone numbers or student records.
+            school_ids={school["school_id"] for school in schools}
+            cur.execute("""SELECT m.identity_id,m.role,i.handle
+                FROM verifyd_safety_district_members m
+                JOIN verifyd_identities i ON i.id=m.identity_id
+                WHERE m.district_id=%s AND m.verified_at IS NOT NULL
+                AND m.verified_by IS NOT NULL AND m.accepted_at IS NOT NULL
+                AND m.revoked_at IS NULL AND i.status='active' AND i.email_verified
+                ORDER BY m.role,i.handle LIMIT 100""",(district["district_id"],))
+            team=[]
+            for member in cur.fetchall():
+                shared=school_ids.intersection(dashboard_schools(cur,district["district_id"],member["identity_id"]))
+                if member["identity_id"]==aid or shared:
+                    team.append({"handle":member["handle"],"role":member["role"],
+                        "is_self":member["identity_id"]==aid,"authorized_school_count":len(shared)})
+            # Transport diagnostics are deliberately separate from authorization,
+            # and do not claim device, drill or emergency-system certification.
+            from trust_voice_school_test_live_media import pilot_enabled,district_transport_readiness
+            for school in schools:
+                sid=school["school_id"]
+                if school["school_name"].strip().casefold()!="test school" or not pilot_enabled(sid):
+                    school["district_audio"]={"communications_available":False,
+                        "blockers":["test_school_audio_not_enabled"]}
+                else:
+                    school["district_audio"]=district_transport_readiness(cur,True,[aid])
+            result.append({**district,"schools":schools,"team":team,
+                "directory_available":True,"readiness_available":True,
+                "communications_available":any(s["district_audio"]["communications_available"] for s in schools)})
     return {"ok":True,"districts":result,"incident_status_available":False,
-            "communications_available":False,"readiness_available":False}
+            "communications_available":any(d["communications_available"] for d in result),
+            "readiness_available":bool(result)}
