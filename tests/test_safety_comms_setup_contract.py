@@ -209,6 +209,11 @@ class DistrictOnboardingContract(unittest.TestCase):
             "trust_voice_school_safety_consents":types.SimpleNamespace(_consent_schema=lambda:None),
             "trust_voice_school_district_store":cls.store,
             "trust_voice_school_district_dashboard":types.SimpleNamespace(dashboard_enabled=lambda:True)})
+        cls.dashboard=load("trust_voice_school_district_dashboard",{
+            **modules,"trust_voice_school_safety_training":types.SimpleNamespace(_actor=prepare),
+            "trust_voice_school_safety_consents":types.SimpleNamespace(_consent_schema=lambda:None,_school_accepted=lambda cur,sid:sid=="school_a"),
+            "trust_voice_school_district_store":cls.store,
+            "trust_voice_school_comms_extensions_policy":types.SimpleNamespace(enabled=lambda sid,tool:sid=="school_a")})
         cls.registration.prepare("p")
         cls.api=load("trust_voice_school_district_invitations",{
             **modules,"trust_voice_school_district_registration":cls.registration,
@@ -247,6 +252,42 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("DELETE FROM verifyd_safety_district_applications")
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
+
+    def test_district_dashboard_directory_and_readiness_are_scoped(self):
+        api=self.api
+        with self.db() as conn:
+            cur=conn.cursor()
+            cur.execute("""INSERT INTO verifyd_safety_district_members
+                (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+                VALUES('district','e','deputy',NOW(),'owner',NOW()),
+                      ('district','d','superintendent',NOW(),'owner',NOW())""")
+        iid=api.invite("school_a",api.Invite(full_name="Authorized Deputy",
+            email="e@example.invalid",role="deputy"),"p")["invitation_id"]
+        api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        api.approve("school_a",iid,"p")
+        fake_media=types.SimpleNamespace(pilot_enabled=lambda sid:True,
+            district_transport_readiness=lambda cur,linked,eligible:{"communications_available":True,"blockers":[]})
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_LIVE_COMMS_ENABLED":"1","VERIFYD_SAFETY_DISTRICT_CONNECT_ENABLED":"1"}),patch.dict(sys.modules,{"trust_voice_school_test_live_media":fake_media}):
+            response=self.dashboard.district_dashboard("e")
+            district=response["districts"][0]
+            self.assertEqual(len(district["schools"]),1)
+            self.assertEqual(district["team"],[{"handle":"existing","role":"deputy","is_self":True,"authorized_school_count":1}])
+            self.assertTrue(response["readiness_available"])
+            self.assertFalse(response["incident_status_available"])
+            self.assertFalse(response["communications_available"]) # fictional name is not exact Test School
+            self.assertEqual(self.dashboard.district_dashboard("p")["districts"],[])
+            self.assertEqual(self.dashboard.district_dashboard("d")["districts"][0]["schools"],[])
+            self.assertNotIn("existing",[x["handle"] for x in self.dashboard.district_dashboard("d")["districts"][0]["team"]])
+            with self.db() as conn:
+                conn.cursor().execute("UPDATE verifyd_safety_training_schools SET school_name='Test School' WHERE school_id='school_a'")
+            try:
+                self.assertTrue(self.dashboard.district_dashboard("e")["communications_available"])
+                api.revoke("school_a",iid,"p")
+                self.assertFalse(self.dashboard.district_dashboard("e")["communications_available"])
+                self.assertEqual(self.dashboard.district_dashboard("e")["districts"][0]["schools"],[])
+            finally:
+                with self.db() as conn:
+                    conn.cursor().execute("UPDATE verifyd_safety_training_schools SET school_name='Fictional School' WHERE school_id='school_a'")
 
     def test_original_principal_can_request_own_application_correction(self):
         api,reg=self.api,self.registration
