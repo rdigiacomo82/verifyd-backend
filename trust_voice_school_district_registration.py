@@ -180,8 +180,7 @@ def _propose_recovery(application_id,payload,authorization,own):
     # release their own submission to the recipient of their own approved
     # invitation; the recipient must still consent and an independent owner
     # must independently verify authority and school agreement.
-    from trust_voice_school_district_invitations import setup,current_principal
-    from trust_voice_school_comms_extensions_policy import enabled
+    from trust_voice_school_district_invitations import setup,current_principal,enabled
     actor=setup(authorization);aid=str(actor["id"])
     if not own:
         _operator(actor)
