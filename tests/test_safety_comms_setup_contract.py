@@ -265,8 +265,8 @@ class DistrictOnboardingContract(unittest.TestCase):
             email="e@example.invalid",role="deputy"),"p")["invitation_id"]
         api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
         api.approve("school_a",iid,"p")
-        fake_media=types.SimpleNamespace(pilot_enabled=lambda sid:True,
-            district_transport_readiness=lambda cur,linked,eligible:{"communications_available":True,"blockers":[]})
+        fake_media=types.SimpleNamespace(pilot_enabled=lambda sid:True,district_outgoing_enabled=lambda:True,
+            authorize=lambda cur,sid,identity:identity=="p",district_transport_readiness=lambda cur,linked,eligible:{"communications_available":True,"blockers":[]})
         with patch.dict(os.environ,{"VERIFYD_SAFETY_LIVE_COMMS_ENABLED":"1","VERIFYD_SAFETY_DISTRICT_CONNECT_ENABLED":"1"}),patch.dict(sys.modules,{"trust_voice_school_test_live_media":fake_media}):
             response=self.dashboard.district_dashboard("e")
             district=response["districts"][0]
@@ -282,6 +282,7 @@ class DistrictOnboardingContract(unittest.TestCase):
                 conn.cursor().execute("UPDATE verifyd_safety_training_schools SET school_name='Test School' WHERE school_id='school_a'")
             try:
                 self.assertTrue(self.dashboard.district_dashboard("e")["communications_available"])
+                self.assertEqual(self.dashboard.district_dashboard("e")["districts"][0]["schools"][0]["principal_contacts"],[{"identity_id":"p","handle":"principal","role":"principal","district_id":"district"}])
                 api.revoke("school_a",iid,"p")
                 self.assertFalse(self.dashboard.district_dashboard("e")["communications_available"])
                 self.assertEqual(self.dashboard.district_dashboard("e")["districts"][0]["schools"],[])

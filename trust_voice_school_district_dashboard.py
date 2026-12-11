@@ -63,7 +63,7 @@ def district_dashboard(authorization: Optional[str] = Header(default=None)):
                         "is_self":member["identity_id"]==aid,"authorized_school_count":len(shared)})
             # Transport diagnostics are deliberately separate from authorization,
             # and do not claim device, drill or emergency-system certification.
-            from trust_voice_school_test_live_media import pilot_enabled,district_transport_readiness
+            from trust_voice_school_test_live_media import pilot_enabled,district_transport_readiness,district_outgoing_enabled,authorize
             for school in schools:
                 sid=school["school_id"]
                 if school["school_name"].strip().casefold()!="test school" or not pilot_enabled(sid):
@@ -71,6 +71,22 @@ def district_dashboard(authorization: Optional[str] = Header(default=None)):
                         "blockers":["test_school_audio_not_enabled"]}
                 else:
                     school["district_audio"]=district_transport_readiness(cur,True,[aid])
+                school["principal_contacts"]=[]
+                if (school["district_audio"]["communications_available"] and district_outgoing_enabled()
+                    and district["role"] in {"superintendent","deputy"}):
+                    cur.execute("""SELECT DISTINCT i.id AS identity_id,i.handle
+                        FROM verifyd_safety_training_members p JOIN verifyd_identities i ON i.id=p.identity_id
+                        WHERE p.school_id=%s AND p.role='principal' AND i.status='active'
+                        AND i.email_verified AND i.id<>%s ORDER BY i.handle LIMIT 20""",(sid,aid))
+                    for candidate in cur.fetchall():
+                        try:
+                            if authorize(cur,sid,candidate["identity_id"]):
+                                school["principal_contacts"].append({**dict(candidate),
+                                    "role":"principal","district_id":district["district_id"]})
+                        except HTTPException as exc:
+                            if exc.status_code not in (401,403,404,409):
+                                raise
+
             result.append({**district,"schools":schools,"team":team,
                 "directory_available":True,"readiness_available":True,
                 "communications_available":any(s["district_audio"]["communications_available"] for s in schools)})

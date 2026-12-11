@@ -469,6 +469,27 @@ class PilotPolicy(unittest.TestCase):
             worker.return_value=True
             self.assertIn("school_call_media_unavailable",pilot.district_transport_readiness(cur,True,[{"identity_id":"contact"}])["blockers"])
 
+    def test_reverse_district_call_requires_verified_leadership_and_principal(self):
+        cur=MagicMock()
+        with patch.object(pilot,"district_outgoing_enabled",return_value=False),patch.object(pilot,"district_contact") as contact:
+            with self.assertRaises(HTTPException):
+                pilot.district_pair(cur,"school","district","superintendent","principal",True)
+            contact.assert_not_called()
+        with patch.object(pilot,"district_outgoing_enabled",return_value=True),patch.object(pilot,"district_contact",return_value={"role":"superintendent"}) as contact,patch.object(pilot,"authorize",return_value=True) as principal:
+            pilot.district_pair(cur,"school","district","superintendent","principal",True)
+            contact.assert_called_once_with(cur,"school","district","superintendent")
+            principal.assert_called_once_with(cur,"school","principal")
+            principal.return_value=False
+            with self.assertRaises(HTTPException):
+                pilot.district_pair(cur,"school","district","superintendent","other",True)
+            principal.return_value=True
+            contact.return_value={"role":"communications"}
+            with self.assertRaises(HTTPException):
+                pilot.district_pair(cur,"school","district","staff","principal",True)
+            contact.side_effect=HTTPException(403)
+            with self.assertRaises(HTTPException):
+                pilot.district_pair(cur,"school","district","revoked","principal",True)
+
     def test_district_answer_is_recipient_specific(self):
         cur=MagicMock()
         for answer in (None,{"acknowledged_at":None}):

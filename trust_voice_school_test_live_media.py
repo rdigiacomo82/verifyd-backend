@@ -155,6 +155,7 @@ def ensure(cur):
     cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS endpoint_label TEXT NOT NULL DEFAULT ''""")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_id TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_recipient_id TEXT")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_initiated BOOLEAN NOT NULL DEFAULT FALSE")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_owner TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_expires_at TIMESTAMPTZ")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS floor_id UUID")
@@ -239,16 +240,21 @@ def invalid_room(cur, row):
     if row["mode"]=="radio" and row.get("floor_owner") and row.get("floor_expired"):
         return True
     try:
-        creator_principal = authorize(cur, school, row["creator_id"])
+        creator_principal = (False if row.get("district_id") and row.get("district_initiated") else authorize(cur, school, row["creator_id"]))
         if row["mode"] in {"announcement","trip"} and not creator_principal:
             return True
         cur.execute("""SELECT identity_id FROM verifyd_safety_test_live_media_members
           WHERE school_id=%s AND session_id=%s""",(school,sid))
         members=cur.fetchall()
         if row.get("district_id"):
-            if row["mode"]!="intercom" or not creator_principal or not district_media_enabled() or {m["identity_id"] for m in members}!={row["creator_id"],row["district_recipient_id"]}:
+            if row["mode"]!="intercom" or not district_media_enabled() or {m["identity_id"] for m in members}!={row["creator_id"],row["district_recipient_id"]}:
                 return True
-            district_contact(cur,school,row["district_id"],row["district_recipient_id"])
+            if row.get("district_initiated"):
+                district_pair(cur,school,row["district_id"],row["creator_id"],row["district_recipient_id"],True)
+            else:
+                if not creator_principal:
+                    return True
+                district_contact(cur,school,row["district_id"],row["district_recipient_id"])
         else:
             for member in members:
                 kind,_=authorize_media_member(cur,school,member["identity_id"],row["mode"],allow_student=True)
@@ -903,6 +909,27 @@ def district_contact(cur,school,district_id,identity):
     return dict(contact)
 
 
+def district_outgoing_enabled():
+    return district_media_enabled() and os.getenv("VERIFYD_SAFETY_TEST_DISTRICT_OUTGOING_ENABLED")=="1"
+
+
+def district_pair(cur,school,district_id,creator,recipient,reverse=False):
+    if creator==recipient:
+        fail(403,"distinct_district_contact_required")
+    if reverse:
+        if not district_outgoing_enabled():
+            fail(404,"not_found")
+        contact=district_contact(cur,school,district_id,creator)
+        if contact["role"] not in {"superintendent","deputy"}:
+            fail(403,"district_leadership_required")
+        if not authorize(cur,school,recipient):
+            fail(403,"principal_required")
+    else:
+        if not authorize(cur,school,creator):
+            fail(403,"principal_required")
+        district_contact(cur,school,district_id,recipient)
+
+
 def district_media_actor(school,authorization):
     if not district_media_enabled():
         fail(404,"not_found")
@@ -919,9 +946,7 @@ def district_session(cur,school,sid,identity):
     row=cur.fetchone()
     if not row or identity not in {row["creator_id"],row["district_recipient_id"]}:
         fail(404,"active_district_call_required")
-    if not authorize(cur,school,row["creator_id"]):
-        fail(403,"principal_required")
-    district_contact(cur,school,row["district_id"],row["district_recipient_id"])
+    district_pair(cur,school,row["district_id"],row["creator_id"],row["district_recipient_id"],bool(row.get("district_initiated")))
     if invalid_room(cur,{**row,"expired":False}):
         fail(409,"district_media_scope_changed")
     return row
@@ -931,12 +956,13 @@ class DistrictCallRequest(BaseModel,extra="forbid"):
     client_id:uuid.UUID
     district_id:str=Field(min_length=1,max_length=128)
     recipient_id:str=Field(min_length=1,max_length=128)
+    district_initiated:bool=False
 
 
 def district_public(row,identity):
     return {"session_id":str(row["session_id"]),"expires_at":row["expires_at"],
             "is_creator":row["creator_id"]==identity,"answered":bool(row.get("recipient_answered_at",row.get("acknowledged_at"))),
-            "audio_only":True,"test_only":True}
+            "audio_only":True,"test_only":True,"district_initiated":bool(row.get("district_initiated"))}
 
 
 @router.get("/schools/{school}/district-intercom/sessions")
@@ -964,16 +990,14 @@ def district_media_start(school:str,body:DistrictCallRequest,authorization:Optio
         fail(403,"distinct_district_contact_required")
     with get_db() as conn:
         cur=conn.cursor();ensure(cur);require_worker(cur)
-        if not authorize(cur,school,identity):
-            fail(403,"principal_required")
-        district_contact(cur,school,body.district_id,body.recipient_id)
+        district_pair(cur,school,body.district_id,identity,body.recipient_id,body.district_initiated)
         if not _configured():
             fail(503,"school_call_media_unavailable")
         cur.execute("""SELECT * FROM verifyd_safety_test_live_media
             WHERE school_id=%s AND creator_id=%s AND client_id=%s""",(school,identity,str(body.client_id)))
         existing=cur.fetchone()
         if existing:
-            if existing.get("district_id")!=body.district_id or existing.get("district_recipient_id")!=body.recipient_id:
+            if existing.get("district_id")!=body.district_id or existing.get("district_recipient_id")!=body.recipient_id or bool(existing.get("district_initiated"))!=body.district_initiated:
                 fail(409,"client_id_conflict")
             # An idempotent retry must still enforce current membership, expiry
             # and revocable login, and report the recipient's actual answer.
@@ -987,9 +1011,9 @@ def district_media_start(school:str,body:DistrictCallRequest,authorization:Optio
             fail(409,"pilot_session_limit")
         sid=str(uuid.uuid4())
         cur.execute("""INSERT INTO verifyd_safety_test_live_media(school_id,session_id,creator_id,client_id,mode,
-           written_instruction,expires_at,district_id,district_recipient_id)
-           VALUES(%s,%s,%s,%s,'intercom','',clock_timestamp()+interval '15 minutes',%s,%s) RETURNING *""",
-           (school,sid,identity,str(body.client_id),body.district_id,body.recipient_id))
+           written_instruction,expires_at,district_id,district_recipient_id,district_initiated)
+           VALUES(%s,%s,%s,%s,'intercom','',clock_timestamp()+interval '15 minutes',%s,%s,%s) RETURNING *""",
+           (school,sid,identity,str(body.client_id),body.district_id,body.recipient_id,body.district_initiated))
         row=cur.fetchone()
         for participant in (identity,body.recipient_id):
             cur.execute("""INSERT INTO verifyd_safety_test_live_media_members(school_id,session_id,identity_id)
