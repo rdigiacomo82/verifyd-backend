@@ -807,6 +807,19 @@ def district_broadcast_read(district_id:str,authorization:Optional[str]=Header(d
             row=cur.fetchone()
             if row:
                 schools.append({"school_id":sid,"school_name":row["school_name"],"send_enabled":district_school_ready(cur,sid)})
+        # Report recorded active broadcasts, not actual emergency conditions.
+        # A synthetic school's records are never represented as live incidents.
+        from trust_voice_school_comms_extensions_policy import enabled as extension_enabled
+        for school in schools:
+            sid=school["school_id"]
+            school["emergency_status_available"]=bool(enabled() and extension_enabled(sid,"district_connect")
+                and _school_accepted(cur,sid) and gate(cur,sid))
+            school["active_broadcasts"]=None
+            school["test_only"]=school["school_name"].strip().casefold()=="test school"
+            if school["emergency_status_available"]:
+                cur.execute("""SELECT count(*) AS active FROM verifyd_safety_broadcasts
+                    WHERE school_id=%s AND closed_at IS NULL AND category<>'all_clear'""",(sid,))
+                school["active_broadcasts"]=int(cur.fetchone()["active"])
         ids=[s["school_id"] for s in schools]
         cur.execute("""SELECT a.alert_id,a.school_id,a.audience,a.category,a.created_at,a.closed_at,
             count(r.recipient_id) AS recipients,count(r.provider_accepted_at) AS provider_accepted,
