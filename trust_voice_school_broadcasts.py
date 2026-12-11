@@ -812,8 +812,9 @@ def district_broadcast_read(district_id:str,authorization:Optional[str]=Header(d
         from trust_voice_school_comms_extensions_policy import enabled as extension_enabled
         for school in schools:
             sid=school["school_id"]
-            school["emergency_status_available"]=bool(enabled() and extension_enabled(sid,"district_connect")
-                and _school_accepted(cur,sid) and gate(cur,sid))
+            school["emergency_status_available"]=bool(extension_enabled(sid,"district_connect")
+                and _school_accepted(cur,sid))
+            school["broadcast_routing_ready"]=bool(school["emergency_status_available"] and gate(cur,sid))
             school["active_broadcasts"]=None
             school["test_only"]=school["school_name"].strip().casefold()=="test school"
             if school["emergency_status_available"]:
