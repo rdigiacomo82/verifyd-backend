@@ -34,6 +34,12 @@ def prepare(authorization):
             district_id TEXT REFERENCES verifyd_safety_districts(district_id),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             reviewed_at TIMESTAMPTZ, reviewed_by TEXT REFERENCES verifyd_identities(id))""")
+        cur.execute("""ALTER TABLE verifyd_safety_district_applications
+            ADD COLUMN IF NOT EXISTS invitation_id TEXT REFERENCES verifyd_safety_district_invitations(invitation_id),
+            ADD COLUMN IF NOT EXISTS connection_requested_at TIMESTAMPTZ""")
+        cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS district_one_current_connection_application
+            ON verifyd_safety_district_applications(invitation_id)
+            WHERE invitation_id IS NOT NULL AND status IN ('pending','approved')""")
         cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS district_one_pending_application
             ON verifyd_safety_district_applications(applicant_id) WHERE status='pending'""")
     return actor
@@ -47,6 +53,7 @@ class Application(BaseModel):
 class Decision(BaseModel):
     decision: Literal["approve","reject"]
     authority_verified: bool = False
+    school_agreement_verified: bool = False
 
 @router.post("/districts/applications")
 def apply(payload: Application, authorization: Optional[str]=Header(default=None)):
@@ -72,7 +79,7 @@ def mine(authorization: Optional[str]=Header(default=None)):
     actor=prepare(authorization)
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT a.application_id,a.display_name,a.status,a.district_id,m.accepted_at
+        cur.execute("""SELECT a.application_id,a.display_name,a.status,a.district_id,m.accepted_at,a.invitation_id,a.connection_requested_at
             FROM verifyd_safety_district_applications a LEFT JOIN verifyd_safety_district_members m
             ON m.district_id=a.district_id AND m.identity_id=a.applicant_id
             WHERE a.applicant_id=%s ORDER BY a.created_at DESC LIMIT 20""",(str(actor["id"]),))
@@ -85,8 +92,14 @@ def owner_queue(authorization: Optional[str]=Header(default=None)):
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT a.application_id,a.display_name,a.office_email,a.office_phone,
-            a.authority_reference,i.handle FROM verifyd_safety_district_applications a
-            JOIN verifyd_identities i ON i.id=a.applicant_id WHERE a.status='pending'
+            a.authority_reference,i.handle,a.invitation_id,a.connection_requested_at,
+            i.email_lower AS applicant_email,s.school_name,
+            to_jsonb(v)->>'conditional_approved_at' AS conditional_approved_at
+            FROM verifyd_safety_district_applications a
+            JOIN verifyd_identities i ON i.id=a.applicant_id
+            LEFT JOIN verifyd_safety_district_invitations v ON v.invitation_id=a.invitation_id
+            LEFT JOIN verifyd_safety_training_schools s ON s.school_id=v.school_id
+            WHERE a.status='pending'
             ORDER BY a.created_at LIMIT 100""")
         return {"ok":True,"applications":[dict(r) for r in cur.fetchall()]}
 
@@ -111,6 +124,26 @@ def review(application_id: str,payload: Decision,authorization: Optional[str]=He
             cur.execute("SELECT id FROM verifyd_identities WHERE id=%s AND status='active' AND email_verified",(row["applicant_id"],))
             if not cur.fetchone():
                 fail(403,"applicant_not_verified")
+            # Serialize district establishment by office address, including the
+            # legacy standalone workflow. Never transfer another applicant's record.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_office:"+row["office_email"].strip().lower(),))
+            cur.execute("""SELECT 1 FROM verifyd_safety_districts WHERE lower(office_email)=%s
+                AND revoked_at IS NULL""",(row["office_email"].strip().lower(),))
+            if cur.fetchone():
+                fail(409,"district_office_already_registered")
+            if row["invitation_id"]:
+                from trust_voice_school_district_invitations import complete_connection_application
+                did=complete_connection_application(cur,row,aid,payload)
+                cur.execute("""UPDATE verifyd_safety_district_applications SET status='approved',
+                    district_id=%s,reviewed_at=NOW(),reviewed_by=%s WHERE application_id=%s""",
+                    (did,aid,application_id))
+                return {"ok":True,"status":"approved","school_access_granted":True,
+                        "district_id":did,"media_authorized":False}
+            cur.execute("""SELECT 1 FROM verifyd_safety_district_applications
+                WHERE lower(office_email)=%s AND invitation_id IS NOT NULL AND status='pending'""",
+                (row["office_email"].strip().lower(),))
+            if cur.fetchone():
+                fail(409,"invitation_bound_application_requires_review")
             did="district_"+uuid.uuid4().hex
             cur.execute("""INSERT INTO verifyd_safety_districts(district_id,display_name,office_phone,office_email,verified_at,verified_by)
                 VALUES(%s,%s,%s,%s,NOW(),%s)""",(did,row["display_name"],row["office_phone"],row["office_email"],aid))
