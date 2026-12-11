@@ -1,5 +1,6 @@
 """Optional fast ingress and safe MIME capture security regressions."""
 import os
+import ssl
 import unittest
 from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
@@ -230,6 +231,25 @@ class CronWindowTests(unittest.TestCase):
             "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_USER":"circleinbound@vfvid.com",
             "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_PASSWORD":"test-only",
         }), patch.object(idle.time,"time",return_value=3010), patch.object(idle.time,"monotonic",side_effect=lambda:clock[0]), patch.object(idle._STOP,"wait",return_value=False), patch.object(idle.imaplib,"IMAP4_SSL",side_effect=[TimeoutError(),conn]) as factory, patch.object(idle,"_ingest",side_effect=catch_up) as ingest:
+            idle.watch_current_cron_window()
+        self.assertEqual(factory.call_count,2)
+        ingest.assert_called_once()
+        conn.select.assert_called_once_with("INBOX",readonly=True)
+        conn.logout.assert_called_once()
+
+    def test_cron_listener_reconnects_after_tls_eof(self):
+        clock=[0.0]
+        conn=MagicMock()
+        conn.capabilities=(b"IDLE",)
+        conn.select.return_value=("OK",[])
+        def catch_up():
+            clock[0]=240.0
+        with patch.dict(os.environ, {
+            "VERIFYD_CIRCLE_EMAIL_APEX_FAST_WINDOW_ENABLED":"true",
+            "VERIFYD_CIRCLE_EMAIL_IDLE_EXPECTED_USER":"circleinbound@vfvid.com",
+            "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_USER":"circleinbound@vfvid.com",
+            "VERIFYD_CIRCLE_EMAIL_HOSTINGER_IMAP_PASSWORD":"test-only",
+        }), patch.object(idle.time,"time",return_value=3010), patch.object(idle.time,"monotonic",side_effect=lambda:clock[0]), patch.object(idle._STOP,"wait",return_value=False), patch.object(idle.imaplib,"IMAP4_SSL",side_effect=[ssl.SSLEOFError(),conn]) as factory, patch.object(idle,"_ingest",side_effect=catch_up) as ingest:
             idle.watch_current_cron_window()
         self.assertEqual(factory.call_count,2)
         ingest.assert_called_once()

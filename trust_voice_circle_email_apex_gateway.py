@@ -692,8 +692,13 @@ def _retryable_startup_error(exc, stage):
 
 
 def _imap_transport_error(exc):
-    # IMAP4.error (e.g. authentication rejected) and SSL verification errors
-    # are intentionally not retried.
+    # A peer closing the TLS stream unexpectedly is a transport interruption,
+    # not a certificate validation failure. Retry only in the caller's bounded
+    # pre-UID startup or listener reconnect path, with normal TLS verification.
+    if isinstance(exc, ssl.SSLEOFError):
+        return True
+    # Authentication rejection, certificate failures and all other SSL errors
+    # still fail closed.
     return isinstance(exc, (TimeoutError, ConnectionError, imaplib.IMAP4.abort)) and not isinstance(exc, ssl.SSLError)
 
 
