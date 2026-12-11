@@ -28,6 +28,12 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     urgent = category == "urgent"
     aps = {"alert": {"title": "VeriFYD Safety", "body": text}, "sound": "default",
            "interruption-level": "time-sensitive" if urgent else "active"}
+    # iOS falls back to its default sound if an older app lacks the resource.
+    # Keep routine messages and Android delivery unchanged.
+    if category == "urgent":
+        aps["sound"] = "verifyd_emergency_v2.wav"
+    elif category == "all_clear":
+        aps["sound"] = "verifyd_all_clear.wav"
     if urgent and critical:
         aps.update({"sound": {"critical": 1, "name": "default", "volume": 1.0},
                     "interruption-level": "critical"})
