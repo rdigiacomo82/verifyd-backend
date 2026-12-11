@@ -248,7 +248,9 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("SELECT to_regclass('verifyd_safety_district_member_requests') AS present")
             if cur.fetchone()["present"]:
                 cur.execute("DELETE FROM verifyd_safety_district_member_requests")
-            cur.execute("DELETE FROM verifyd_safety_district_team_invites")
+            cur.execute("SELECT to_regclass('verifyd_safety_district_team_invites') AS present")
+            if cur.fetchone()["present"]:
+                cur.execute("DELETE FROM verifyd_safety_district_team_invites")
             cur.execute("DELETE FROM verifyd_safety_district_application_recoveries")
             cur.execute("DELETE FROM verifyd_safety_district_applications")
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
