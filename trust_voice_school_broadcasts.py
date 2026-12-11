@@ -830,6 +830,9 @@ def district_broadcast_read(district_id:str,authorization:Optional[str]=Header(d
             AND (a.closed_at IS NULL OR a.closed_at>NOW()-interval '24 hours')
             GROUP BY a.alert_id ORDER BY a.created_at DESC LIMIT 50""",(district_id,aid,ids))
         alerts=[dict(row) for row in cur.fetchall()]
+        closeable={x["school_id"] for x in schools if x["test_only"] and x["emergency_status_available"]}
+        for row in alerts:
+            row["can_close"]=row["closed_at"] is None and row["category"]!="all_clear" and row["school_id"] in closeable
     return {"ok":True,"schools":schools,"audiences":list(AUDIENCES),"alerts":alerts,
         "send_enabled":district_broadcast_enabled() and any(s["send_enabled"] for s in schools),
         "test_only":True,"automatic_911_dispatch":False}
@@ -909,3 +912,52 @@ def district_broadcast_send(district_id:str,payload:DistrictSend,background_task
         background_tasks.add_task(dispatch_pending,alert["alert_id"])
     return {"ok":True,"server_recorded":True,"duplicate":False,"alerts":created,
         "device_delivery_confirmed":False,"test_only":True}
+
+
+class DistrictClose(BaseModel,extra="forbid"):
+    confirmed:Literal[True]
+    hold_confirmed:Literal[True]
+
+
+@router.post("/districts/{district_id}/broadcasts/{alert_id}/close")
+def district_broadcast_close(district_id:str,alert_id:str,payload:DistrictClose,
+                             authorization:Optional[str]=Header(default=None)):
+    """Close only the caller's district exercise record; never issue an all-clear."""
+    from trust_voice_school_district_store import dashboard_schools
+    from trust_voice_school_comms_extensions_policy import enabled as extension_enabled
+    aid=district_broadcast_actor(authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        if not district_leader(cur,district_id,aid):
+            fail(403,"district_leadership_required")
+        cur.execute("""SELECT a.school_id FROM verifyd_safety_broadcasts a
+            WHERE a.alert_id=%s AND a.district_origin_id=%s AND a.sender_id=%s
+            AND a.category<>'all_clear'""",(alert_id,district_id,aid))
+        target=cur.fetchone()
+        if not target:
+            fail(404,"district_broadcast_not_found")
+        sid=target["school_id"]
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("broadcast:"+sid,))
+        if not district_leader(cur,district_id,aid) or sid not in dashboard_schools(cur,district_id,aid):
+            fail(403,"district_broadcast_scope_forbidden")
+        cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(sid,))
+        school=cur.fetchone()
+        if not school or school["school_name"].strip().casefold()!="test school" or not extension_enabled(sid,"district_connect") or not _school_accepted(cur,sid):
+            fail(403,"current_test_school_connection_required")
+        # Closure remains possible if the send feature or push routing is disabled.
+        # Never close another sender's or a school's own alert.
+        cur.execute("""SELECT closed_at FROM verifyd_safety_broadcasts
+            WHERE alert_id=%s AND school_id=%s AND district_origin_id=%s AND sender_id=%s
+            AND category<>'all_clear' FOR UPDATE""",(alert_id,sid,district_id,aid))
+        row=cur.fetchone()
+        if not row:
+            fail(404,"district_broadcast_not_found")
+        if row["closed_at"] is None:
+            cur.execute("""UPDATE verifyd_safety_broadcasts SET closed_at=NOW(),closed_by=%s
+                WHERE alert_id=%s RETURNING closed_at""",(aid,alert_id))
+            closed_at=cur.fetchone()["closed_at"]
+            _audit(cur,sid,aid,"district_broadcast_closed_not_all_clear",alert_id)
+        else:
+            closed_at=row["closed_at"]
+    return {"ok":True,"closed":True,"alert_id":alert_id,"closed_at":closed_at,
+        "all_clear_broadcast":False,"test_only":True}
