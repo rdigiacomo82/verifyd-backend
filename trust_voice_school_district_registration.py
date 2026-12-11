@@ -40,6 +40,15 @@ def prepare(authorization):
         cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS district_one_current_connection_application
             ON verifyd_safety_district_applications(invitation_id)
             WHERE invitation_id IS NOT NULL AND status IN ('pending','approved')""")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_district_application_recoveries(
+            recovery_id TEXT PRIMARY KEY,
+            source_application_id TEXT NOT NULL UNIQUE REFERENCES verifyd_safety_district_applications(application_id),
+            invitation_id TEXT NOT NULL UNIQUE REFERENCES verifyd_safety_district_invitations(invitation_id),
+            recipient_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+            proposed_by TEXT NOT NULL REFERENCES verifyd_identities(id),
+            proposed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            confirmed_at TIMESTAMPTZ,
+            replacement_application_id TEXT REFERENCES verifyd_safety_district_applications(application_id))""")
         cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS district_one_pending_application
             ON verifyd_safety_district_applications(applicant_id) WHERE status='pending'""")
     return actor
@@ -101,7 +110,85 @@ def owner_queue(authorization: Optional[str]=Header(default=None)):
             LEFT JOIN verifyd_safety_training_schools s ON s.school_id=v.school_id
             WHERE a.status='pending'
             ORDER BY a.created_at LIMIT 100""")
-        return {"ok":True,"applications":[dict(r) for r in cur.fetchall()]}
+        rows=[dict(r) for r in cur.fetchall()]
+        for row in rows:
+            row["recovery_candidates"]=[]
+            if row["invitation_id"] or row["applicant_email"]==row["office_email"].strip().lower():
+                continue
+            cur.execute("""SELECT v.invitation_id,s.school_name,i.handle,
+                r.recovery_id,r.confirmed_at
+                FROM verifyd_safety_district_invitations v
+                JOIN verifyd_safety_training_schools s ON s.school_id=v.school_id
+                JOIN verifyd_identities i ON i.email_lower=v.email
+                LEFT JOIN verifyd_safety_district_application_recoveries r ON r.invitation_id=v.invitation_id
+                WHERE v.email=%s AND i.status='active' AND i.email_verified
+                AND (v.handle_lower='' OR v.handle_lower=i.handle_lower)
+                AND (v.recipient_id IS NULL OR v.recipient_id=i.id)
+                AND v.role='superintendent' AND v.revoked_at IS NULL
+                AND v.accepted_at IS NULL AND v.approved_at IS NULL AND v.expires_at>NOW()
+                AND to_jsonb(v)->>'conditional_approved_at' IS NOT NULL
+                AND (r.recovery_id IS NULL OR r.source_application_id=%s)
+                ORDER BY v.created_at DESC LIMIT 20""",(row["office_email"].strip().lower(),row["application_id"]))
+            row["recovery_candidates"]=[dict(v) for v in cur.fetchall()]
+        return {"ok":True,"applications":rows}
+
+class RecoveryProposal(BaseModel, extra="forbid"):
+    invitation_id: str = Field(pattern=r"^dinv_[0-9a-f]{32}$")
+    correction_verified: Literal[True]
+
+
+@router.post("/districts/owner/applications/{application_id}/propose-recovery")
+def propose_recovery(application_id: str,payload: RecoveryProposal,authorization: Optional[str]=Header(default=None)):
+    # The owner attests that the old submission was a mistaken account
+    # association and that its district details may be reused. No consent or
+    # district authority is inferred from the original applicant.
+    from trust_voice_school_district_invitations import setup,current_principal
+    actor=setup(authorization);_operator(actor);aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT a.*,i.email_lower AS source_email
+            FROM verifyd_safety_district_applications a
+            JOIN verifyd_identities i ON i.id=a.applicant_id
+            WHERE a.application_id=%s AND a.status='pending'
+            AND a.invitation_id IS NULL FOR UPDATE OF a""",(application_id,))
+        source=cur.fetchone()
+        if not source or source["applicant_id"]==aid:
+            fail(403,"independent_pending_application_required")
+        email=source["office_email"].strip().lower()
+        if email==source["source_email"]:
+            fail(409,"application_identity_correction_not_required")
+        cur.execute("""SELECT v.*,i.id AS target_id FROM verifyd_safety_district_invitations v
+            JOIN verifyd_identities i ON i.email_lower=v.email
+            WHERE v.invitation_id=%s AND v.email=%s AND v.role='superintendent'
+            AND i.status='active' AND i.email_verified
+            AND (v.handle_lower='' OR v.handle_lower=i.handle_lower)
+            AND (v.recipient_id IS NULL OR v.recipient_id=i.id)
+            AND v.revoked_at IS NULL AND v.expires_at>NOW()
+            AND v.accepted_at IS NULL AND v.approved_at IS NULL FOR UPDATE OF v""",
+            (payload.invitation_id,email))
+        v=cur.fetchone()
+        if (not v or not v["conditional_approved_at"]
+            or not current_principal(cur,v["school_id"],v["conditional_approved_by"])
+            or aid in {v["target_id"],v["invited_by"],v["conditional_approved_by"]}
+            or v["target_id"] in {source["applicant_id"],v["invited_by"],v["conditional_approved_by"]}):
+            fail(403,"independent_matching_invitation_required")
+        cur.execute("""SELECT 1 FROM verifyd_safety_district_applications WHERE invitation_id=%s
+            AND status IN ('pending','approved')""",(v["invitation_id"],))
+        if cur.fetchone():
+            fail(409,"connection_application_already_exists")
+        cur.execute("""SELECT * FROM verifyd_safety_district_application_recoveries
+            WHERE source_application_id=%s OR invitation_id=%s FOR UPDATE""",(application_id,v["invitation_id"]))
+        existing=cur.fetchall()
+        if existing:
+            if len(existing)==1 and existing[0]["source_application_id"]==application_id and existing[0]["invitation_id"]==v["invitation_id"] and existing[0]["recipient_id"]==v["target_id"] and not existing[0]["confirmed_at"]:
+                return {"ok":True,"recovery_id":existing[0]["recovery_id"],"school_access_granted":False}
+            fail(409,"application_recovery_already_exists")
+        key="drec_"+uuid.uuid4().hex
+        cur.execute("""INSERT INTO verifyd_safety_district_application_recoveries
+            (recovery_id,source_application_id,invitation_id,recipient_id,proposed_by)
+            VALUES(%s,%s,%s,%s,%s)""",(key,application_id,v["invitation_id"],v["target_id"],aid))
+    return {"ok":True,"recovery_id":key,"school_access_granted":False}
+
 
 @router.post("/districts/owner/applications/{application_id}/review")
 def review(application_id: str,payload: Decision,authorization: Optional[str]=Header(default=None)):
@@ -139,6 +226,10 @@ def review(application_id: str,payload: Decision,authorization: Optional[str]=He
                     (did,aid,application_id))
                 return {"ok":True,"status":"approved","school_access_granted":True,
                         "district_id":did,"media_authorized":False}
+            cur.execute("""SELECT 1 FROM verifyd_safety_district_application_recoveries
+                WHERE source_application_id=%s""",(application_id,))
+            if cur.fetchone():
+                fail(409,"application_recovery_requires_recipient_confirmation")
             cur.execute("""SELECT 1 FROM verifyd_safety_district_applications
                 WHERE lower(office_email)=%s AND invitation_id IS NOT NULL AND status='pending'""",
                 (row["office_email"].strip().lower(),))
