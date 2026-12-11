@@ -92,7 +92,35 @@ def mine(authorization: Optional[str]=Header(default=None)):
             FROM verifyd_safety_district_applications a LEFT JOIN verifyd_safety_district_members m
             ON m.district_id=a.district_id AND m.identity_id=a.applicant_id
             WHERE a.applicant_id=%s ORDER BY a.created_at DESC LIMIT 20""",(str(actor["id"]),))
-        return {"ok":True,"applications":[dict(r) for r in cur.fetchall()]}
+        rows=[dict(r) for r in cur.fetchall()]
+        for row in rows:
+            row["own_recovery_candidates"]=[]
+            if row["status"]!="pending" or row["invitation_id"]:
+                continue
+            # Only the original applicant's own submission and their own
+            # principal-approved invitation are discoverable here.
+            cur.execute("""SELECT v.invitation_id,s.school_name,i.handle,v.email,
+                r.recovery_id,r.confirmed_at
+                FROM verifyd_safety_district_applications a
+                JOIN verifyd_safety_district_invitations v ON v.email=lower(trim(a.office_email))
+                JOIN verifyd_safety_training_schools s ON s.school_id=v.school_id
+                JOIN verifyd_identities i ON i.email_lower=v.email
+                JOIN verifyd_safety_training_members p ON p.school_id=v.school_id AND p.identity_id=a.applicant_id AND p.role='principal'
+                LEFT JOIN verifyd_safety_district_application_recoveries r ON r.invitation_id=v.invitation_id
+                WHERE a.application_id=%s AND a.applicant_id=%s
+                AND v.invited_by=a.applicant_id AND to_jsonb(v)->>'conditional_approved_by'=a.applicant_id
+                AND to_jsonb(v)->>'conditional_approved_at' IS NOT NULL
+                AND i.id<>a.applicant_id AND i.status='active' AND i.email_verified
+                AND (v.handle_lower='' OR v.handle_lower=i.handle_lower)
+                AND (v.recipient_id IS NULL OR v.recipient_id=i.id)
+                AND v.role='superintendent' AND v.revoked_at IS NULL
+                AND v.accepted_at IS NULL AND v.approved_at IS NULL AND v.expires_at>NOW()
+                AND (r.recovery_id IS NULL OR r.source_application_id=a.application_id)
+                AND NOT EXISTS (SELECT 1 FROM verifyd_safety_district_applications linked
+                    WHERE linked.invitation_id=v.invitation_id AND linked.status IN ('pending','approved'))
+                ORDER BY v.created_at DESC LIMIT 20""",(row["application_id"],str(actor["id"])))
+            row["own_recovery_candidates"]=[dict(v) for v in cur.fetchall()]
+        return {"ok":True,"applications":rows}
 
 @router.get("/districts/owner/applications")
 def owner_queue(authorization: Optional[str]=Header(default=None)):
@@ -139,11 +167,24 @@ class RecoveryProposal(BaseModel, extra="forbid"):
 
 @router.post("/districts/owner/applications/{application_id}/propose-recovery")
 def propose_recovery(application_id: str,payload: RecoveryProposal,authorization: Optional[str]=Header(default=None)):
-    # The owner attests that the old submission was a mistaken account
-    # association and that its district details may be reused. No consent or
-    # district authority is inferred from the original applicant.
+    return _propose_recovery(application_id,payload,authorization,own=False)
+
+
+@router.post("/districts/applications/{application_id}/request-recovery")
+def request_own_recovery(application_id:str,payload:RecoveryProposal,authorization:Optional[str]=Header(default=None)):
+    return _propose_recovery(application_id,payload,authorization,own=True)
+
+
+def _propose_recovery(application_id,payload,authorization,own):
+    # This records a correction request only. The original applicant may
+    # release their own submission to the recipient of their own approved
+    # invitation; the recipient must still consent and an independent owner
+    # must independently verify authority and school agreement.
     from trust_voice_school_district_invitations import setup,current_principal
-    actor=setup(authorization);_operator(actor);aid=str(actor["id"])
+    from trust_voice_school_comms_extensions_policy import enabled
+    actor=setup(authorization);aid=str(actor["id"])
+    if not own:
+        _operator(actor)
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT a.*,i.email_lower AS source_email
@@ -152,8 +193,8 @@ def propose_recovery(application_id: str,payload: RecoveryProposal,authorization
             WHERE a.application_id=%s AND a.status='pending'
             AND a.invitation_id IS NULL FOR UPDATE OF a""",(application_id,))
         source=cur.fetchone()
-        if not source or source["applicant_id"]==aid:
-            fail(403,"independent_pending_application_required")
+        if not source or (own and source["applicant_id"]!=aid) or (not own and source["applicant_id"]==aid):
+            fail(403,"eligible_pending_application_required")
         email=source["office_email"].strip().lower()
         if email==source["source_email"]:
             fail(409,"application_identity_correction_not_required")
@@ -169,9 +210,14 @@ def propose_recovery(application_id: str,payload: RecoveryProposal,authorization
         v=cur.fetchone()
         if (not v or not v["conditional_approved_at"]
             or not current_principal(cur,v["school_id"],v["conditional_approved_by"])
-            or aid in {v["target_id"],v["invited_by"],v["conditional_approved_by"]}
+            or not enabled(v["school_id"],"district_connect")
             or v["target_id"] in {source["applicant_id"],v["invited_by"],v["conditional_approved_by"]}):
             fail(403,"independent_matching_invitation_required")
+        if own:
+            if v["invited_by"]!=aid or v["conditional_approved_by"]!=aid:
+                fail(403,"own_principal_invitation_required")
+        elif aid in {v["target_id"],v["invited_by"],v["conditional_approved_by"]}:
+            fail(403,"independent_owner_required")
         cur.execute("""SELECT 1 FROM verifyd_safety_district_applications WHERE invitation_id=%s
             AND status IN ('pending','approved')""",(v["invitation_id"],))
         if cur.fetchone():
