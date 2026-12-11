@@ -404,7 +404,15 @@ class DistrictOnboardingContract(unittest.TestCase):
                         role.assert_called_once_with(unittest.mock.ANY,"school_a","p")
                         fake_push.assert_called_once()
                         self.assertTrue(all(x["can_close"] for x in status["alerts"]))
-                        confirm=alerts.DistrictClose(confirmed=True,hold_confirmed=True)
+                        confirm=alerts.DistrictClose(confirmed=True,hold_confirmed=True,closure_reason="  Controlled drill complete  ")
+                        from pydantic import ValidationError
+                        for value in ("","x"*401):
+                            with self.assertRaises(ValidationError):
+                                alerts.DistrictClose(confirmed=True,hold_confirmed=True,closure_reason=value)
+                        with self.assertRaises(ValidationError):
+                            alerts.DistrictClose(confirmed=True,hold_confirmed=True)
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_close("district",job["alert_id"],confirm.model_copy(update={"closure_reason":"   "}),"e")
                         other=result["alerts"][1]["alert_id"]
                         for wrong in ("p","d","owner"):
                             with self.assertRaises(HTTPException):
@@ -417,10 +425,15 @@ class DistrictOnboardingContract(unittest.TestCase):
                             closed=alerts.district_broadcast_close("district",other,confirm,"e")
                             self.assertTrue(closed["closed"])
                             self.assertFalse(closed["all_clear_broadcast"])
+                            self.assertEqual(closed["closure_reason"],"Controlled drill complete")
+                            with self.assertRaises(HTTPException):
+                                alerts.district_broadcast_close("district",other,confirm.model_copy(update={"closure_reason":"Changed reason"}),"e")
                             self.assertEqual(alerts.district_broadcast_close("district",other,confirm,"e")["closed_at"],closed["closed_at"])
                         after=alerts.district_broadcast_read("district","e")
                         self.assertEqual(sum(x["active_broadcasts"] for x in after["schools"]),1)
                         self.assertFalse(next(x for x in after["alerts"] if x["alert_id"]==other)["can_close"])
+                        self.assertEqual(next(x for x in after["alerts"] if x["alert_id"]==other)["closure_reason"],"Controlled drill complete")
+                        self.assertIsNone(next(x for x in after["alerts"] if x["alert_id"]==job["alert_id"])["closure_reason"])
                         self.assertEqual(len(after["alerts"]),2)
                         self.assertEqual(alerts._deliver({**job,"alert_id":other,"school_id":"school_b"}),0)
                         self.assertEqual(fake_push.call_count,1)
