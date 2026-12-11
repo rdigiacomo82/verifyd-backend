@@ -348,7 +348,7 @@ def read_for(school_id,aid):
         cur.execute("""SELECT a.alert_id,a.category,a.audience,
             CASE WHEN a.district_origin_id IS NOT NULL OR EXISTS(SELECT 1 FROM verifyd_safety_broadcasts original
                 WHERE original.alert_id=a.parent_alert_id AND original.district_origin_id IS NOT NULL)
-                THEN 'DISTRICT DRILL — '||a.instructions
+                THEN 'DISTRICT DRILL - '||a.instructions
                 ELSE a.instructions END AS instructions,a.created_at,a.closed_at,
             a.grade_label,a.class_label,a.parent_alert_id,a.backup_escalated_at,
             CASE WHEN %s IN ('admin','response') AND """+VALID_COORDINATOR_SQL+"""
