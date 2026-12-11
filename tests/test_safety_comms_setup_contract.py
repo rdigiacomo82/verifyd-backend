@@ -299,6 +299,11 @@ class DistrictOnboardingContract(unittest.TestCase):
                 self.assertEqual(member["role"],"deputy")
                 self.assertEqual(member["verified_by"],"d")
                 self.assertIsNotNone(member["accepted_at"])
+            media=types.SimpleNamespace(pilot_enabled=lambda sid:False,district_outgoing_enabled=lambda:False,
+                authorize=lambda cur,sid,identity:False,district_transport_readiness=lambda *args:{})
+            with patch.dict(os.environ,{"VERIFYD_SAFETY_LIVE_COMMS_ENABLED":"1","VERIFYD_SAFETY_DISTRICT_CONNECT_ENABLED":"1"}),patch.dict(sys.modules,{"trust_voice_school_test_live_media":media}):
+                team=self.dashboard.district_dashboard("d")["districts"][0]["team"]
+                self.assertIn({"handle":"existing","role":"deputy","is_self":False,"authorized_school_count":0},team)
             self.assertTrue(api.revoke_team("district",iid,confirm,"d")["revoked"])
             self.assertEqual(api.my_team_invites("e")["invitations"],[])
             with self.db() as conn:
