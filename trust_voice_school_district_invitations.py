@@ -229,11 +229,22 @@ def my_invites(authorization:Optional[str]=Header(default=None)):
         cur.execute("""SELECT v.invitation_id,v.role,v.created_at,v.expires_at,v.accepted_at,v.approved_at,
             v.conditional_approved_at,s.school_name,
             a.application_id AS connection_application_id,a.status AS connection_application_status,
+            recovery.recovery_id,recovery.display_name AS recovery_district_name,
+            EXISTS(SELECT 1 FROM verifyd_safety_district_applications legacy
+                WHERE legacy.status='pending' AND legacy.invitation_id IS NULL
+                AND lower(legacy.office_email)=v.email AND legacy.applicant_id<>%s)
+                AS prior_application_needs_review,
             d.district_id AS linked_district_id,d.display_name AS district_name,
             q.status AS membership_request_status,m.verified_at AS membership_verified_at,
             m.accepted_at AS membership_accepted_at
             FROM verifyd_safety_district_invitations v
             JOIN verifyd_safety_training_schools s ON s.school_id=v.school_id
+            LEFT JOIN LATERAL (SELECT r.recovery_id,source.display_name
+                FROM verifyd_safety_district_application_recoveries r
+                JOIN verifyd_safety_district_applications source ON source.application_id=r.source_application_id
+                WHERE r.invitation_id=v.invitation_id AND r.recipient_id=%s
+                AND r.confirmed_at IS NULL AND source.status='pending'
+                AND lower(source.office_email)=v.email LIMIT 1) recovery ON TRUE
             LEFT JOIN LATERAL (SELECT application_id,status FROM verifyd_safety_district_applications
                 WHERE invitation_id=v.invitation_id AND applicant_id=%s
                 ORDER BY created_at DESC LIMIT 1) a ON TRUE
@@ -247,7 +258,7 @@ def my_invites(authorization:Optional[str]=Header(default=None)):
                 AND m.role=v.role AND m.revoked_at IS NULL AND m.verified_by IS NOT NULL
             WHERE v.email=%s AND (v.handle_lower='' OR v.handle_lower=%s) AND v.revoked_at IS NULL
             AND (v.recipient_id IS NULL OR v.recipient_id=%s)
-            AND (v.approved_at IS NOT NULL OR v.expires_at>NOW()) ORDER BY v.created_at DESC LIMIT 100""",(str(actor["id"]),str(actor["id"]),email,handle,str(actor["id"])))
+            AND (v.approved_at IS NOT NULL OR v.expires_at>NOW()) ORDER BY v.created_at DESC LIMIT 100""",(str(actor["id"]),str(actor["id"]),str(actor["id"]),str(actor["id"]),email,handle,str(actor["id"])))
         rows=[dict(r) for r in cur.fetchall()]
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_safety_district_invitations
             WHERE email=%s AND (handle_lower='' OR handle_lower=%s)
@@ -368,6 +379,72 @@ def request_connection(invitation_id:str,payload:ConnectionRequest,authorization
             invitation_id,connection_requested_at) VALUES(%s,%s,%s,%s,%s,%s,%s,NOW())""",
             (key,aid,payload.display_name.strip(),office,payload.office_phone.strip(),
             payload.authority_reference.strip(),invitation_id))
+    return {"ok":True,"application_id":key,"status":"pending","school_access_granted":False}
+
+
+class RecoveryConfirmation(BaseModel, extra="forbid"):
+    confirm_connection: Literal[True]
+
+
+@router.post("/districts/application-recoveries/{recovery_id}/confirm")
+def confirm_application_recovery(recovery_id:str,payload:RecoveryConfirmation,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"])
+    email=str(actor.get("email_lower") or "").lower()
+    handle=str(actor.get("handle_lower") or "").lower()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_application:"+aid,))
+        cur.execute("""SELECT * FROM verifyd_safety_district_application_recoveries
+            WHERE recovery_id=%s AND recipient_id=%s""",(recovery_id,aid))
+        recovery=cur.fetchone()
+        if not recovery:
+            fail(404,"application_recovery_not_found")
+        cur.execute("""SELECT * FROM verifyd_safety_district_applications
+            WHERE application_id=%s FOR UPDATE""",(recovery["source_application_id"],))
+        source=cur.fetchone()
+        cur.execute("""SELECT * FROM verifyd_safety_district_application_recoveries
+            WHERE recovery_id=%s AND recipient_id=%s FOR UPDATE""",(recovery_id,aid))
+        recovery=cur.fetchone()
+        if recovery["confirmed_at"]:
+            cur.execute("""SELECT application_id,status FROM verifyd_safety_district_applications
+                WHERE application_id=%s AND applicant_id=%s""",(recovery["replacement_application_id"],aid))
+            existing=cur.fetchone()
+            if not existing:
+                fail(409,"application_recovery_not_current")
+            return {"ok":True,**dict(existing),"school_access_granted":False}
+        if not source or source["status"]!="pending" or source["invitation_id"] or source["applicant_id"]==aid or source["office_email"].strip().lower()!=email:
+            fail(409,"current_original_application_required")
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_office:"+email,))
+        cur.execute("""SELECT * FROM verifyd_safety_district_invitations
+            WHERE invitation_id=%s AND email=%s AND role='superintendent'
+            AND (handle_lower='' OR handle_lower=%s)
+            AND (recipient_id IS NULL OR recipient_id=%s)
+            AND revoked_at IS NULL AND expires_at>NOW() AND accepted_at IS NULL
+            AND approved_at IS NULL FOR UPDATE""",(recovery["invitation_id"],email,handle,aid))
+        v=cur.fetchone()
+        if (not v or not v["conditional_approved_at"]
+            or not current_principal(cur,v["school_id"],v["conditional_approved_by"])
+            or aid in {v["invited_by"],v["conditional_approved_by"],recovery["proposed_by"]}):
+            fail(409,"current_matching_invitation_required")
+        cur.execute("""SELECT 1 FROM verifyd_safety_district_applications WHERE
+            (applicant_id=%s AND status='pending') OR (invitation_id=%s AND status IN ('pending','approved'))""",
+            (aid,v["invitation_id"]))
+        if cur.fetchone():
+            fail(409,"connection_application_already_exists")
+        cur.execute("""SELECT 1 FROM verifyd_safety_districts WHERE lower(office_email)=%s AND revoked_at IS NULL""",(email,))
+        if cur.fetchone():
+            fail(409,"district_office_already_registered")
+        key="dapp_"+uuid.uuid4().hex
+        cur.execute("""INSERT INTO verifyd_safety_district_applications
+            (application_id,applicant_id,display_name,office_email,office_phone,authority_reference,
+            invitation_id,connection_requested_at) VALUES(%s,%s,%s,%s,%s,%s,%s,NOW())""",
+            (key,aid,source["display_name"],email,source["office_phone"],source["authority_reference"],v["invitation_id"]))
+        # The owner proposed retiring the mistaken submission only after the
+        # invited representative consented. Retain the source and audit trail.
+        cur.execute("""UPDATE verifyd_safety_district_applications SET status='rejected',
+            reviewed_at=NOW(),reviewed_by=%s WHERE application_id=%s""",(recovery["proposed_by"],source["application_id"]))
+        cur.execute("""UPDATE verifyd_safety_district_application_recoveries SET confirmed_at=NOW(),
+            replacement_application_id=%s WHERE recovery_id=%s""",(key,recovery_id))
     return {"ok":True,"application_id":key,"status":"pending","school_access_granted":False}
 
 
