@@ -344,7 +344,11 @@ def read_for(school_id,aid):
         ready=bool(staff_ready and authorized)
         can_record=bool(principal and staff_ready)
         readiness=readiness_details(cur,school_id,kind,authorized)
-        cur.execute("""SELECT a.alert_id,a.category,a.audience,a.instructions,a.created_at,a.closed_at,
+        cur.execute("""SELECT a.alert_id,a.category,a.audience,
+            CASE WHEN a.district_origin_id IS NOT NULL OR EXISTS(SELECT 1 FROM verifyd_safety_broadcasts original
+                WHERE original.alert_id=a.parent_alert_id AND original.district_origin_id IS NOT NULL)
+                THEN 'DISTRICT TEST ONLY — controlled exercise, not an actual emergency. '||a.instructions
+                ELSE a.instructions END AS instructions,a.created_at,a.closed_at,
             a.grade_label,a.class_label,a.parent_alert_id,a.backup_escalated_at,
             CASE WHEN %s IN ('admin','response') AND """+VALID_COORDINATOR_SQL+"""
                 THEN a.coordinator_id END AS coordinator_id,
@@ -597,9 +601,14 @@ def student_reply(alert:str,payload:Reply,session:Optional[str]=Header(default=N
 
 def _deliver(job):
     try:
+        district_test=bool(job.get("district_origin_id"))
         with get_db() as conn:
             cur=conn.cursor()
             if not gate(cur,job["school_id"]):return 0
+            if job.get("parent_alert_id") and not district_test:
+                cur.execute("SELECT district_origin_id FROM verifyd_safety_broadcasts WHERE alert_id=%s AND school_id=%s",
+                    (job["parent_alert_id"],job["school_id"]))
+                district_test=bool((cur.fetchone() or {}).get("district_origin_id"))
             try:
                 if job.get("district_origin_id"):
                     district_broadcast_scope(cur,job["district_origin_id"],job["school_id"],job["sender_id"])
@@ -642,10 +651,10 @@ def _deliver(job):
                 if not cur.fetchone() or recipient not in COMMAND_ROLES:return 0
         # Existing high-urgency notification type; details fetched only after authentication.
         result=notify_identity_push(job["recipient_id"],notification_type="school_safety_principal_alert",
-            title=("VeriFYD Safety — ALL-CLEAR" if job["category"]=="all_clear" else
+            title=("VeriFYD Safety — DISTRICT TEST ONLY" if district_test else "VeriFYD Safety — ALL-CLEAR" if job["category"]=="all_clear" else
                 "VeriFYD Safety — designated backup response required" if job.get("backup") else
                 "VeriFYD Safety — school emergency broadcast"),
-            body=("Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
+            body=("Controlled district exercise. Open VeriFYD Safety to review and acknowledge the test notice." if district_test else "Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
                 "Designated backup response requested. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
                 "Open VeriFYD Safety for school emergency instructions and acknowledge."),
             url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
