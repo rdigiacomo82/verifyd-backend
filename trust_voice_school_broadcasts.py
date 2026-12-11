@@ -88,6 +88,7 @@ def schema():
                 PRIMARY KEY(school_id,student_id))""")
             cur.execute("""ALTER TABLE verifyd_safety_broadcasts
                 ADD COLUMN IF NOT EXISTS district_origin_id TEXT,
+                ADD COLUMN IF NOT EXISTS district_closure_reason TEXT,
                 ADD COLUMN IF NOT EXISTS grade_label TEXT,
                 ADD COLUMN IF NOT EXISTS class_label TEXT,
                 ADD COLUMN IF NOT EXISTS parent_alert_id TEXT REFERENCES verifyd_safety_broadcasts(alert_id),
@@ -822,7 +823,7 @@ def district_broadcast_read(district_id:str,authorization:Optional[str]=Header(d
                     WHERE school_id=%s AND closed_at IS NULL AND category<>'all_clear'""",(sid,))
                 school["active_broadcasts"]=int(cur.fetchone()["active"])
         ids=[s["school_id"] for s in schools]
-        cur.execute("""SELECT a.alert_id,a.school_id,a.audience,a.category,a.created_at,a.closed_at,
+        cur.execute("""SELECT a.alert_id,a.school_id,a.audience,a.category,a.created_at,a.closed_at,a.district_closure_reason AS closure_reason,
             count(r.recipient_id) AS recipients,count(r.provider_accepted_at) AS provider_accepted,
             count(r.acknowledged_at) AS acknowledged,count(r.revoked_at) AS revoked
             FROM verifyd_safety_broadcasts a LEFT JOIN verifyd_safety_broadcast_recipients r USING(alert_id)
@@ -917,6 +918,7 @@ def district_broadcast_send(district_id:str,payload:DistrictSend,background_task
 class DistrictClose(BaseModel,extra="forbid"):
     confirmed:Literal[True]
     hold_confirmed:Literal[True]
+    closure_reason:str=Field(min_length=1,max_length=400)
 
 
 @router.post("/districts/{district_id}/broadcasts/{alert_id}/close")
@@ -926,6 +928,9 @@ def district_broadcast_close(district_id:str,alert_id:str,payload:DistrictClose,
     from trust_voice_school_district_store import dashboard_schools
     from trust_voice_school_comms_extensions_policy import enabled as extension_enabled
     aid=district_broadcast_actor(authorization)
+    reason=payload.closure_reason.strip()
+    if not reason:
+        fail(422,"district_closure_reason_required")
     with get_db() as conn:
         cur=conn.cursor()
         if not district_leader(cur,district_id,aid):
@@ -946,18 +951,22 @@ def district_broadcast_close(district_id:str,alert_id:str,payload:DistrictClose,
             fail(403,"current_test_school_connection_required")
         # Closure remains possible if the send feature or push routing is disabled.
         # Never close another sender's or a school's own alert.
-        cur.execute("""SELECT closed_at FROM verifyd_safety_broadcasts
+        cur.execute("""SELECT closed_at,district_closure_reason FROM verifyd_safety_broadcasts
             WHERE alert_id=%s AND school_id=%s AND district_origin_id=%s AND sender_id=%s
             AND category<>'all_clear' FOR UPDATE""",(alert_id,sid,district_id,aid))
         row=cur.fetchone()
         if not row:
             fail(404,"district_broadcast_not_found")
         if row["closed_at"] is None:
-            cur.execute("""UPDATE verifyd_safety_broadcasts SET closed_at=NOW(),closed_by=%s
-                WHERE alert_id=%s RETURNING closed_at""",(aid,alert_id))
+            cur.execute("""UPDATE verifyd_safety_broadcasts SET closed_at=NOW(),closed_by=%s,district_closure_reason=%s
+                WHERE alert_id=%s RETURNING closed_at""",(aid,reason,alert_id))
             closed_at=cur.fetchone()["closed_at"]
             _audit(cur,sid,aid,"district_broadcast_closed_not_all_clear",alert_id)
         else:
             closed_at=row["closed_at"]
+            # Preserve the original closure, including historical null reasons.
+            if row["district_closure_reason"] is not None and row["district_closure_reason"]!=reason:
+                fail(409,"district_closure_reason_conflict")
+            reason=row["district_closure_reason"]
     return {"ok":True,"closed":True,"alert_id":alert_id,"closed_at":closed_at,
-        "all_clear_broadcast":False,"test_only":True}
+        "closure_reason":reason,"all_clear_broadcast":False,"test_only":True}
