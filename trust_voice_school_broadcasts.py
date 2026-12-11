@@ -348,7 +348,7 @@ def read_for(school_id,aid):
         cur.execute("""SELECT a.alert_id,a.category,a.audience,
             CASE WHEN a.district_origin_id IS NOT NULL OR EXISTS(SELECT 1 FROM verifyd_safety_broadcasts original
                 WHERE original.alert_id=a.parent_alert_id AND original.district_origin_id IS NOT NULL)
-                THEN 'DISTRICT TEST ONLY - controlled exercise, not an actual emergency. '||a.instructions
+                THEN 'DISTRICT DRILL — '||a.instructions
                 ELSE a.instructions END AS instructions,a.created_at,a.closed_at,
             a.grade_label,a.class_label,a.parent_alert_id,a.backup_escalated_at,
             CASE WHEN %s IN ('admin','response') AND """+VALID_COORDINATOR_SQL+"""
@@ -652,10 +652,10 @@ def _deliver(job):
                 if not cur.fetchone() or recipient not in COMMAND_ROLES:return 0
         # Existing high-urgency notification type; details fetched only after authentication.
         result=notify_identity_push(job["recipient_id"],notification_type="school_safety_principal_alert",
-            title=("VeriFYD Safety — DISTRICT TEST ONLY" if district_test else "VeriFYD Safety — ALL-CLEAR" if job["category"]=="all_clear" else
+            title=("VeriFYD Safety — DISTRICT DRILL" if district_test else "VeriFYD Safety — ALL-CLEAR" if job["category"]=="all_clear" else
                 "VeriFYD Safety — designated backup response required" if job.get("backup") else
                 "VeriFYD Safety — school emergency broadcast"),
-            body=("Controlled district exercise. Open VeriFYD Safety to review and acknowledge the test notice." if district_test else "Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
+            body=("District drill. Open VeriFYD Safety for the exercise instructions and acknowledge." if district_test else "Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
                 "Designated backup response requested. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
                 "Open VeriFYD Safety for school emergency instructions and acknowledge."),
             url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
