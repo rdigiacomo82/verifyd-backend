@@ -186,10 +186,14 @@ def school_invites(school_id:str,authorization:Optional[str]=Header(default=None
     actor=setup(authorization)
     with get_db() as conn:
         cur=conn.cursor();principal(cur,school_id,str(actor["id"]))
-        cur.execute("""SELECT invitation_id,full_name,email,handle_lower,role,created_at,expires_at,
-            accepted_at,approved_at,revoked_at,email_status,email_attempts,email_failure_category,
-            conditional_approved_at,conditional_approved_by FROM verifyd_safety_district_invitations
-            WHERE school_id=%s ORDER BY created_at DESC LIMIT 100""",(school_id,))
+        cur.execute("""SELECT v.invitation_id,v.full_name,v.email,v.handle_lower,v.role,v.created_at,v.expires_at,
+            v.accepted_at,v.approved_at,v.revoked_at,v.email_status,v.email_attempts,v.email_failure_category,
+            v.conditional_approved_at,v.conditional_approved_by,
+            a.status AS connection_application_status,a.connection_requested_at
+            FROM verifyd_safety_district_invitations v
+            LEFT JOIN LATERAL (SELECT status,connection_requested_at FROM verifyd_safety_district_applications
+                WHERE invitation_id=v.invitation_id ORDER BY created_at DESC LIMIT 1) a ON TRUE
+            WHERE v.school_id=%s ORDER BY v.created_at DESC LIMIT 100""",(school_id,))
         rows=[dict(r) for r in cur.fetchall()]
         # A badge counts only school-side work, not a recipient's remaining
         # verification. Keep the previous informational totals for older clients.
