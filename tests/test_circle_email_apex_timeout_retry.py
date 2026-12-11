@@ -36,6 +36,50 @@ class InitialIMAPRetry(unittest.TestCase):
                     self.listener.assert_called_once()
                     self.assertIn("retry completed status=ok"," ".join(logs.output))
                     self.assertNotIn("secret-mailbox-example"," ".join(logs.output))
+    def test_tls_eof_at_connect_recovers_with_one_retry(self):
+        calls=[]
+        def ingest():
+            calls.append(1)
+            if len(calls)==1:
+                gateway._stage("imap_connect")
+                raise ssl.SSLEOFError("private provider details")
+            return OK.copy()
+        with patch.object(gateway,"ingest_batch",side_effect=ingest) as run:
+            with self.assertLogs(gateway.log,level="INFO") as logs:
+                self.assertEqual(gateway.main(),0)
+            self.assertEqual(run.call_count,2)
+            self.sleep.assert_called_once_with(3)
+            self.listener.assert_called_once()
+            self.assertNotIn("private provider details"," ".join(logs.output))
+
+    def test_persistent_tls_eof_remains_failure(self):
+        def ingest():
+            gateway._stage("imap_connect")
+            raise ssl.SSLEOFError("private")
+        with patch.object(gateway,"ingest_batch",side_effect=ingest) as run:
+            self.assertEqual(gateway.main(),1)
+            self.assertEqual(run.call_count,2)
+            self.sleep.assert_called_once_with(3)
+            self.listener.assert_not_called()
+
+    def test_tls_retry_never_replays_uid_work_or_weakens_verification(self):
+        for phase,exc in (
+            ("imap_connect",ssl.SSLCertVerificationError("verify failed")),
+            ("imap_connect",ssl.SSLError("wrong protocol")),
+            ("uid_search",ssl.SSLEOFError("closed")),
+            ("checkpoint",ssl.SSLEOFError("closed")),
+            ("store_received",ssl.SSLEOFError("closed")),
+        ):
+            with self.subTest(phase=phase,exc=type(exc).__name__):
+                def ingest():
+                    gateway._stage(phase)
+                    raise exc
+                with patch.object(gateway,"ingest_batch",side_effect=ingest) as run:
+                    self.assertEqual(gateway.main(),1)
+                    run.assert_called_once()
+        self.sleep.assert_not_called()
+        self.listener.assert_not_called()
+
     def test_persistent_timeout_still_fails_and_no_listener(self):
         def ingest():
             gateway._stage("imap_login")
