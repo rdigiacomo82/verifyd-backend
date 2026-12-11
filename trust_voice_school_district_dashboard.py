@@ -46,7 +46,8 @@ def district_dashboard(authorization: Optional[str] = Header(default=None)):
                     schools.append({"school_id":sid,"school_name":row["school_name"]})
             # Only expose directory entries in the viewer's verified district.
             # A shared current, consented school connection is required for
-            # other members. No emails, phone numbers or student records.
+            # other members, except office staff approved by the superintendent.
+            # No emails, phone numbers or student records.
             school_ids={school["school_id"] for school in schools}
             cur.execute("""SELECT m.identity_id,m.role,i.handle
                 FROM verifyd_safety_district_members m
@@ -55,10 +56,19 @@ def district_dashboard(authorization: Optional[str] = Header(default=None)):
                 AND m.verified_by IS NOT NULL AND m.accepted_at IS NOT NULL
                 AND m.revoked_at IS NULL AND i.status='active' AND i.email_verified
                 ORDER BY m.role,i.handle LIMIT 100""",(district["district_id"],))
+            members=cur.fetchall()
+            managed=set()
+            if district["role"]=="superintendent":
+                cur.execute("SELECT to_regclass('verifyd_safety_district_team_invites') AS present")
+                if (cur.fetchone() or {}).get("present"):
+                    cur.execute("""SELECT recipient_id FROM verifyd_safety_district_team_invites
+                        WHERE district_id=%s AND approved_at IS NOT NULL AND revoked_at IS NULL""",
+                        (district["district_id"],))
+                    managed={row["recipient_id"] for row in cur.fetchall()}
             team=[]
-            for member in cur.fetchall():
+            for member in members:
                 shared=school_ids.intersection(dashboard_schools(cur,district["district_id"],member["identity_id"]))
-                if member["identity_id"]==aid or shared:
+                if member["identity_id"]==aid or shared or member["identity_id"] in managed:
                     team.append({"handle":member["handle"],"role":member["role"],
                         "is_self":member["identity_id"]==aid,"authorized_school_count":len(shared)})
             # Transport diagnostics are deliberately separate from authorization,

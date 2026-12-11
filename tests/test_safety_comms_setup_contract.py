@@ -248,10 +248,174 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("SELECT to_regclass('verifyd_safety_district_member_requests') AS present")
             if cur.fetchone()["present"]:
                 cur.execute("DELETE FROM verifyd_safety_district_member_requests")
+            cur.execute("SELECT to_regclass('verifyd_safety_district_team_invites') AS present")
+            if cur.fetchone()["present"]:
+                cur.execute("DELETE FROM verifyd_safety_district_team_invites")
             cur.execute("DELETE FROM verifyd_safety_district_application_recoveries")
             cur.execute("DELETE FROM verifyd_safety_district_applications")
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
+
+    def test_superintendent_manages_own_district_team_without_school_grants(self):
+        api=self.api
+        with self.db() as conn:
+            conn.cursor().execute("""INSERT INTO verifyd_safety_district_members
+                (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+                VALUES('district','d','superintendent',NOW(),'owner',NOW())""")
+        payload=api.TeamInvite(full_name="Synthetic Deputy",email="e@example.invalid",role="deputy")
+        confirm=api.TeamConfirm(confirmed=True)
+        with patch.object(api,"send_invitation_email",return_value=("provider_accepted",None)) as sender:
+            for wrong in ("p","e","owner"):
+                with self.assertRaises(HTTPException):
+                    api.invite_team("district",payload,wrong)
+            with self.assertRaises(HTTPException):
+                api.invite_team("other_district",payload,"d")
+            iid=api.invite_team("district",payload,"d")["invitation_id"]
+            sender.assert_called_once_with(iid,"e@example.invalid")
+            with self.assertRaises(HTTPException):
+                api.invite_team("district",payload,"d")
+            self.assertEqual(api.my_team_invites("p")["invitations"],[])
+            self.assertEqual(api.my_team_invites("e")["invitations"][0]["invitation_id"],iid)
+            with self.assertRaises(HTTPException):
+                api.approve_team("district",iid,confirm,"d")
+            with self.assertRaises(HTTPException):
+                api.accept_team(iid,confirm,"p")
+            with patch.dict(sys.modules,{"trust_voice_school_district_dashboard":types.SimpleNamespace(dashboard_enabled=lambda:True)}):
+                email,row=api.onboarding_invitation(api.InviteCode(invitation_id=iid,email="e@example.invalid"))
+                self.assertEqual(email,"e@example.invalid")
+                self.assertEqual(row["role"],"deputy")
+            self.assertTrue(api.accept_team(iid,confirm,"e")["accepted"])
+            for wrong in ("p","e","owner"):
+                with self.assertRaises(HTTPException):
+                    api.approve_team("district",iid,confirm,wrong)
+            self.assertFalse(api.approve_team("district",iid,confirm,"d")["school_access_granted"])
+            self.assertTrue(api.approve_team("district",iid,confirm,"d")["approved"])
+            self.assertIsNotNone(api.team_invites("district","d")["invitations"][0]["approved_at"])
+            with self.db() as conn:
+                cur=conn.cursor()
+                self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
+                cur.execute("SELECT role,verified_by,accepted_at FROM verifyd_safety_district_members WHERE district_id='district' AND identity_id='e'")
+                member=cur.fetchone()
+                self.assertEqual(member["role"],"deputy")
+                self.assertEqual(member["verified_by"],"d")
+                self.assertIsNotNone(member["accepted_at"])
+            media=types.SimpleNamespace(pilot_enabled=lambda sid:False,district_outgoing_enabled=lambda:False,
+                authorize=lambda cur,sid,identity:False,district_transport_readiness=lambda *args:{})
+            with patch.dict(os.environ,{"VERIFYD_SAFETY_LIVE_COMMS_ENABLED":"1","VERIFYD_SAFETY_DISTRICT_CONNECT_ENABLED":"1"}),patch.dict(sys.modules,{"trust_voice_school_test_live_media":media}):
+                team=self.dashboard.district_dashboard("d")["districts"][0]["team"]
+                self.assertIn({"handle":"existing","role":"deputy","is_self":False,"authorized_school_count":0},team)
+            self.assertTrue(api.revoke_team("district",iid,confirm,"d")["revoked"])
+            self.assertEqual(api.my_team_invites("e")["invitations"],[])
+            with self.db() as conn:
+                cur=conn.cursor()
+                cur.execute("SELECT revoked_at FROM verifyd_safety_district_members WHERE district_id='district' AND identity_id='e'")
+                self.assertIsNotNone(cur.fetchone()["revoked_at"])
+
+    def test_district_distress_atomic_selection_and_delivery_scope(self):
+        from fastapi import BackgroundTasks
+        from unittest.mock import MagicMock
+        api=self.api
+        name="trust_voice_school_broadcasts"
+        spec=importlib.util.spec_from_file_location(name,ROOT/(name+".py"))
+        alerts=importlib.util.module_from_spec(spec)
+        fake_push=MagicMock(return_value={"sent":1})
+        def auth(token):
+            with self.db() as conn:
+                cur=conn.cursor()
+                cur.execute("SELECT * FROM verifyd_identities WHERE id=%s AND status='active' AND email_verified",(token,))
+                row=cur.fetchone()
+                if not row:
+                    raise HTTPException(403)
+                return dict(row)
+        stubs={"database":types.SimpleNamespace(get_db=self.db),
+            "trust_voice_school_safety_training":types.SimpleNamespace(_actor=auth,_audit=lambda *args:None),
+            "trust_voice_school_safety_consents":types.SimpleNamespace(_school_accepted=lambda cur,sid:True,POLICY_VERSION="synthetic"),
+            "trust_voice_school_principal_alerts":types.SimpleNamespace(_schema=lambda:None,_auto_ready=lambda cur,sid:True,_readiness=lambda cur,sid:{}),
+            "trust_voice_push":types.SimpleNamespace(notify_identity_push=fake_push),
+            "trust_voice_school_district_store":self.store,
+            "trust_voice_school_district_dashboard":types.SimpleNamespace(dashboard_enabled=lambda:True),
+            "trust_voice_school_comms_extensions_policy":types.SimpleNamespace(enabled=lambda sid,tool:sid in {"school_a","school_b"})}
+        with patch.dict(sys.modules,{**stubs,name:alerts}):
+            spec.loader.exec_module(alerts)
+            alerts.schema()
+            with self.db() as conn:
+                cur=conn.cursor()
+                cur.execute("""INSERT INTO verifyd_safety_district_members
+                    (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+                    VALUES('district','e','deputy',NOW(),'owner',NOW())""")
+                cur.execute("UPDATE verifyd_safety_training_schools SET school_name='Test School' WHERE school_id='school_a'")
+                cur.execute("INSERT INTO verifyd_safety_training_schools VALUES('school_b','Test School')")
+                cur.execute("INSERT INTO verifyd_safety_training_members(school_id,identity_id,role) VALUES('school_b','p','principal')")
+                cur.execute("""INSERT INTO verifyd_safety_district_school_links
+                    (school_id,district_id,proposed_by,school_accepted_at,district_accepted_at,verified_at,verified_by,dashboard_allowed)
+                    VALUES('school_b','district','p',NOW(),NOW(),NOW(),'owner',TRUE)""")
+            iid=api.invite("school_a",api.Invite(full_name="Authorized Deputy",
+                email="e@example.invalid",role="deputy"),"p")["invitation_id"]
+            api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+            api.approve("school_a",iid,"p")
+            with self.db() as conn:
+                conn.cursor().execute("""INSERT INTO verifyd_safety_district_invitations
+                    (invitation_id,school_id,invited_by,full_name,email,handle_lower,role,
+                    recipient_id,district_id,accepted_at,approved_at,approved_by)
+                    VALUES('synthetic_second_invite','school_b','p','Synthetic Deputy','e@example.invalid','existing','deputy',
+                    'e','district',NOW(),NOW(),'p')""")
+            flags={"VERIFYD_SAFETY_SCHOOL_BROADCASTS_ENABLED":"1",
+                "VERIFYD_SAFETY_TEST_DISTRICT_BROADCASTS_ENABLED":"1",
+                "VERIFYD_SAFETY_TEST_DISTRICT_BROADCAST_SCHOOL_IDS":"school_a,school_b"}
+            body=alerts.DistrictSend(client_id=uuid.uuid4(),school_ids=["school_a","school_b"],
+                all_schools=True,audience="staff",category="other",instructions="Synthetic drill only",
+                hold_confirmed=True,confirmed_test_scope=True)
+            try:
+                with patch.dict(os.environ,flags),patch.object(alerts,"gate",return_value=True),patch.object(alerts,"roster",return_value=[{"identity_id":"p","kind":"admin"}]):
+                    with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_DISTRICT_BROADCASTS_ENABLED":"0"}):
+                        self.assertFalse(alerts.district_broadcast_read("district","e")["send_enabled"])
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_send("district",body,BackgroundTasks(),"e")
+                    self.assertTrue(alerts.district_broadcast_read("district","e")["send_enabled"])
+                    for wrong in ("p","d","owner"):
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_send("district",body,BackgroundTasks(),wrong)
+                    for selection in (["school_a"],["school_a","foreign"]):
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_send("district",body.model_copy(update={"school_ids":selection}),BackgroundTasks(),"e")
+                    with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_DISTRICT_BROADCAST_SCHOOL_IDS":"school_a"}):
+                        with self.assertRaises(HTTPException):
+                            alerts.district_broadcast_send("district",body,BackgroundTasks(),"e")
+                    self.assertEqual(alerts.district_broadcast_read("district","e")["alerts"],[])
+                    with self.assertRaises(HTTPException):
+                        alerts.district_broadcast_send("district",body.model_copy(update={"audience":"everyone"}),BackgroundTasks(),"e")
+                    tasks=BackgroundTasks()
+                    result=alerts.district_broadcast_send("district",body,tasks,"e")
+                    self.assertEqual(len(result["alerts"]),2)
+                    self.assertEqual(len(tasks.tasks),2)
+                    self.assertFalse(result["device_delivery_confirmed"])
+                    self.assertTrue(alerts.district_broadcast_send("district",body,BackgroundTasks(),"e")["duplicate"])
+                    with self.assertRaises(HTTPException):
+                        alerts.district_broadcast_send("district",body.model_copy(update={"instructions":"Different"}),BackgroundTasks(),"e")
+                    status=alerts.district_broadcast_read("district","e")
+                    self.assertEqual(len(status["alerts"]),2)
+                    self.assertEqual([x["active_broadcasts"] for x in status["schools"]],[1,1])
+                    self.assertTrue(all(x["test_only"] for x in status["schools"]))
+                    job={"alert_id":result["alerts"][0]["alert_id"],"school_id":"school_a","sender_id":"e",
+                         "recipient_id":"p","role_kind":"admin","audience":"staff","category":"other",
+                         "class_label":None,"grade_label":None,"parent_alert_id":None,"district_origin_id":"district"}
+                    with patch.object(alerts,"role",return_value=("admin",True)) as role:
+                        self.assertEqual(alerts._deliver(job),1)
+                        role.assert_called_once_with(unittest.mock.ANY,"school_a","p")
+                        fake_push.assert_called_once()
+                        api.revoke("school_a",iid,"p")
+                        self.assertEqual(alerts._deliver(job),0)
+                        self.assertEqual(fake_push.call_count,1)
+            finally:
+                with self.db() as conn:
+                    cur=conn.cursor()
+                    cur.execute("DELETE FROM verifyd_safety_broadcast_recipients")
+                    cur.execute("DELETE FROM verifyd_safety_broadcasts")
+                    cur.execute("DELETE FROM verifyd_safety_district_invitations WHERE school_id='school_b'")
+                    cur.execute("DELETE FROM verifyd_safety_district_school_links WHERE school_id='school_b'")
+                    cur.execute("DELETE FROM verifyd_safety_training_members WHERE school_id='school_b'")
+                    cur.execute("DELETE FROM verifyd_safety_training_schools WHERE school_id='school_b'")
+                    cur.execute("UPDATE verifyd_safety_training_schools SET school_name='Fictional School' WHERE school_id='school_a'")
 
     def test_district_dashboard_directory_and_readiness_are_scoped(self):
         api=self.api

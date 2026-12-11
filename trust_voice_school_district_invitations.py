@@ -67,6 +67,7 @@ def setup(authorization):
             status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             reviewed_at TIMESTAMPTZ, reviewed_by TEXT REFERENCES verifyd_identities(id))""")
+        district_team_schema(cur)
     return actor
 
 def principal(cur,sid,aid):
@@ -105,7 +106,7 @@ def send_invitation_email(iid,email):
             return "failed","resend_not_configured"
         data=json.dumps({"from":"VeriFYD Safety <noreply@vfvid.com>","to":[email],
             "subject":"VeriFYD Safety district invitation",
-            "text":"A school principal has invited you to register as a district representative. Sign in with this verified email at https://vfvid.com/Safety/district/setup?invitation="+iid+" . If you have no account, verify your email to receive a new handle. Independent district verification and school approval are required. No school access has been granted."}).encode()
+            "text":("Your superintendent has invited you to join district administration. Sign in with the invited verified email at https://vfvid.com/Safety/district/setup?invitation="+iid+" . If you have no account, verify your email to receive a handle. Accept the invitation; your superintendent approves district membership. School access is separate." if iid.startswith("dteam_") else "A school principal has invited you to register as a district representative. Sign in with this verified email at https://vfvid.com/Safety/district/setup?invitation="+iid+" . If you have no account, verify your email to receive a new handle. Independent district verification and school approval are required. No school access has been granted.")}).encode()
         req=urlrequest.Request("https://api.resend.com/emails",data=data,method="POST",
             headers={"Authorization":"Bearer "+key,"Content-Type":"application/json",
                 "User-Agent":"VeriFYD-Safety-Transactional/1.0","Idempotency-Key":iid})
@@ -615,7 +616,7 @@ def owner_school_links(authorization:Optional[str]=Header(default=None)):
 # Invitation-scoped identity onboarding. The ordinary identity service remains
 # the sole allocator and OTP verifier; this endpoint grants NO district role.
 class InviteCode(BaseModel):
-    invitation_id: str = Field(pattern=r"^dinv_[0-9a-f]{32}$")
+    invitation_id: str = Field(pattern=r"^(dinv|dteam)_[0-9a-f]{32}$")
     email: str = Field(min_length=6,max_length=254)
 
 class InviteClaim(InviteCode):
@@ -633,6 +634,17 @@ def onboarding_invitation(payload):
     # Table is created by the principal's invitation path.
     with get_db() as conn:
         cur=conn.cursor()
+        if payload.invitation_id.startswith("dteam_"):
+            cur.execute("SELECT to_regclass('verifyd_safety_district_team_invites') AS present")
+            if not cur.fetchone()["present"]:
+                fail(404,"invitation_not_found")
+            cur.execute("""SELECT v.* FROM verifyd_safety_district_team_invites v
+                WHERE invitation_id=%s AND email=%s AND revoked_at IS NULL
+                AND accepted_at IS NULL AND expires_at>NOW()""",(payload.invitation_id,email))
+            row=cur.fetchone()
+            if not row or not team_leader(cur,row["district_id"],row["invited_by"]):
+                fail(404,"invitation_not_found")
+            return email,row
         cur.execute("SELECT to_regclass('public.verifyd_safety_district_invitations') AS present")
         if not cur.fetchone()["present"]:
             fail(404,"invitation_not_found")
@@ -685,7 +697,8 @@ def invitation_registration_claim(payload:InviteClaim):
     assigned=str(result["identity"]["handle"]).strip().lstrip("@").lower()
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""UPDATE verifyd_safety_district_invitations SET handle_lower=%s
+        table="verifyd_safety_district_team_invites" if payload.invitation_id.startswith("dteam_") else "verifyd_safety_district_invitations"
+        cur.execute(f"""UPDATE {table} SET handle_lower=%s
             WHERE invitation_id=%s AND email=%s AND handle_lower='' AND revoked_at IS NULL
             AND accepted_at IS NULL AND expires_at>NOW()""",(assigned,payload.invitation_id,email))
     return {"ok":True,"handle":result["identity"]["handle"],"sign_in_required":True,
@@ -785,3 +798,173 @@ def review_membership(invitation_id:str,payload:MemberDecision,authorization:Opt
             SET status=%s,reviewed_at=NOW(),reviewed_by=%s WHERE invitation_id=%s""",
             (status,aid,invitation_id))
     return {"ok":True,"status":status,"school_access_granted":False}
+
+
+# District-office membership only. Never create or extend a school grant.
+def district_team_schema(cur):
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_district_team_invites(
+        invitation_id TEXT PRIMARY KEY,district_id TEXT NOT NULL REFERENCES verifyd_safety_districts(district_id),
+        invited_by TEXT NOT NULL REFERENCES verifyd_identities(id),full_name TEXT NOT NULL,email TEXT NOT NULL,
+        handle_lower TEXT NOT NULL DEFAULT '',role TEXT NOT NULL CHECK(role IN ('deputy','safety_coordinator','communications')),
+        recipient_id TEXT REFERENCES verifyd_identities(id),created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL DEFAULT NOW()+interval '7 days',
+        accepted_at TIMESTAMPTZ,approved_at TIMESTAMPTZ,approved_by TEXT REFERENCES verifyd_identities(id),
+        revoked_at TIMESTAMPTZ,email_status TEXT NOT NULL DEFAULT 'pending')""")
+    cur.execute("""CREATE INDEX IF NOT EXISTS district_team_invite_email_idx
+        ON verifyd_safety_district_team_invites(email,created_at)""")
+
+
+def team_leader(cur,did,aid):
+    cur.execute("""SELECT 1 FROM verifyd_safety_district_members m
+        JOIN verifyd_safety_districts d USING(district_id)
+        JOIN verifyd_identities i ON i.id=m.identity_id
+        WHERE m.district_id=%s AND m.identity_id=%s AND m.role='superintendent'
+        AND m.verified_at IS NOT NULL AND m.verified_by IS NOT NULL AND m.accepted_at IS NOT NULL
+        AND m.revoked_at IS NULL AND d.verified_at IS NOT NULL AND d.verified_by IS NOT NULL
+        AND d.revoked_at IS NULL AND i.status='active' AND i.email_verified""",(did,aid))
+    return bool(cur.fetchone())
+
+
+class TeamInvite(BaseModel,extra="forbid"):
+    full_name:str=Field(min_length=2,max_length=150)
+    email:str=Field(min_length=6,max_length=254)
+    role:Literal["deputy","safety_coordinator","communications"]
+    handle:str=Field(default="",max_length=80)
+
+
+class TeamConfirm(BaseModel,extra="forbid"):
+    confirmed:Literal[True]
+
+
+@router.get("/districts/{district_id}/team-invitations")
+def team_invites(district_id:str,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor()
+        if not team_leader(cur,district_id,aid):
+            fail(403,"superintendent_required")
+        cur.execute("""SELECT invitation_id,full_name,email,role,handle_lower,accepted_at,approved_at,
+            revoked_at,expires_at,email_status FROM verifyd_safety_district_team_invites
+            WHERE district_id=%s ORDER BY created_at DESC LIMIT 100""",(district_id,))
+        rows=[dict(x) for x in cur.fetchall()]
+    return {"ok":True,"invitations":rows,"school_access_granted":False}
+
+
+@router.post("/districts/{district_id}/team-invitations")
+def invite_team(district_id:str,payload:TeamInvite,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"])
+    email=payload.email.strip().lower();name=payload.full_name.strip();handle=payload.handle.strip().lstrip("@").lower()
+    if not is_valid_email(email) or len(name)<2 or email==str(actor.get("email_lower") or "").lower():
+        fail(422,"invalid_distinct_invitee")
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_team:"+district_id,))
+        if not team_leader(cur,district_id,aid):
+            fail(403,"superintendent_required")
+        cur.execute("""SELECT 1 FROM verifyd_safety_district_members m JOIN verifyd_identities i ON i.id=m.identity_id
+            WHERE m.district_id=%s AND i.email_lower=%s""",(district_id,email))
+        if cur.fetchone():
+            fail(409,"existing_membership_requires_review")
+        cur.execute("""SELECT 1 FROM verifyd_safety_district_team_invites
+            WHERE district_id=%s AND email=%s AND revoked_at IS NULL AND expires_at>NOW()""",(district_id,email))
+        if cur.fetchone():
+            fail(409,"invitation_already_exists")
+        cur.execute("""SELECT count(*) AS n FROM verifyd_safety_district_team_invites
+            WHERE district_id=%s AND created_at>NOW()-interval '24 hours'""",(district_id,))
+        if cur.fetchone()["n"]>=10:
+            fail(429,"district_invitation_daily_limit")
+        iid="dteam_"+uuid.uuid4().hex
+        cur.execute("""INSERT INTO verifyd_safety_district_team_invites
+            (invitation_id,district_id,invited_by,full_name,email,handle_lower,role)
+            VALUES(%s,%s,%s,%s,%s,%s,%s)""",(iid,district_id,aid,name,email,handle,payload.role))
+    status,_=send_invitation_email(iid,email)
+    with get_db() as conn:
+        conn.cursor().execute("UPDATE verifyd_safety_district_team_invites SET email_status=%s WHERE invitation_id=%s",(status,iid))
+    return {"ok":True,"invitation_id":iid,"email_status":status,"school_access_granted":False}
+
+
+@router.get("/districts/team-invitations/mine")
+def my_team_invites(authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"]);email=str(actor.get("email_lower") or "").lower()
+    handle=str(actor.get("handle_lower") or "").lower()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT v.invitation_id,v.district_id,d.display_name,v.role,v.accepted_at,v.approved_at,
+            v.invited_by FROM verifyd_safety_district_team_invites v JOIN verifyd_safety_districts d USING(district_id)
+            WHERE v.email=%s AND (v.handle_lower='' OR v.handle_lower=%s)
+            AND (v.recipient_id IS NULL OR v.recipient_id=%s) AND v.revoked_at IS NULL
+            AND (v.approved_at IS NOT NULL OR v.expires_at>NOW()) AND d.revoked_at IS NULL
+            ORDER BY v.created_at DESC LIMIT 50""",(email,handle,aid))
+        rows=[{k:value for k,value in row.items() if k!="invited_by"} for row in cur.fetchall()
+            if row["approved_at"] or team_leader(cur,row["district_id"],row["invited_by"])]
+    return {"ok":True,"invitations":rows}
+
+
+@router.post("/districts/team-invitations/{invitation_id}/accept")
+def accept_team(invitation_id:str,payload:TeamConfirm,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT * FROM verifyd_safety_district_team_invites WHERE invitation_id=%s
+            AND email=%s AND (handle_lower='' OR handle_lower=%s)
+            AND (recipient_id IS NULL OR recipient_id=%s) AND revoked_at IS NULL
+            AND expires_at>NOW() FOR UPDATE""",(invitation_id,str(actor.get("email_lower") or "").lower(),
+            str(actor.get("handle_lower") or "").lower(),aid))
+        v=cur.fetchone()
+        if not v or v["invited_by"]==aid or not team_leader(cur,v["district_id"],v["invited_by"]):
+            fail(404,"current_team_invitation_required")
+        cur.execute("""UPDATE verifyd_safety_district_team_invites SET recipient_id=%s,
+            handle_lower=%s,accepted_at=COALESCE(accepted_at,NOW()) WHERE invitation_id=%s""",
+            (aid,str(actor.get("handle_lower") or "").lower(),invitation_id))
+    return {"ok":True,"accepted":True,"school_access_granted":False}
+
+
+@router.post("/districts/{district_id}/team-invitations/{invitation_id}/approve")
+def approve_team(district_id:str,invitation_id:str,payload:TeamConfirm,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_team:"+district_id,))
+        if not team_leader(cur,district_id,aid):
+            fail(403,"superintendent_required")
+        cur.execute("""SELECT v.* FROM verifyd_safety_district_team_invites v JOIN verifyd_identities i ON i.id=v.recipient_id
+            WHERE v.invitation_id=%s AND v.district_id=%s AND v.accepted_at IS NOT NULL
+            AND v.revoked_at IS NULL AND (v.approved_at IS NOT NULL OR v.expires_at>NOW())
+            AND i.status='active' AND i.email_verified AND i.email_lower=v.email AND i.handle_lower=v.handle_lower
+            FOR UPDATE OF v""",(invitation_id,district_id))
+        v=cur.fetchone()
+        if not v or v["recipient_id"]==aid:
+            fail(409,"accepted_verified_team_invitation_required")
+        if v["approved_at"]:
+            return {"ok":True,"approved":True,"school_access_granted":False}
+        cur.execute("""INSERT INTO verifyd_safety_district_members
+            (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+            VALUES(%s,%s,%s,NOW(),%s,%s) ON CONFLICT DO NOTHING RETURNING identity_id""",
+            (district_id,v["recipient_id"],v["role"],aid,v["accepted_at"]))
+        if not cur.fetchone():
+            fail(409,"existing_membership_requires_review")
+        cur.execute("""UPDATE verifyd_safety_district_team_invites SET approved_at=NOW(),approved_by=%s
+            WHERE invitation_id=%s""",(aid,invitation_id))
+    return {"ok":True,"approved":True,"school_access_granted":False}
+
+
+@router.post("/districts/{district_id}/team-invitations/{invitation_id}/revoke")
+def revoke_team(district_id:str,invitation_id:str,payload:TeamConfirm,authorization:Optional[str]=Header(default=None)):
+    actor=setup(authorization);aid=str(actor["id"])
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_team:"+district_id,))
+        if not team_leader(cur,district_id,aid):
+            fail(403,"superintendent_required")
+        cur.execute("""SELECT * FROM verifyd_safety_district_team_invites WHERE invitation_id=%s
+            AND district_id=%s FOR UPDATE""",(invitation_id,district_id))
+        v=cur.fetchone()
+        if not v:
+            fail(404,"team_invitation_not_found")
+        if not v["revoked_at"]:
+            if v["approved_at"]:
+                cur.execute("""UPDATE verifyd_safety_district_members SET revoked_at=NOW()
+                    WHERE district_id=%s AND identity_id=%s AND role=%s AND verified_by=%s AND revoked_at IS NULL""",
+                    (district_id,v["recipient_id"],v["role"],v["approved_by"]))
+            cur.execute("UPDATE verifyd_safety_district_team_invites SET revoked_at=NOW() WHERE invitation_id=%s",(invitation_id,))
+    return {"ok":True,"revoked":True}
