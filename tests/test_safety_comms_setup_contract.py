@@ -253,6 +253,66 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
 
+    def test_district_written_notices_scope_acknowledgment_and_revocation(self):
+        api,dashboard=self.api,self.dashboard
+        with self.db() as conn:
+            cur=conn.cursor()
+            cur.execute("""INSERT INTO verifyd_safety_district_members
+                (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+                VALUES('district','e','deputy',NOW(),'owner',NOW()),
+                      ('district','d','superintendent',NOW(),'owner',NOW())""")
+            cur.execute("UPDATE verifyd_safety_training_schools SET school_name='Test School' WHERE school_id='school_a'")
+        iid=api.invite("school_a",api.Invite(full_name="Authorized Deputy",
+            email="e@example.invalid",role="deputy"),"p")["invitation_id"]
+        api.accept_invite(iid,api.Acceptance(district_id="district"),"e")
+        api.approve("school_a",iid,"p")
+        body=dashboard.DistrictNoticeRequest(client_id=uuid.uuid4(),school_ids=["school_a"],
+            message="Synthetic routine notice",confirm_routine_test_notice=True)
+        fake_media=types.SimpleNamespace(pilot_enabled=lambda sid:sid=="school_a",
+            authorize=lambda cur,sid,identity:identity=="p")
+        flags={"VERIFYD_SAFETY_LIVE_COMMS_ENABLED":"1","VERIFYD_SAFETY_DISTRICT_CONNECT_ENABLED":"1",
+            "VERIFYD_SAFETY_TEST_DISTRICT_NOTICES_ENABLED":"1"}
+        try:
+            with patch.dict(os.environ,flags),patch.dict(sys.modules,{"trust_voice_school_test_live_media":fake_media}):
+                with patch.dict(os.environ,{"VERIFYD_SAFETY_TEST_DISTRICT_NOTICES_ENABLED":"0"}):
+                    with self.assertRaises(HTTPException):
+                        dashboard.send_district_notice("district",body,"e")
+                for wrong in ("d","p","owner"):
+                    with self.assertRaises(HTTPException):
+                        dashboard.send_district_notice("district",body,wrong)
+                mixed=body.model_copy(update={"school_ids":["school_a","school_b"]})
+                with self.assertRaises(HTTPException):
+                    dashboard.send_district_notice("district",mixed,"e")
+                result=dashboard.send_district_notice("district",body,"e")
+                nid=result["notice_id"]
+                self.assertTrue(result["created"])
+                self.assertEqual(result["recipient_count"],1)
+                self.assertFalse(result["push_sent"])
+                self.assertFalse(dashboard.send_district_notice("district",body,"e")["created"])
+                with self.assertRaises(HTTPException):
+                    dashboard.send_district_notice("district",body.model_copy(update={"message":"changed"}),"e")
+                self.assertEqual(dashboard.district_notice_inbox("school_a","p")["notices"][0]["message"],body.message)
+                with self.assertRaises(HTTPException):
+                    dashboard.district_notice_inbox("school_a","d")
+                with self.assertRaises(HTTPException):
+                    dashboard.acknowledge_district_notice("school_a",nid,"e")
+                ack=dashboard.acknowledge_district_notice("school_a",nid,"p")["acknowledged_at"]
+                self.assertEqual(dashboard.acknowledge_district_notice("school_a",nid,"p")["acknowledged_at"],ack)
+                self.assertEqual(dashboard.district_notice_history("district","e")["notices"][0]["acknowledged_count"],1)
+                api.revoke("school_a",iid,"p")
+                self.assertEqual(dashboard.district_notice_inbox("school_a","p")["notices"],[])
+                self.assertEqual(dashboard.district_notice_history("district","e")["notices"],[])
+                with self.assertRaises(HTTPException):
+                    dashboard.acknowledge_district_notice("school_a",nid,"p")
+        finally:
+            with self.db() as conn:
+                cur=conn.cursor()
+                cur.execute("SELECT to_regclass('verifyd_safety_district_notice_recipients') AS present")
+                if cur.fetchone()["present"]:
+                    cur.execute("DELETE FROM verifyd_safety_district_notice_recipients")
+                    cur.execute("DELETE FROM verifyd_safety_district_notices")
+                cur.execute("UPDATE verifyd_safety_training_schools SET school_name='Fictional School' WHERE school_id='school_a'")
+
     def test_district_dashboard_directory_and_readiness_are_scoped(self):
         api=self.api
         with self.db() as conn:
