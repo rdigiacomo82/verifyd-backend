@@ -248,6 +248,38 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
 
+    def test_original_principal_can_request_own_application_correction(self):
+        api,reg=self.api,self.registration
+        legacy=reg.apply(reg.Application(display_name="Principal Entry",office_email="e@example.invalid",
+            office_phone="5555550100",authority_reference="Synthetic authority only"),"p")["application_id"]
+        iid=api.invite("school_a",api.Invite(full_name="Invited Superintendent",
+            email="e@example.invalid",role="superintendent"),"p")["invitation_id"]
+        proposal=reg.RecoveryProposal(invitation_id=iid,correction_verified=True)
+        with patch.dict(sys.modules,{"trust_voice_school_district_invitations":api}):
+            self.assertEqual(reg.mine("p")["applications"][0]["own_recovery_candidates"],[])
+            with self.assertRaises(HTTPException):
+                reg.request_own_recovery(legacy,proposal,"p")
+            api.preapprove("school_a",iid,"p")
+            self.assertEqual(reg.mine("p")["applications"][0]["own_recovery_candidates"][0]["invitation_id"],iid)
+            self.assertEqual(reg.mine("d")["applications"],[])
+            for unauthorized in ("d","e","owner"):
+                with self.assertRaises(HTTPException):
+                    reg.request_own_recovery(legacy,proposal,unauthorized)
+            rid=reg.request_own_recovery(legacy,proposal,"p")["recovery_id"]
+            self.assertEqual(reg.request_own_recovery(legacy,proposal,"p")["recovery_id"],rid)
+            self.assertEqual(reg.mine("p")["applications"][0]["own_recovery_candidates"][0]["recovery_id"],rid)
+            self.assertEqual(api.my_invites("e")["invitations"][0]["recovery_id"],rid)
+            with self.assertRaises(HTTPException):
+                api.confirm_application_recovery(rid,api.RecoveryConfirmation(confirm_connection=True),"p")
+            req=api.confirm_application_recovery(rid,api.RecoveryConfirmation(confirm_connection=True),"e")
+            self.assertFalse(req["school_access_granted"])
+            self.assertEqual(reg.mine("p")["applications"][0]["status"],"rejected")
+            self.assertEqual(reg.mine("e")["applications"][0]["display_name"],"Principal Entry")
+            with self.assertRaises(HTTPException):
+                reg.review(req["application_id"],reg.Decision(decision="approve",authority_verified=True,school_agreement_verified=True),"p")
+            with self.db() as conn:
+                self.assertEqual(self.store.dashboard_schools(conn.cursor(),"district","e"),[])
+
     def test_recover_mismatched_application_without_reentering_details(self):
         api,reg=self.api,self.registration
         legacy=reg.apply(reg.Application(display_name="Recovered District",office_email="e@example.invalid",
