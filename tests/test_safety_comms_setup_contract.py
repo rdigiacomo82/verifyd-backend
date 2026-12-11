@@ -243,9 +243,72 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("SELECT to_regclass('verifyd_safety_district_member_requests') AS present")
             if cur.fetchone()["present"]:
                 cur.execute("DELETE FROM verifyd_safety_district_member_requests")
+            cur.execute("DELETE FROM verifyd_safety_district_application_recoveries")
             cur.execute("DELETE FROM verifyd_safety_district_applications")
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
+
+    def test_recover_mismatched_application_without_reentering_details(self):
+        api,reg=self.api,self.registration
+        legacy=reg.apply(reg.Application(display_name="Recovered District",office_email="e@example.invalid",
+            office_phone="5555550100",authority_reference="Synthetic authority only"),"d")["application_id"]
+        iid=api.invite("school_a",api.Invite(full_name="New Superintendent",
+            email="e@example.invalid",role="superintendent"),"p")["invitation_id"]
+        api.preapprove("school_a",iid,"p")
+        self.assertTrue(api.my_invites("e")["invitations"][0]["prior_application_needs_review"])
+        self.assertIsNone(api.my_invites("e")["invitations"][0]["recovery_id"])
+        proposal=reg.RecoveryProposal(invitation_id=iid,correction_verified=True)
+        with patch.dict(sys.modules,{"trust_voice_school_district_invitations":api}):
+            with self.assertRaises(HTTPException):
+                reg.propose_recovery(legacy,proposal,"p")
+            rid=reg.propose_recovery(legacy,proposal,"owner")["recovery_id"]
+            self.assertEqual(reg.propose_recovery(legacy,proposal,"owner")["recovery_id"],rid)
+            with self.assertRaises(HTTPException):
+                reg.review(legacy,reg.Decision(decision="approve",authority_verified=True),"owner")
+            self.assertEqual(api.my_invites("e")["invitations"][0]["recovery_id"],rid)
+            self.assertEqual(api.my_invites("d")["invitations"],[])
+            with self.assertRaises(HTTPException):
+                api.confirm_application_recovery(rid,api.RecoveryConfirmation(confirm_connection=True),"d")
+            req=api.confirm_application_recovery(rid,api.RecoveryConfirmation(confirm_connection=True),"e")
+            self.assertFalse(req["school_access_granted"])
+            self.assertEqual(api.confirm_application_recovery(rid,api.RecoveryConfirmation(confirm_connection=True),"e")["application_id"],req["application_id"])
+            self.assertEqual(reg.mine("d")["applications"][0]["status"],"rejected")
+            self.assertEqual(reg.mine("e")["applications"][0]["display_name"],"Recovered District")
+            self.assertEqual(api.my_invites("e")["invitations"][0]["connection_application_status"],"pending")
+            with self.db() as conn:
+                cur=conn.cursor()
+                self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
+                cur.execute("SELECT conditional_approved_at,accepted_at,approved_at FROM verifyd_safety_district_invitations WHERE invitation_id=%s",(iid,))
+                row=cur.fetchone()
+                self.assertIsNotNone(row["conditional_approved_at"])
+                self.assertIsNone(row["accepted_at"])
+                self.assertIsNone(row["approved_at"])
+                cur.execute("DELETE FROM verifyd_safety_district_school_links WHERE school_id='school_a'")
+            did=None
+            try:
+                result=reg.review(req["application_id"],reg.Decision(decision="approve",authority_verified=True,school_agreement_verified=True),"owner")
+                did=result["district_id"]
+                self.assertTrue(result["school_access_granted"])
+                self.assertFalse(result["media_authorized"])
+                with self.db() as conn:
+                    cur=conn.cursor()
+                    self.assertEqual(self.store.dashboard_schools(cur,did,"e"),["school_a"])
+                    self.assertEqual(self.store.dashboard_schools(cur,did,"d"),[])
+            finally:
+                with self.db() as conn:
+                    cur=conn.cursor()
+                    cur.execute("DELETE FROM verifyd_safety_district_application_recoveries WHERE recovery_id=%s",(rid,))
+                    if did:
+                        cur.execute("DELETE FROM verifyd_safety_district_applications WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_district_invitations WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_district_school_links WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_district_members WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_districts WHERE district_id=%s",(did,))
+                    cur.execute("""INSERT INTO verifyd_safety_district_school_links
+                        (school_id,district_id,proposed_by,school_accepted_at,district_accepted_at,
+                        verified_at,verified_by,dashboard_allowed)
+                        VALUES('school_a','district','p',NOW(),NOW(),NOW(),'owner',TRUE)
+                        ON CONFLICT(school_id) DO NOTHING""")
 
     def test_single_superintendent_request_and_independent_combined_review(self):
         api,reg=self.api,self.registration
