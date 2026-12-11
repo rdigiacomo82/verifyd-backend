@@ -248,10 +248,61 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("SELECT to_regclass('verifyd_safety_district_member_requests') AS present")
             if cur.fetchone()["present"]:
                 cur.execute("DELETE FROM verifyd_safety_district_member_requests")
+            cur.execute("DELETE FROM verifyd_safety_district_team_invites")
             cur.execute("DELETE FROM verifyd_safety_district_application_recoveries")
             cur.execute("DELETE FROM verifyd_safety_district_applications")
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
+
+    def test_superintendent_manages_own_district_team_without_school_grants(self):
+        api=self.api
+        with self.db() as conn:
+            conn.cursor().execute("""INSERT INTO verifyd_safety_district_members
+                (district_id,identity_id,role,verified_at,verified_by,accepted_at)
+                VALUES('district','d','superintendent',NOW(),'owner',NOW())""")
+        payload=api.TeamInvite(full_name="Synthetic Deputy",email="e@example.invalid",role="deputy")
+        confirm=api.TeamConfirm(confirmed=True)
+        with patch.object(api,"send_invitation_email",return_value=("provider_accepted",None)) as sender:
+            for wrong in ("p","e","owner"):
+                with self.assertRaises(HTTPException):
+                    api.invite_team("district",payload,wrong)
+            with self.assertRaises(HTTPException):
+                api.invite_team("other_district",payload,"d")
+            iid=api.invite_team("district",payload,"d")["invitation_id"]
+            sender.assert_called_once_with(iid,"e@example.invalid")
+            with self.assertRaises(HTTPException):
+                api.invite_team("district",payload,"d")
+            self.assertEqual(api.my_team_invites("p")["invitations"],[])
+            self.assertEqual(api.my_team_invites("e")["invitations"][0]["invitation_id"],iid)
+            with self.assertRaises(HTTPException):
+                api.approve_team("district",iid,confirm,"d")
+            with self.assertRaises(HTTPException):
+                api.accept_team(iid,confirm,"p")
+            with patch.dict(sys.modules,{"trust_voice_school_district_dashboard":types.SimpleNamespace(dashboard_enabled=lambda:True)}):
+                email,row=api.onboarding_invitation(api.InviteCode(invitation_id=iid,email="e@example.invalid"))
+                self.assertEqual(email,"e@example.invalid")
+                self.assertEqual(row["role"],"deputy")
+            self.assertTrue(api.accept_team(iid,confirm,"e")["accepted"])
+            for wrong in ("p","e","owner"):
+                with self.assertRaises(HTTPException):
+                    api.approve_team("district",iid,confirm,wrong)
+            self.assertFalse(api.approve_team("district",iid,confirm,"d")["school_access_granted"])
+            self.assertTrue(api.approve_team("district",iid,confirm,"d")["approved"])
+            self.assertIsNotNone(api.team_invites("district","d")["invitations"][0]["approved_at"])
+            with self.db() as conn:
+                cur=conn.cursor()
+                self.assertEqual(self.store.dashboard_schools(cur,"district","e"),[])
+                cur.execute("SELECT role,verified_by,accepted_at FROM verifyd_safety_district_members WHERE district_id='district' AND identity_id='e'")
+                member=cur.fetchone()
+                self.assertEqual(member["role"],"deputy")
+                self.assertEqual(member["verified_by"],"d")
+                self.assertIsNotNone(member["accepted_at"])
+            self.assertTrue(api.revoke_team("district",iid,confirm,"d")["revoked"])
+            self.assertEqual(api.my_team_invites("e")["invitations"],[])
+            with self.db() as conn:
+                cur=conn.cursor()
+                cur.execute("SELECT revoked_at FROM verifyd_safety_district_members WHERE district_id='district' AND identity_id='e'")
+                self.assertIsNotNone(cur.fetchone()["revoked_at"])
 
     def test_district_distress_atomic_selection_and_delivery_scope(self):
         from fastapi import BackgroundTasks
@@ -334,7 +385,10 @@ class DistrictOnboardingContract(unittest.TestCase):
                     self.assertTrue(alerts.district_broadcast_send("district",body,BackgroundTasks(),"e")["duplicate"])
                     with self.assertRaises(HTTPException):
                         alerts.district_broadcast_send("district",body.model_copy(update={"instructions":"Different"}),BackgroundTasks(),"e")
-                    self.assertEqual(len(alerts.district_broadcast_read("district","e")["alerts"]),2)
+                    status=alerts.district_broadcast_read("district","e")
+                    self.assertEqual(len(status["alerts"]),2)
+                    self.assertEqual([x["active_broadcasts"] for x in status["schools"]],[1,1])
+                    self.assertTrue(all(x["test_only"] for x in status["schools"]))
                     job={"alert_id":result["alerts"][0]["alert_id"],"school_id":"school_a","sender_id":"e",
                          "recipient_id":"p","role_kind":"admin","audience":"staff","category":"other",
                          "class_label":None,"grade_label":None,"parent_alert_id":None,"district_origin_id":"district"}
