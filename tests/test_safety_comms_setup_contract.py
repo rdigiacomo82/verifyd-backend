@@ -403,6 +403,12 @@ class DistrictOnboardingContract(unittest.TestCase):
                         self.assertEqual(alerts._deliver(job),1)
                         role.assert_called_once_with(unittest.mock.ANY,"school_a","p")
                         fake_push.assert_called_once()
+                        self.assertEqual(fake_push.call_args.kwargs["title"],"VeriFYD Safety — DISTRICT DRILL")
+                        self.assertIn("District drill.",fake_push.call_args.kwargs["body"])
+                        with patch.object(alerts,"readiness_details",return_value={}),patch.object(alerts,"acknowledged",return_value=False),patch.object(alerts,"extensions_enabled",return_value=False):
+                            records=alerts.read_for("school_a","p")["alerts"]
+                        receipt=next(x for x in records if x["alert_id"]==job["alert_id"])
+                        self.assertEqual(receipt["instructions"],"DISTRICT DRILL — Synthetic drill only")
                         self.assertTrue(all(x["can_close"] for x in status["alerts"]))
                         confirm=alerts.DistrictClose(confirmed=True,hold_confirmed=True,closure_reason="  Controlled drill complete  ")
                         from pydantic import ValidationError
