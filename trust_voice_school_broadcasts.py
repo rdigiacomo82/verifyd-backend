@@ -87,6 +87,7 @@ def schema():
                 grade_label TEXT NOT NULL DEFAULT '', class_label TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(school_id,student_id))""")
             cur.execute("""ALTER TABLE verifyd_safety_broadcasts
+                ADD COLUMN IF NOT EXISTS district_origin_id TEXT,
                 ADD COLUMN IF NOT EXISTS grade_label TEXT,
                 ADD COLUMN IF NOT EXISTS class_label TEXT,
                 ADD COLUMN IF NOT EXISTS parent_alert_id TEXT REFERENCES verifyd_safety_broadcasts(alert_id),
@@ -600,7 +601,11 @@ def _deliver(job):
             cur=conn.cursor()
             if not gate(cur,job["school_id"]):return 0
             try:
-                sender,_=role(cur,job["school_id"],job["sender_id"])
+                if job.get("district_origin_id"):
+                    district_broadcast_scope(cur,job["district_origin_id"],job["school_id"],job["sender_id"])
+                    sender="admin"  # audience policy only; never impersonate a school member
+                else:
+                    sender,_=role(cur,job["school_id"],job["sender_id"])
                 check_audience(sender,job["audience"])
                 recipient,_=role(cur,job["school_id"],job["recipient_id"])
                 if recipient!=job["role_kind"] or recipient not in AUDIENCES[job["audience"]]:
@@ -708,7 +713,7 @@ def dispatch_pending(alert_id=None,limit=100):
                 next_attempt_at=GREATEST(r.next_attempt_at,NOW()+INTERVAL '60 seconds')
                 FROM picked p,verifyd_safety_broadcasts a WHERE r.alert_id=p.alert_id AND r.recipient_id=p.recipient_id
                 AND a.alert_id=r.alert_id RETURNING r.alert_id,r.recipient_id,r.role_kind,a.school_id,a.sender_id,a.audience,
-                a.category,a.grade_label,a.class_label,a.parent_alert_id,TRUE AS backup""",(alert_id,alert_id))
+                a.category,a.grade_label,a.class_label,a.parent_alert_id,a.district_origin_id,TRUE AS backup""",(alert_id,alert_id))
             backups=[dict(x) for x in cur.fetchall()]
         # First delivery prioritized. Unacknowledged staff get bounded repeat
         # attempts at about 60,120,300 seconds (worker scheduling dependent).
@@ -724,9 +729,160 @@ def dispatch_pending(alert_id=None,limit=100):
             next_attempt_at=NOW()+CASE WHEN r.attempts=2 THEN INTERVAL '180 seconds' ELSE INTERVAL '60 seconds' END
             FROM picked p,verifyd_safety_broadcasts a WHERE r.alert_id=p.alert_id AND r.recipient_id=p.recipient_id
               AND a.alert_id=r.alert_id RETURNING r.alert_id,r.recipient_id,r.role_kind,a.school_id,a.sender_id,a.audience,
-            a.category,a.grade_label,a.class_label,a.parent_alert_id""",
+            a.category,a.grade_label,a.class_label,a.parent_alert_id,a.district_origin_id""",
             (alert_id,alert_id,max(1,min(100,int(limit)))))
         jobs=backups+[dict(x) for x in cur.fetchall()]
     with ThreadPoolExecutor(max_workers=8) as pool:
         delivered=sum(pool.map(_deliver,jobs))
     return {"jobs":len(jobs),"provider_accepted":delivered}
+
+
+# Independent, default-off district emergency routing. Initial activation is
+# restricted to explicitly allowlisted synthetic Test School records.
+def district_broadcast_enabled():
+    return enabled() and os.getenv("VERIFYD_SAFETY_TEST_DISTRICT_BROADCASTS_ENABLED")=="1"
+
+
+def district_leader(cur,district_id,aid):
+    cur.execute("""SELECT 1 FROM verifyd_safety_district_members m
+        JOIN verifyd_safety_districts d USING(district_id)
+        JOIN verifyd_identities i ON i.id=m.identity_id
+        WHERE m.district_id=%s AND m.identity_id=%s AND m.role IN ('superintendent','deputy')
+        AND m.verified_at IS NOT NULL AND m.verified_by IS NOT NULL AND m.accepted_at IS NOT NULL
+        AND m.revoked_at IS NULL AND d.verified_at IS NOT NULL AND d.verified_by IS NOT NULL
+        AND d.revoked_at IS NULL AND i.status='active' AND i.email_verified""",(district_id,aid))
+    return bool(cur.fetchone())
+
+
+def district_school_ready(cur,school_id):
+    from trust_voice_school_comms_extensions_policy import enabled as extension_enabled
+    allowlist={s.strip() for s in os.getenv("VERIFYD_SAFETY_TEST_DISTRICT_BROADCAST_SCHOOL_IDS","").split(",") if s.strip()}
+    if not district_broadcast_enabled() or school_id not in allowlist or not extension_enabled(school_id,"district_connect"):
+        return False
+    cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(school_id,))
+    row=cur.fetchone()
+    return bool(row and row["school_name"].strip().casefold()=="test school"
+        and _school_accepted(cur,school_id) and gate(cur,school_id))
+
+
+def district_broadcast_scope(cur,district_id,school_id,aid):
+    from trust_voice_school_district_store import dashboard_schools
+    if not district_leader(cur,district_id,aid) or school_id not in dashboard_schools(cur,district_id,aid):
+        fail(403,"district_broadcast_scope_forbidden")
+    if not district_school_ready(cur,school_id):
+        fail(409,"district_broadcast_school_not_ready")
+
+
+def district_broadcast_actor(authorization):
+    from trust_voice_school_district_dashboard import dashboard_enabled
+    from trust_voice_school_district_store import ensure_schema
+    if not dashboard_enabled():
+        fail(404,"not_found")
+    aid=str(_actor(authorization)["id"])
+    schema()
+    ensure_schema()
+    return aid
+
+
+@router.get("/districts/{district_id}/broadcasts")
+def district_broadcast_read(district_id:str,authorization:Optional[str]=Header(default=None)):
+    from trust_voice_school_district_store import dashboard_schools
+    aid=district_broadcast_actor(authorization)
+    with get_db() as conn:
+        cur=conn.cursor()
+        if not district_leader(cur,district_id,aid):
+            fail(403,"district_leadership_required")
+        schools=[]
+        for sid in dashboard_schools(cur,district_id,aid):
+            cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s",(sid,))
+            row=cur.fetchone()
+            if row:
+                schools.append({"school_id":sid,"school_name":row["school_name"],"send_enabled":district_school_ready(cur,sid)})
+        ids=[s["school_id"] for s in schools]
+        cur.execute("""SELECT a.alert_id,a.school_id,a.audience,a.category,a.created_at,a.closed_at,
+            count(r.recipient_id) AS recipients,count(r.provider_accepted_at) AS provider_accepted,
+            count(r.acknowledged_at) AS acknowledged,count(r.revoked_at) AS revoked
+            FROM verifyd_safety_broadcasts a LEFT JOIN verifyd_safety_broadcast_recipients r USING(alert_id)
+            WHERE a.district_origin_id=%s AND a.sender_id=%s AND a.school_id=ANY(%s)
+            AND (a.closed_at IS NULL OR a.closed_at>NOW()-interval '24 hours')
+            GROUP BY a.alert_id ORDER BY a.created_at DESC LIMIT 50""",(district_id,aid,ids))
+        alerts=[dict(row) for row in cur.fetchall()]
+    return {"ok":True,"schools":schools,"audiences":list(AUDIENCES),"alerts":alerts,
+        "send_enabled":district_broadcast_enabled() and any(s["send_enabled"] for s in schools),
+        "test_only":True,"automatic_911_dispatch":False}
+
+
+class DistrictSend(BaseModel,extra="forbid"):
+    client_id:uuid.UUID
+    school_ids:list[str]=Field(min_length=1,max_length=50)
+    all_schools:bool=False
+    audience:Literal["students","staff","guardians","everyone"]="students"
+    category:Literal["lockdown","fire","shelter","medical","assembly","reunification","transport","other"]
+    instructions:str=Field(default="",max_length=400)
+    hold_confirmed:Literal[True]
+    confirmed_test_scope:Literal[True]
+
+
+def district_recipients(cur,sid,aid,audience):
+    recipients=roster(cur,sid,aid,audience)
+    if not recipients:
+        fail(409,"broadcast_no_recipients")
+    required={"students":{"student"},"guardians":{"guardian"},"everyone":{"student","guardian"},"staff":set()}[audience]
+    if not required.issubset({x["kind"] for x in recipients}):
+        fail(409,"broadcast_selected_audience_unavailable")
+    if len(recipients)>5000:
+        fail(409,"broadcast_capacity_exceeded")
+    return recipients
+
+
+@router.post("/districts/{district_id}/broadcasts")
+def district_broadcast_send(district_id:str,payload:DistrictSend,background_tasks:BackgroundTasks,
+                            authorization:Optional[str]=Header(default=None)):
+    from trust_voice_school_district_store import dashboard_schools
+    aid=district_broadcast_actor(authorization)
+    if not district_broadcast_enabled():
+        fail(503,"district_broadcast_disabled")
+    instructions=payload.instructions.strip()
+    if payload.category=="other" and not instructions:
+        fail(422,"broadcast_instructions_required")
+    schools=sorted(set(payload.school_ids))
+    if len(schools)!=len(payload.school_ids) or any(not s or len(s)>128 for s in schools):
+        fail(422,"invalid_school_selection")
+    created=[]
+    with get_db() as conn:
+        cur=conn.cursor()
+        if not district_leader(cur,district_id,aid):
+            fail(403,"district_leadership_required")
+        authorized=set(dashboard_schools(cur,district_id,aid))
+        if not set(schools).issubset(authorized) or (payload.all_schools and set(schools)!=authorized):
+            fail(409,"district_school_selection_changed")
+        # Lock in canonical order; the whole batch commits or rolls back.
+        for sid in schools:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("broadcast:"+sid,))
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("district_broadcast:"+district_id+":"+aid,))
+        for sid in schools:
+            district_broadcast_scope(cur,district_id,sid,aid)
+        cur.execute("""SELECT alert_id,school_id,audience,category,instructions
+            FROM verifyd_safety_broadcasts WHERE district_origin_id=%s AND sender_id=%s AND client_id=%s
+            ORDER BY school_id""",(district_id,aid,str(payload.client_id)))
+        old=cur.fetchall()
+        if old:
+            if [r["school_id"] for r in old]!=schools or any((r["audience"],r["category"],r["instructions"])!=(payload.audience,payload.category,instructions) for r in old):
+                fail(409,"broadcast_id_conflict")
+            return {"ok":True,"server_recorded":True,"duplicate":True,"alerts":[{"school_id":r["school_id"],"alert_id":r["alert_id"]} for r in old],"device_delivery_confirmed":False,"test_only":True}
+        snapshots={sid:district_recipients(cur,sid,aid,payload.audience) for sid in schools}
+        for sid in schools:
+            alert="ssbc_"+uuid.uuid4().hex
+            recipients=snapshots[sid]
+            cur.execute("""INSERT INTO verifyd_safety_broadcasts
+                (alert_id,school_id,sender_id,client_id,audience,category,instructions,district_origin_id)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",(alert,sid,aid,str(payload.client_id),payload.audience,payload.category,instructions,district_id))
+            cur.execute("""INSERT INTO verifyd_safety_broadcast_recipients(alert_id,recipient_id,role_kind)
+                SELECT %s,q.identity_id,q.kind FROM unnest(%s::text[],%s::text[]) AS q(identity_id,kind)""",
+                (alert,[x["identity_id"] for x in recipients],[x["kind"] for x in recipients]))
+            _audit(cur,sid,aid,"district_broadcast_created",alert)
+            created.append({"school_id":sid,"alert_id":alert,"recipient_count":len(recipients)})
+    for alert in created:
+        background_tasks.add_task(dispatch_pending,alert["alert_id"])
+    return {"ok":True,"server_recorded":True,"duplicate":False,"alerts":created,
+        "device_delivery_confirmed":False,"test_only":True}
