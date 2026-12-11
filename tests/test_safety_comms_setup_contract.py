@@ -204,8 +204,14 @@ class DistrictOnboardingContract(unittest.TestCase):
         def operator(actor):
             if actor["id"]!="owner":
                 raise HTTPException(403)
+        cls.registration=load("trust_voice_school_district_registration",{
+            **modules,"trust_voice_school_safety_training":types.SimpleNamespace(_actor=prepare,_operator=operator),
+            "trust_voice_school_safety_consents":types.SimpleNamespace(_consent_schema=lambda:None),
+            "trust_voice_school_district_store":cls.store,
+            "trust_voice_school_district_dashboard":types.SimpleNamespace(dashboard_enabled=lambda:True)})
+        cls.registration.prepare("p")
         cls.api=load("trust_voice_school_district_invitations",{
-            **modules,"trust_voice_school_district_registration":types.SimpleNamespace(prepare=prepare),
+            **modules,"trust_voice_school_district_registration":cls.registration,
             "trust_voice_school_safety_training":types.SimpleNamespace(_operator=operator),
             "trust_voice_school_safety_registration":types.SimpleNamespace(_school_admin=admin),
             "trust_voice_school_comms_extensions_policy":types.SimpleNamespace(enabled=lambda sid,tool:sid=="school_a")})
@@ -237,8 +243,69 @@ class DistrictOnboardingContract(unittest.TestCase):
             cur.execute("SELECT to_regclass('verifyd_safety_district_member_requests') AS present")
             if cur.fetchone()["present"]:
                 cur.execute("DELETE FROM verifyd_safety_district_member_requests")
+            cur.execute("DELETE FROM verifyd_safety_district_applications")
             cur.execute("DELETE FROM verifyd_safety_district_invitations")
             cur.execute("DELETE FROM verifyd_safety_district_members")
+
+    def test_single_superintendent_request_and_independent_combined_review(self):
+        api,reg=self.api,self.registration
+        # Old mismatched applicant is not silently reassigned.
+        legacy=reg.apply(reg.Application(display_name="Legacy District",office_email="e@example.invalid",
+            office_phone="5555550100",authority_reference="Synthetic authority only"),"d")["application_id"]
+        iid=api.invite("school_a",api.Invite(full_name="New Superintendent",
+            email="e@example.invalid",role="superintendent"),"p")["invitation_id"]
+        body=api.ConnectionRequest(display_name="New District",office_email="e@example.invalid",
+            office_phone="5555550100",authority_reference="Synthetic authority only",confirm_connection=True)
+        with self.assertRaises(HTTPException):
+            api.request_connection(iid,body,"d")
+        req=api.request_connection(iid,body,"e")
+        self.assertFalse(req["school_access_granted"])
+        self.assertEqual(api.request_connection(iid,body,"e")["application_id"],req["application_id"])
+        self.assertEqual(api.my_invites("e")["invitations"][0]["connection_application_status"],"pending")
+        self.assertEqual(api.school_invites("school_a","p")["invitations"][0]["connection_application_status"],"pending")
+        self.assertEqual(reg.mine("d")["applications"][0]["application_id"],legacy)
+        decision=reg.Decision(decision="approve",authority_verified=True,school_agreement_verified=True)
+        with patch.dict(sys.modules,{"trust_voice_school_district_invitations":api}):
+            with self.assertRaises(HTTPException):
+                reg.review(legacy,decision,"owner")
+            with self.assertRaises(HTTPException):
+                reg.review(req["application_id"],decision,"owner")
+            api.preapprove("school_a",iid,"p")
+            with self.assertRaises(HTTPException):
+                reg.review(req["application_id"],reg.Decision(decision="approve",authority_verified=True),"owner")
+            with self.assertRaises(HTTPException):
+                reg.review(req["application_id"],decision,"p")
+            with self.db() as conn:
+                conn.cursor().execute("DELETE FROM verifyd_safety_district_school_links WHERE school_id='school_a'")
+            did=None
+            try:
+                reg.review(legacy,reg.Decision(decision="reject"),"owner")
+                result=reg.review(req["application_id"],decision,"owner")
+                did=result["district_id"]
+                self.assertTrue(result["school_access_granted"])
+                self.assertFalse(result["media_authorized"])
+                with self.db() as conn:
+                    cur=conn.cursor()
+                    self.assertEqual(self.store.dashboard_schools(cur,did,"e"),["school_a"])
+                    self.assertEqual(self.store.dashboard_schools(cur,did,"d"),[])
+                self.assertEqual(api.school_invites("school_a","p")["principal_action_count"],0)
+                api.revoke("school_a",iid,"p")
+                with self.db() as conn:
+                    self.assertEqual(self.store.dashboard_schools(conn.cursor(),did,"e"),[])
+            finally:
+                with self.db() as conn:
+                    cur=conn.cursor()
+                    if did:
+                        cur.execute("DELETE FROM verifyd_safety_district_applications WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_district_invitations WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_district_school_links WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_district_members WHERE district_id=%s",(did,))
+                        cur.execute("DELETE FROM verifyd_safety_districts WHERE district_id=%s",(did,))
+                    cur.execute("""INSERT INTO verifyd_safety_district_school_links
+                        (school_id,district_id,proposed_by,school_accepted_at,district_accepted_at,
+                        verified_at,verified_by,dashboard_allowed)
+                        VALUES('school_a','district','p',NOW(),NOW(),NOW(),'owner',TRUE)
+                        ON CONFLICT(school_id) DO NOTHING""")
 
     def test_principal_action_badge_clears_after_advance_approval_and_email_recovery(self):
         api=self.api
