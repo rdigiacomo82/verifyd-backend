@@ -34,14 +34,16 @@ def schema(cur):
         PRIMARY KEY(installation,transport), UNIQUE(transport,digest))""")
     cur.execute("""CREATE INDEX IF NOT EXISTS safety_native_identity
                    ON verifyd_safety_native_devices(identity_id)""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_student_native_devices (
+        installation UUID NOT NULL, transport TEXT NOT NULL, identity_id TEXT NOT NULL,
+        school_id TEXT NOT NULL, session_hash TEXT NOT NULL, digest TEXT NOT NULL, ciphertext TEXT NOT NULL,
+        PRIMARY KEY(installation,transport), UNIQUE(transport,digest))""")
+    cur.execute("""CREATE INDEX IF NOT EXISTS safety_student_native_identity
+        ON verifyd_safety_student_native_devices(school_id,identity_id)""")
 
 
-@router.put("/devices")
-def register(body: Registration, authorization: Optional[str] = Header(None)):
-    if not enabled():
-        raise HTTPException(503, "Safety push enrollment unavailable")
-    from trust_voice_native_calls import _auth, _token_cipher
-    identity, session = _auth(authorization, require_pilot=False)
+def _token_details(body):
+    from trust_voice_native_calls import _token_cipher
     token = body.token
     if body.transport.startswith("apns"):
         if not re.fullmatch(r"(?:[0-9a-fA-F]{2}){16,128}", token):
@@ -51,11 +53,26 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
         raise HTTPException(422, "Invalid Firebase token")
     digest = hashlib.sha256(token.encode()).hexdigest()
     ciphertext = _token_cipher().encrypt(token.encode()).decode()
+    return digest, ciphertext
+
+
+def _installation_lock(cur, body, digest):
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("safety-token:"+digest,))
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("safety-installation:"+str(body.installation),))
+
+
+@router.put("/devices")
+def register(body: Registration, authorization: Optional[str] = Header(None)):
+    if not enabled():
+        raise HTTPException(503, "Safety push enrollment unavailable")
+    from trust_voice_native_calls import _auth
+    identity, session = _auth(authorization, require_pilot=False)
+    digest, ciphertext = _token_details(body)
     with get_db() as conn:
         cur = conn.cursor()
         schema(cur)
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (str(identity["id"]),))
-        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("safety-token:"+digest,))
+        _installation_lock(cur,body,digest)
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_native_devices d
             JOIN verifyd_voice_sessions s USING (session_id,identity_id)
             WHERE d.identity_id=%s AND s.revoked_at IS NULL AND installation<>%s
@@ -64,6 +81,8 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
             raise HTTPException(409, "Device limit reached")
         cur.execute("DELETE FROM verifyd_safety_native_devices WHERE digest=%s AND transport=%s AND installation<>%s",
                     (digest, body.transport, str(body.installation)))
+        cur.execute("""DELETE FROM verifyd_safety_student_native_devices WHERE transport=%s
+            AND (installation=%s OR digest=%s)""",(body.transport,str(body.installation),digest))
         cur.execute("""INSERT INTO verifyd_safety_native_devices
             (installation,transport,identity_id,session_id,digest,ciphertext)
             VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(installation,transport) DO UPDATE SET
@@ -72,6 +91,92 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
                     (str(body.installation), body.transport, identity["id"], session["session_id"], digest, ciphertext))
     return {"registered": True}
 
+
+
+def student_enabled(school_id):
+    return (enabled() and os.getenv("VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED","").strip().lower()=="true"
+            and str(school_id) in {s.strip() for s in os.getenv("VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_SCHOOL_IDS","").split(",") if s.strip() and s.strip()!="*"})
+
+def _student_context(session):
+    from trust_voice_school_student_device import _session, _digest
+    ctx=_session(session)
+    if not student_enabled(ctx["school_id"]):
+        raise HTTPException(503,"Supervised native alert enrollment unavailable")
+    return ctx,_digest(session)
+
+@router.put("/student-devices")
+def register_student(body: Registration, session: Optional[str]=Header(None,alias="X-VeriFYD-Safety-Session")):
+    ctx,session_hash=_student_context(session)
+    digest,ciphertext=_token_details(body)
+    with get_db() as conn:
+        cur=conn.cursor()
+        schema(cur)
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",(str(ctx["student_id"]),))
+        _installation_lock(cur,body,digest)
+        cur.execute("""SELECT count(*) AS n FROM verifyd_safety_student_native_devices d
+            JOIN verifyd_safety_student_device_sessions s ON s.session_hash=d.session_hash
+                AND s.school_id=d.school_id AND s.student_id=d.identity_id
+            WHERE d.identity_id=%s AND d.school_id=%s AND s.revoked_at IS NULL AND s.expires_at>NOW()
+                AND d.installation<>%s AND d.digest<>%s""",
+            (ctx["student_id"],ctx["school_id"],str(body.installation),digest))
+        if cur.fetchone()["n"]>=8:
+            raise HTTPException(409,"Student device limit reached")
+        cur.execute("""DELETE FROM verifyd_safety_native_devices WHERE transport=%s
+            AND (installation=%s OR digest=%s)""",(body.transport,str(body.installation),digest))
+        cur.execute("""DELETE FROM verifyd_safety_student_native_devices WHERE transport=%s
+            AND digest=%s AND installation<>%s""",(body.transport,digest,str(body.installation)))
+        cur.execute("""INSERT INTO verifyd_safety_student_native_devices
+            (installation,transport,identity_id,school_id,session_hash,digest,ciphertext)
+            VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(installation,transport) DO UPDATE SET
+            identity_id=EXCLUDED.identity_id,school_id=EXCLUDED.school_id,session_hash=EXCLUDED.session_hash,
+            digest=EXCLUDED.digest,ciphertext=EXCLUDED.ciphertext""",
+            (str(body.installation),body.transport,ctx["student_id"],ctx["school_id"],session_hash,digest,ciphertext))
+    return {"registered":True}
+
+@router.delete("/student-devices/{installation}")
+def unregister_student(installation: UUID,session: Optional[str]=Header(None,alias="X-VeriFYD-Safety-Session")):
+    ctx,session_hash=_student_context(session)
+    with get_db() as conn:
+        cur=conn.cursor()
+        schema(cur)
+        cur.execute("""DELETE FROM verifyd_safety_student_native_devices WHERE installation=%s
+            AND school_id=%s AND identity_id=%s AND session_hash=%s""",
+            (str(installation),ctx["school_id"],ctx["student_id"],session_hash))
+    return {"registered":False}
+
+def _student_devices(identity_id,school_id):
+    if not student_enabled(school_id):return []
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('verifyd_safety_student_native_devices') AS devices")
+        if not cur.fetchone()["devices"]:return []
+        cur.execute("""SELECT d.* FROM verifyd_safety_student_native_devices d
+            JOIN verifyd_safety_student_device_sessions s ON s.session_hash=d.session_hash
+                AND s.school_id=d.school_id AND s.student_id=d.identity_id
+            WHERE d.identity_id=%s AND d.school_id=%s AND s.revoked_at IS NULL AND s.expires_at>NOW()
+            ORDER BY d.installation LIMIT 8""",(identity_id,school_id))
+        return [dict(d) for d in cur.fetchall()]
+
+def _current_device(device,identity_id,student_school_id=None):
+    # A shared device may have switched accounts since the initial lookup.
+    # Revalidate restricted session/consent and ownership immediately before push.
+    try:
+        if "session_hash" in device:
+            if not student_school_id or not student_enabled(student_school_id):return False
+            from trust_voice_school_student_device import _session_by_digest
+            ctx=_session_by_digest(device["session_hash"])
+            if ctx["school_id"]!=student_school_id or ctx["student_id"]!=identity_id:return False
+            sql="""SELECT 1 FROM verifyd_safety_student_native_devices WHERE installation=%s
+                AND transport=%s AND ciphertext=%s AND identity_id=%s AND school_id=%s AND session_hash=%s"""
+            args=(device["installation"],device["transport"],device["ciphertext"],identity_id,student_school_id,device["session_hash"])
+        else:
+            sql="""SELECT 1 FROM verifyd_safety_native_devices d JOIN verifyd_voice_sessions s USING(session_id,identity_id)
+                WHERE d.installation=%s AND d.transport=%s AND d.ciphertext=%s AND d.identity_id=%s AND s.revoked_at IS NULL"""
+            args=(device["installation"],device["transport"],device["ciphertext"],identity_id)
+        with get_db() as conn:
+            cur=conn.cursor();cur.execute(sql,args);return bool(cur.fetchone())
+    except Exception:
+        return False
 
 def has_active_registration(identity_id):
     """A native-only recipient must not be skipped by the web push outbox.
@@ -94,7 +199,7 @@ def has_active_registration(identity_id):
         return False
 
 
-def deliver(identity_id, category, tag, ttl, *, apns_only=False):
+def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_id=None):
     if not enabled():
         return 0, 0
     accepted = attempted = 0
@@ -111,11 +216,18 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False):
                 JOIN verifyd_voice_sessions s USING (session_id,identity_id)
                 WHERE d.identity_id=%s AND s.revoked_at IS NULL LIMIT 8""", (identity_id,))
             devices = [d for d in cur.fetchall() if not apns_only or d["transport"].startswith("apns-")]
+        if student_school_id and category in {"urgent","all_clear"}:
+            try:
+                devices.extend(d for d in _student_devices(identity_id,student_school_id)
+                               if not apns_only or d["transport"].startswith("apns-"))
+            except Exception:
+                log.warning("Supervised native alert lookup unavailable")
         ttl = max(0, min(int(ttl), 86400))
         expires = int(time.time()) + ttl
         apns, android = native_payloads(category, tag, ttl, expires)
         with httpx.Client(http2=True, timeout=3) as client:
             for device in devices:
+                if not _current_device(device,identity_id,student_school_id):continue
                 attempted += 1
                 try:
                     token = _token_cipher().decrypt(device["ciphertext"].encode()).decode()
@@ -134,14 +246,16 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False):
                         invalid = response.status_code == 410
                     accepted += int(response.is_success)
                     if invalid:
+                        table="verifyd_safety_student_native_devices" if "session_hash" in device else "verifyd_safety_native_devices"
                         with get_db() as conn:
-                            conn.cursor().execute("""DELETE FROM verifyd_safety_native_devices WHERE installation=%s
-                                AND transport=%s AND ciphertext=%s""",
-                                (device["installation"], device["transport"], device["ciphertext"]))
+                            conn.cursor().execute("DELETE FROM "+table+" WHERE installation=%s AND transport=%s AND ciphertext=%s",
+                                (device["installation"],device["transport"],device["ciphertext"]))
                 except Exception as exc:
                     log.warning("Safety native delivery failed (%s)", type(exc).__name__)
     except Exception as exc:
         log.warning("Safety native dispatch unavailable (%s)", type(exc).__name__)
+    if attempted:
+        log.info("Safety native provider summary category=%s attempted=%d accepted=%d",category,attempted,accepted)
     return attempted, accepted
 
 

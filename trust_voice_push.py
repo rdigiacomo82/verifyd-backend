@@ -415,7 +415,8 @@ def notify_identity_push(
     attempted_native = sent_native = 0
     if category:
         from trust_voice_safety_native_push import deliver
-        attempted_native, sent_native = deliver(identity_id, category, tag, ttl)
+        attempted_native, sent_native = deliver(identity_id, category, tag, ttl,
+            **({"student_school_id":student_school_id} if student_school_id and notification_type=="school_safety_principal_alert" else {}))
     web_available = _enabled() and _configured()
     subscriptions = _active_subscriptions(str(identity_id or "")) if web_available else []
     if web_available and student_school_id and notification_type == "school_safety_principal_alert":

@@ -88,3 +88,35 @@ class IsolatedSafetyRouting(unittest.TestCase):
             con.cursor().execute("UPDATE verifyd_safety_training_reports SET closed_at=now()")
         self.assertEqual(chat._dispatch("report","reply:synthetic")["push_provider_accepted"],0)
         self.provider.post.assert_not_called()
+
+    def test_supervised_native_scope_and_revocation(self):
+        import datetime
+        school="synthetic-school"
+        with self.db() as con:
+            cur=con.cursor()
+            cur.execute("""CREATE TABLE verifyd_safety_student_device_sessions(
+                session_hash TEXT PRIMARY KEY,school_id TEXT,student_id TEXT,revoked_at TIMESTAMPTZ,expires_at TIMESTAMPTZ);
+                INSERT INTO verifyd_safety_student_device_sessions VALUES('hash', 'synthetic-school','student',NULL,NOW()+INTERVAL '1 hour');""")
+            cur.execute("""INSERT INTO verifyd_safety_student_native_devices VALUES(%s,'fcm','student','synthetic-school','hash','digest','cipher')""",(str(uuid4()),))
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED":"true",
+                                    "VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_SCHOOL_IDS":school}):
+            with patch("trust_voice_school_student_device._session_by_digest",return_value={"school_id":school,"student_id":"student"}):
+                self.assertEqual(native.deliver("student","urgent","synthetic",30),(0,0))
+                self.assertEqual(native.deliver("student","urgent","synthetic",30,student_school_id="wrong-school"),(0,0))
+                self.assertEqual(native.deliver("student","message","synthetic",30,student_school_id=school),(0,0))
+                self.assertEqual(native.deliver("student","urgent","synthetic",30,student_school_id=school),(1,1))
+                self.assertEqual(self.provider.post.call_count,1)
+                with self.db() as con:
+                    con.cursor().execute("UPDATE verifyd_safety_student_device_sessions SET revoked_at=NOW()")
+                self.assertEqual(native.deliver("student","urgent","synthetic",30,student_school_id=school),(0,0))
+                self.assertEqual(self.provider.post.call_count,1)
+
+    def test_supervised_native_revoked_at_preflight(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED":"true",
+                                   "VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_SCHOOL_IDS":"synthetic-school"}):
+            with patch("trust_voice_school_student_device._session_by_digest",side_effect=HTTPException(401)):
+                self.assertFalse(native._current_device({"session_hash":"synthetic"},"student","synthetic-school"))
+
+    def test_supervised_native_feature_off(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED":"false"}):
+            self.assertEqual(native._student_devices("student","synthetic-school"),[])
