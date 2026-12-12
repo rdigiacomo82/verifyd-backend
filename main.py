@@ -520,6 +520,8 @@ app.include_router(school_guardian_contacts_router)
 app.include_router(school_incident_chat_router)
 app.include_router(school_principal_alerts_router)
 app.include_router(school_broadcasts_router)
+from trust_voice_school_command_readiness import router as school_command_readiness_router
+app.include_router(school_command_readiness_router)
 app.include_router(school_district_dashboard_router)
 app.include_router(school_district_registration_router)
 app.include_router(school_district_invitations_router)
