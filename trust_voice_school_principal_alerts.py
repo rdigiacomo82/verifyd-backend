@@ -19,6 +19,7 @@ from trust_voice_school_safety_training import (
 from trust_voice_school_safety_registration import _application_schema
 from trust_voice_school_incident_chat import _live_allowed_in_cursor
 from trust_voice_push import notify_identity_push
+from safety_attention_policy import attention_schools, attention_enabled
 
 router = APIRouter(prefix="/trust-voice/school-safety", tags=["Principal operational alerts"])
 log = logging.getLogger("verifyd.safety.principal_alerts")
@@ -137,6 +138,7 @@ def _schema():
                 accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 revoked_at TIMESTAMPTZ
             )""")
+            cur.execute("ALTER TABLE verifyd_safety_principal_alerts ADD COLUMN IF NOT EXISTS attention_repeat BOOLEAN NOT NULL DEFAULT FALSE")
             cur.execute("CREATE INDEX IF NOT EXISTS principal_alert_school_idx ON verifyd_safety_principal_alerts(school_id,created_at DESC)")
             cur.execute("CREATE INDEX IF NOT EXISTS principal_alert_recipient_idx ON verifyd_safety_principal_alert_recipients(recipient_id,alert_id)")
         _ready = True
@@ -294,8 +296,8 @@ def create_alert(school_id: str, payload: AlertInput, background_tasks: Backgrou
         if not recipients:
             _fail(409,"no_approved_school_alert_recipients")
         aid = "sspa_"+uuid.uuid4().hex
-        cur.execute("""INSERT INTO verifyd_safety_principal_alerts(alert_id,school_id,sender_id,client_id,category,instructions)
-            VALUES(%s,%s,%s,%s,%s,%s)""",(aid,school_id,actor_id,client_id,payload.category,instructions))
+        cur.execute("""INSERT INTO verifyd_safety_principal_alerts(alert_id,school_id,sender_id,client_id,category,instructions,attention_repeat)
+            VALUES(%s,%s,%s,%s,%s,%s,%s)""",(aid,school_id,actor_id,client_id,payload.category,instructions,attention_enabled(school_id,payload.category)))
         for rid in sorted(set(recipients)):
             cur.execute("""INSERT INTO verifyd_safety_principal_alert_recipients(alert_id,recipient_id)
                 VALUES(%s,%s)""",(aid,rid))
@@ -347,7 +349,8 @@ def close_alert(school_id:str,alert_id:str,payload:CloseInput,authorization:Opti
 def dispatch_principal_pending_once(alert_id=None,limit=12):
     """Best-effort worker. Each attempt is claimed in a committed transaction.
 
-    At most four attempts per recipient, spaced 75s apart, within ten minutes.
+    Legacy delivery: four attempts at least 75s apart. Explicit pilot alerts:
+    up to eight attempts in six minutes, including after provider acceptance.
     A successful provider response is not proof of device display or human receipt.
     No replay of expired/closed alerts and no retry after actual acknowledgment.
     """
@@ -358,14 +361,24 @@ def dispatch_principal_pending_once(alert_id=None,limit=12):
     for _ in range(max(1,min(int(limit),20))):
         with get_db() as conn:
             cur=conn.cursor()
-            cur.execute("""SELECT a.alert_id,a.school_id,a.sender_id,r.recipient_id
+            cur.execute("""SELECT a.alert_id,a.school_id,a.sender_id,r.recipient_id,a.category,r.attempts,
+                    (a.attention_repeat AND a.school_id=ANY(cfg.schools)) AS enhanced
                 FROM verifyd_safety_principal_alert_recipients r
                 JOIN verifyd_safety_principal_alerts a ON a.alert_id=r.alert_id
+                CROSS JOIN (SELECT %s::text[] AS schools) cfg
                 WHERE a.closed_at IS NULL AND a.created_at>NOW()-INTERVAL '10 minutes'
-                AND r.provider_accepted_at IS NULL AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL
-                AND r.attempts<4 AND (r.attempted_at IS NULL OR r.attempted_at<NOW()-INTERVAL '75 seconds')
+                AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL
+                AND CASE WHEN a.attention_repeat AND a.school_id=ANY(cfg.schools) THEN
+                    a.category IN ('lockdown','fire','shelter','medical','other')
+                    AND a.created_at>NOW()-INTERVAL '6 minutes' AND r.attempts<8
+                    AND (r.attempted_at IS NULL OR r.attempted_at<=NOW()-CASE
+                        WHEN r.attempts<=2 THEN INTERVAL '15 seconds'
+                        WHEN r.attempts=3 THEN INTERVAL '30 seconds' ELSE INTERVAL '60 seconds' END)
+                    ELSE r.provider_accepted_at IS NULL AND r.attempts<4
+                        AND (r.attempted_at IS NULL OR r.attempted_at<NOW()-INTERVAL '75 seconds')
+                END
                 AND (%s::text IS NULL OR a.alert_id=%s)
-                ORDER BY a.created_at DESC,r.recipient_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED""",(alert_id,alert_id))
+                ORDER BY (r.attempts<>0),a.created_at DESC,r.recipient_id LIMIT 1 FOR UPDATE OF r SKIP LOCKED""",(attention_schools(),alert_id,alert_id))
             row=cur.fetchone()
             if not row:
                 break
@@ -383,6 +396,11 @@ def dispatch_principal_pending_once(alert_id=None,limit=12):
                     AND a.created_at>NOW()-INTERVAL '10 minutes' AND r.revoked_at IS NULL AND r.acknowledged_at IS NULL""",(job["alert_id"],job["recipient_id"]))
                 if not cur.fetchone() or not _gate(cur,job["school_id"]):
                     continue
+                if job.get("enhanced"):
+                    if not attention_enabled(job["school_id"],job["category"]):continue
+                    cur.execute("""SELECT 1 FROM verifyd_safety_principal_alerts WHERE alert_id=%s
+                        AND attention_repeat AND closed_at IS NULL AND created_at>NOW()-INTERVAL '6 minutes'""",(job["alert_id"],))
+                    if not cur.fetchone():continue
                 try:
                     _sender(cur,job["school_id"],str(job["sender_id"]))
                     _school_response_authorized(cur,job["school_id"],str(job["recipient_id"]))
@@ -393,7 +411,8 @@ def dispatch_principal_pending_once(alert_id=None,limit=12):
             result=notify_identity_push(str(job["recipient_id"]),notification_type="school_safety_principal_alert",
                 title="VeriFYD Safety — school emergency alert",
                 body="An authorized school emergency alert requires your attention. Open VeriFYD Safety and acknowledge.",
-                url="/Safety",tag="verifyd-principal-"+job["alert_id"],ttl=120)
+                url="/Safety",tag="verifyd-principal-"+job["alert_id"],
+                ttl=30 if job.get("enhanced") and job.get("attempts",0)>0 else 120)
             if int(result.get("sent") or 0)>0:
                 with get_db() as conn:
                     conn.cursor().execute("""UPDATE verifyd_safety_principal_alert_recipients SET provider_accepted_at=COALESCE(provider_accepted_at,NOW())
