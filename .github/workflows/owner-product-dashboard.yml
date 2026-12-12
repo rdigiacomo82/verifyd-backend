@@ -1,0 +1,17 @@
+name: Owner product dashboard policy
+on:
+  pull_request:
+    paths:
+      - 'trust_voice_admin.py'
+      - 'test_owner_product_overview_isolated.py'
+      - '.github/workflows/owner-product-dashboard.yml'
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'fastapi==0.165.1'
+      - run: python -m unittest -v test_owner_product_overview_isolated

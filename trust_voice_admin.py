@@ -101,3 +101,47 @@ def trust_voice_admin_overview(
             "activity_progress": "Device-local activities are not reported here.",
         },
     }
+
+
+# Fixed aggregate queries only. Missing schemas are reported as unavailable,
+# never as zero. No school, student, clinical or communication content is read.
+_PRODUCT_COUNTS = {
+    "handle_allocations": "verifyd_universal_handle_registry",
+    "handle_certificates": "verifyd_handle_certificates",
+    "docs_session_records": "verifyd_docs_sessions",
+    "docs_bulk_access_records": "verifyd_docs_bulk_access",
+    "circle_identity_records": "verifyd_identities",
+    "circle_message_records": "verifyd_voice_messages",
+    "circle_call_records": "verifyd_voice_calls",
+    "group_video_session_records": "verifyd_voice_group_video_sessions",
+    "circle_mail_message_records": "verifyd_circle_email_messages",
+    "trust_message_records": "trust_messages",
+}
+
+
+@router.get("/admin/product-overview")
+def product_overview(
+    response: Response,
+    x_verifyd_admin_key: str = Header(default="", alias="X-VeriFYD-Admin-Key"),
+):
+    """Aggregate record counts, not unique app users or operational health."""
+    _require_admin(x_verifyd_admin_key)
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    counts = {}
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SET LOCAL statement_timeout = '3s'")
+        for key, table in _PRODUCT_COUNTS.items():
+            cur.execute("SELECT to_regclass(%s) AS relation", ("public." + table,))
+            if not cur.fetchone()["relation"]:
+                counts[key] = None
+                continue
+            # table is a fixed module-level constant, never request input.
+            cur.execute("SELECT COUNT(*) AS n FROM public." + table)
+            counts[key] = int(cur.fetchone()["n"])
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "counts": counts,
+        "notes": "Record counts, not unique users, live availability, successful delivery, or app-store installs. School owner reporting and sensitive products remain separately authorized.",
+    }
