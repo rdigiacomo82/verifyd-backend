@@ -171,6 +171,18 @@ class Contract(unittest.TestCase):
         with patch.object(m,'_gate',return_value=False),patch.object(m,'notify_identity_push') as push:
             result=m.dispatch_principal_pending_once(limit=1);push.assert_not_called()
         self.assertEqual(result['provider_accepted'],0)
+    def test_enhanced_worker_repeats_provider_accepted_and_uses_short_ttl(self):
+        os.environ.update({'VERIFYD_SAFETY_PRINCIPAL_ALERTS_ENABLED':'true',
+                           'VERIFYD_SAFETY_PERSISTENT_ALERTS_ENABLED':'true',
+                           'VERIFYD_SAFETY_PERSISTENT_ALERT_SCHOOL_IDS':'school-a'})
+        self.cur.fetchone.side_effect=[{'alert_id':'a','school_id':'school-a','sender_id':'p','recipient_id':'b','category':'fire','attempts':1,'enhanced':True},{'ok':1},{'ok':1}]
+        with patch.object(m,'_gate',return_value=True),patch.object(m,'notify_identity_push',return_value={'sent':1}) as push:
+            self.assertEqual(m.dispatch_principal_pending_once(limit=1)['provider_accepted'],1)
+            self.assertEqual(push.call_args.kwargs['ttl'],30)
+        self.assertIn('r.attempts<8',self.sql())
+        self.assertIn("INTERVAL '6 minutes'",self.sql())
+        self.assertNotIn('SET acknowledged_at',self.sql())
+
     def test_worker_provider_acceptance_is_not_ack(self):
         os.environ['VERIFYD_SAFETY_PRINCIPAL_ALERTS_ENABLED']='true'
         self.cur.fetchone.side_effect=[{'alert_id':'a','school_id':'school-a','sender_id':'p','recipient_id':'b'},{'ok':1}]

@@ -14,6 +14,7 @@ from trust_voice_school_safety_training import _actor, _audit
 from trust_voice_school_safety_consents import _school_accepted, POLICY_VERSION
 from trust_voice_school_principal_alerts import _schema as _staff_schema, _auto_ready, _readiness
 from trust_voice_push import notify_identity_push
+from safety_attention_policy import attention_schools, attention_enabled
 
 router=APIRouter(prefix="/trust-voice/school-safety",tags=["School operational broadcasts"])
 _ready=False
@@ -87,6 +88,7 @@ def schema():
                 grade_label TEXT NOT NULL DEFAULT '', class_label TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY(school_id,student_id))""")
             cur.execute("""ALTER TABLE verifyd_safety_broadcasts
+                ADD COLUMN IF NOT EXISTS attention_repeat BOOLEAN NOT NULL DEFAULT FALSE,
                 ADD COLUMN IF NOT EXISTS district_origin_id TEXT,
                 ADD COLUMN IF NOT EXISTS district_closure_reason TEXT,
                 ADD COLUMN IF NOT EXISTS grade_label TEXT,
@@ -361,7 +363,7 @@ def read_for(school_id,aid):
             a.sender_id=%s AS my_alert, CASE WHEN a.sender_id=%s THEN a.client_id ELSE NULL END AS client_id,
             i.handle AS sender_handle,r.acknowledged_at AS my_acknowledged_at,
             (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL AND r.role_kind=%s) AS assigned_to_me,
-            a.created_at<=NOW()-INTERVAL '5 minutes' AS five_minutes_elapsed
+            a.attention_repeat,a.created_at<=NOW()-INTERVAL '5 minutes' AS five_minutes_elapsed
             FROM verifyd_safety_broadcasts a JOIN verifyd_identities i ON i.id=a.sender_id
             LEFT JOIN verifyd_safety_broadcast_recipients r ON r.alert_id=a.alert_id AND r.recipient_id=%s
             WHERE a.school_id=%s AND (%s IN ('admin','response') OR a.sender_id=%s OR
@@ -375,13 +377,13 @@ def read_for(school_id,aid):
                 cur.execute("""SELECT role_kind,count(*) AS recipients,
                     count(provider_accepted_at) AS provider_accepted,count(acknowledged_at) AS acknowledged,
                     count(*) FILTER(WHERE attempts>0 OR backup_claimed_at IS NOT NULL) AS attempted,
-                    count(*) FILTER(WHERE provider_accepted_at IS NULL AND acknowledged_at IS NULL AND revoked_at IS NULL AND attempts>=4) AS retry_limit_reached,
+                    count(*) FILTER(WHERE provider_accepted_at IS NULL AND acknowledged_at IS NULL AND revoked_at IS NULL AND attempts>=CASE WHEN %s THEN 8 ELSE 4 END) AS retry_limit_reached,
                     count(revoked_at) AS revoked,
                     count(backup_queued_at) AS backup_queued,
                     count(backup_claimed_at) AS backup_attempted,
                     count(backup_provider_accepted_at) AS backup_provider_accepted,
                     count(*) FILTER(WHERE acknowledged_at IS NULL AND revoked_at IS NULL) AS outstanding
-                    FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s GROUP BY role_kind""",(a["alert_id"],))
+                    FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s GROUP BY role_kind""",(bool(a["attention_repeat"] and school_id in attention_schools()),a["alert_id"]))
                 a["counts"]=[dict(x) for x in cur.fetchall()]
                 a["staff_response_warning"]=bool(not a["closed_at"] and a["five_minutes_elapsed"] and any(
                     x["role_kind"] in ("admin","response","staff") and x["outstanding"] for x in a["counts"]))
@@ -390,6 +392,8 @@ def read_for(school_id,aid):
                     JOIN verifyd_safety_broadcast_recipients r ON r.alert_id=q.alert_id AND r.recipient_id=q.recipient_id
                     WHERE q.alert_id=%s AND r.revoked_at IS NULL ORDER BY q.created_at DESC LIMIT 100""",(a["alert_id"],))
                 a["replies"]=[dict(x) for x in cur.fetchall()]
+                a["attention_reminders_enabled"]=bool(a["attention_repeat"] and school_id in attention_schools())
+            a.pop("attention_repeat",None)
         groups=classrooms(cur,school_id) if kind in COMMAND_ROLES and extensions_enabled() else []
         backup=backup_settings(cur,school_id) if kind in SENDER_ROLES and extensions_enabled() else None
         counts={};role_counts={}
@@ -441,8 +445,8 @@ def send(school_id:str,payload:Send,background_tasks:BackgroundTasks,authorizati
             fail(409,"broadcast_entire_school_missing_eligible_student_or_guardian_choose_scope")
         if len(recipients)>5000:fail(409,"broadcast_capacity_exceeded")
         alert="ssbc_"+uuid.uuid4().hex
-        cur.execute("""INSERT INTO verifyd_safety_broadcasts(alert_id,school_id,sender_id,client_id,audience,category,instructions,grade_label,class_label)
-            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(alert,school_id,aid,str(payload.client_id),payload.audience,payload.category,instructions,grade,label))
+        cur.execute("""INSERT INTO verifyd_safety_broadcasts(alert_id,school_id,sender_id,client_id,audience,category,instructions,grade_label,class_label,attention_repeat)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(alert,school_id,aid,str(payload.client_id),payload.audience,payload.category,instructions,grade,label,attention_enabled(school_id,payload.category)))
         cur.execute("""INSERT INTO verifyd_safety_broadcast_recipients(alert_id,recipient_id,role_kind)
             SELECT %s,q.identity_id,q.kind FROM unnest(%s::text[],%s::text[]) AS q(identity_id,kind)""",
             (alert,[x["identity_id"] for x in recipients],[x["kind"] for x in recipients]))
@@ -638,6 +642,11 @@ def _deliver(job):
                 AND a.created_at>NOW()-INTERVAL '10 minutes' AND (%s OR r.acknowledged_at IS NULL) AND r.revoked_at IS NULL""",
                 (job["alert_id"],job["recipient_id"],bool(job.get("backup"))))
             if not cur.fetchone():return 0
+            if job.get("enhanced"):
+                if not attention_enabled(job["school_id"],job["category"]):return 0
+                cur.execute("""SELECT 1 FROM verifyd_safety_broadcasts WHERE alert_id=%s
+                    AND attention_repeat AND closed_at IS NULL AND created_at>NOW()-INTERVAL '6 minutes'""",(job["alert_id"],))
+                if not cur.fetchone():return 0
             if job.get("backup"):
                 if not extensions_enabled():return 0
                 cur.execute("""SELECT 1 FROM """+BROADCAST_POLICY_SQL+""" p
@@ -659,7 +668,8 @@ def _deliver(job):
                 "Designated backup response requested. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
                 "Open VeriFYD Safety for school emergency instructions and acknowledge."),
             url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
-            data={"safety_notice":"all_clear" if job["category"]=="all_clear" else "backup" if job.get("backup") else "broadcast"},ttl=120)
+            data={"safety_notice":"all_clear" if job["category"]=="all_clear" else "backup" if job.get("backup") else "broadcast"},
+            ttl=30 if job.get("enhanced") and job.get("attempts",0)>1 else 120)
         if int(result.get("sent") or 0)>0:
             with get_db() as conn:
                 conn.cursor().execute("""UPDATE verifyd_safety_broadcast_recipients
@@ -725,22 +735,37 @@ def dispatch_pending(alert_id=None,limit=100):
                 AND a.alert_id=r.alert_id RETURNING r.alert_id,r.recipient_id,r.role_kind,a.school_id,a.sender_id,a.audience,
                 a.category,a.grade_label,a.class_label,a.parent_alert_id,a.district_origin_id,TRUE AS backup""",(alert_id,alert_id))
             backups=[dict(x) for x in cur.fetchall()]
-        # First delivery prioritized. Unacknowledged staff get bounded repeat
-        # attempts at about 60,120,300 seconds (worker scheduling dependent).
+        # First delivery prioritized. Legacy retry behavior remains unchanged.
+        # Newly authorized pilot alerts may repeat for every assigned role,
+        # including supervised students and guardians, even after provider acceptance.
         cur.execute("""WITH picked AS (
-            SELECT r.alert_id,r.recipient_id FROM verifyd_safety_broadcast_recipients r
+            SELECT r.alert_id,r.recipient_id,
+                (a.attention_repeat AND a.school_id=ANY(cfg.schools)
+                 AND a.category IN ('lockdown','fire','shelter','medical','other')
+                 AND a.district_origin_id IS NULL) AS enhanced
+            FROM verifyd_safety_broadcast_recipients r
             JOIN verifyd_safety_broadcasts a ON a.alert_id=r.alert_id
+            CROSS JOIN (SELECT %s::text[] AS schools) cfg
             WHERE a.closed_at IS NULL AND a.created_at>NOW()-INTERVAL '10 minutes'
-              AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL AND r.attempts<4
-              AND r.next_attempt_at<=NOW() AND (r.provider_accepted_at IS NULL OR (r.role_kind IN ('admin','response','staff') AND a.category<>'all_clear'))
+              AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL
+              AND r.next_attempt_at<=NOW()
+              AND CASE WHEN a.attention_repeat AND a.school_id=ANY(cfg.schools) THEN
+                  a.category IN ('lockdown','fire','shelter','medical','other')
+                  AND a.district_origin_id IS NULL AND r.attempts<8 AND a.created_at>NOW()-INTERVAL '6 minutes'
+                ELSE r.attempts<4 AND (r.provider_accepted_at IS NULL OR
+                  (NOT a.attention_repeat AND r.role_kind IN ('admin','response','staff') AND a.category<>'all_clear'))
+              END
               AND (%s::text IS NULL OR a.alert_id=%s)
             ORDER BY (r.attempts<>0),r.next_attempt_at LIMIT %s FOR UPDATE OF r SKIP LOCKED
         ) UPDATE verifyd_safety_broadcast_recipients r SET attempts=r.attempts+1,
-            next_attempt_at=NOW()+CASE WHEN r.attempts=2 THEN INTERVAL '180 seconds' ELSE INTERVAL '60 seconds' END
+            next_attempt_at=NOW()+CASE WHEN p.enhanced THEN
+                CASE WHEN r.attempts<2 THEN INTERVAL '15 seconds'
+                     WHEN r.attempts=2 THEN INTERVAL '30 seconds' ELSE INTERVAL '60 seconds' END
+                WHEN r.attempts=2 THEN INTERVAL '180 seconds' ELSE INTERVAL '60 seconds' END
             FROM picked p,verifyd_safety_broadcasts a WHERE r.alert_id=p.alert_id AND r.recipient_id=p.recipient_id
               AND a.alert_id=r.alert_id RETURNING r.alert_id,r.recipient_id,r.role_kind,a.school_id,a.sender_id,a.audience,
-            a.category,a.grade_label,a.class_label,a.parent_alert_id,a.district_origin_id""",
-            (alert_id,alert_id,max(1,min(100,int(limit)))))
+            a.category,a.grade_label,a.class_label,a.parent_alert_id,a.district_origin_id,p.enhanced,r.attempts""",
+            (attention_schools(),alert_id,alert_id,max(1,min(100,int(limit)))))
         jobs=backups+[dict(x) for x in cur.fetchall()]
     with ThreadPoolExecutor(max_workers=8) as pool:
         delivered=sum(pool.map(_deliver,jobs))

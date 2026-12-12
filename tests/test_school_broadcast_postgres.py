@@ -126,6 +126,62 @@ class Integration(unittest.TestCase):
         m.notify_identity_push.reset_mock()
         self.assertEqual(m.dispatch_pending(alert)['provider_accepted'],0)
         m.notify_identity_push.assert_not_called()
+    def test_persistent_attention_all_authorized_roles_bounded_and_acknowledgment(self):
+        self.authorise()
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_PERSISTENT_ALERTS_ENABLED":"true",
+                                    "VERIFYD_SAFETY_PERSISTENT_ALERT_SCHOOL_IDS":"a"}):
+            alert=self.send('p','everyone')['alert_id']
+            targets={x['recipient_id'] for x in self.rows("SELECT recipient_id FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s",(alert,))}
+            self.assertIn('s',targets);self.assertIn('g',targets)
+            self.assertEqual(m.dispatch_pending(alert)['provider_accepted'],len(targets))
+            self.assertTrue(self.rows("SELECT attention_repeat FROM verifyd_safety_broadcasts WHERE alert_id=%s",(alert,))[0]['attention_repeat'])
+            self.assertEqual(m.dispatch_pending(alert)['jobs'],0)
+            m.ack_for('a','s',alert);targets.remove('s')
+            for _ in range(7):
+                self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE alert_id=%s",(alert,))
+                m.notify_identity_push.reset_mock()
+                self.assertEqual(m.dispatch_pending(alert)['provider_accepted'],len(targets))
+                self.assertEqual({c.args[0] for c in m.notify_identity_push.call_args_list},targets)
+                self.assertTrue(all(c.kwargs['ttl']==30 for c in m.notify_identity_push.call_args_list))
+            self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE alert_id=%s",(alert,))
+            self.assertEqual(m.dispatch_pending(alert)['jobs'],0)
+            self.assertEqual({x['attempts'] for x in self.rows("SELECT attempts FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s AND recipient_id<>'s'",(alert,))},{8})
+
+    def test_persistent_attention_no_retroactive_activation_and_stop(self):
+        self.authorise()
+        old=self.send('p','everyone')['alert_id'];m.dispatch_pending(old)
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_PERSISTENT_ALERTS_ENABLED":"true",
+                                    "VERIFYD_SAFETY_PERSISTENT_ALERT_SCHOOL_IDS":"a"}):
+            self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE alert_id=%s",(old,))
+            m.notify_identity_push.reset_mock();m.dispatch_pending(old)
+            self.assertNotIn('g',{c.args[0] for c in m.notify_identity_push.call_args_list})
+            for stop in ('close','expire','disable','all_clear'):
+                alert=self.send('p','everyone')['alert_id'];m.dispatch_pending(alert)
+                self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE alert_id=%s",(alert,))
+                if stop=='close':
+                    m.close('a',alert,m.Confirm(confirmed=True),'p')
+                elif stop=='expire':
+                    self.rows("UPDATE verifyd_safety_broadcasts SET created_at=NOW()-INTERVAL '7 minutes' WHERE alert_id=%s",(alert,))
+                elif stop=='all_clear':
+                    with patch.dict(os.environ,{"VERIFYD_SAFETY_BROADCAST_EXTENSIONS_ENABLED":"true"}):
+                        clear=m.all_clear('a',alert,m.AllClear(client_id=uuid.uuid4(),hold_confirmed=True),BackgroundTasks(),'p')['alert_id']
+                        self.assertFalse(self.rows("SELECT attention_repeat FROM verifyd_safety_broadcasts WHERE alert_id=%s",(clear,))[0]['attention_repeat'])
+                        m.dispatch_pending(clear)
+                        self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE alert_id=%s",(clear,))
+                        self.assertEqual(m.dispatch_pending(clear)['jobs'],0)
+                m.notify_identity_push.reset_mock()
+                with patch.dict(os.environ,{"VERIFYD_SAFETY_PERSISTENT_ALERTS_ENABLED":"false"} if stop=='disable' else {}):
+                    self.assertEqual(m.dispatch_pending(alert)['jobs'],0)
+                m.notify_identity_push.assert_not_called()
+
+    def test_attention_policy_explicit_school_and_emergency_category(self):
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_PERSISTENT_ALERTS_ENABLED":"true",
+                                    "VERIFYD_SAFETY_PERSISTENT_ALERT_SCHOOL_IDS":"a,*"}):
+            self.assertTrue(m.attention_enabled('a','fire'))
+            self.assertFalse(m.attention_enabled('b','fire'))
+            self.assertFalse(m.attention_enabled('a','all_clear'))
+            self.assertFalse(m.attention_enabled('a','assembly'))
+
     def test_bulk_1000_recipient_snapshot(self):
         self.authorise()
         with self.db() as conn:
