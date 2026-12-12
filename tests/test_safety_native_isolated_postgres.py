@@ -120,3 +120,30 @@ class IsolatedSafetyRouting(unittest.TestCase):
     def test_supervised_native_feature_off(self):
         with patch.dict(os.environ,{"VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED":"false"}):
             self.assertEqual(native._student_devices("student","synthetic-school"),[])
+
+    def test_supervised_native_optout_allowed_after_feature_disabled(self):
+        installation=uuid4()
+        school="synthetic-school"
+        with self.db() as con:
+            cur=con.cursor()
+            cur.execute("""INSERT INTO verifyd_safety_student_native_devices VALUES
+                (%s,'fcm','student','synthetic-school','hash','digest','cipher'),
+                (%s,'apns-production','other-student','other-school','other-hash','other-digest','other-cipher')""",
+                (str(installation),str(installation)))
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED":"false",
+                                    "VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_SCHOOL_IDS":""}):
+            with patch("trust_voice_school_student_device._session",return_value={"school_id":school,"student_id":"student"}), \
+                 patch("trust_voice_school_student_device._digest",return_value="hash"):
+                with self.assertRaises(HTTPException) as error:
+                    native._student_context("synthetic-session")
+                self.assertEqual(error.exception.status_code,503)
+                self.assertEqual(native.unregister_student(installation,"synthetic-session"),{"registered":False})
+            with patch("trust_voice_school_student_device._session",side_effect=HTTPException(401)):
+                with self.assertRaises(HTTPException) as error:
+                    native.unregister_student(installation,"invalid-session")
+                self.assertEqual(error.exception.status_code,401)
+        with self.db() as con:
+            cur=con.cursor()
+            cur.execute("SELECT identity_id FROM verifyd_safety_student_native_devices WHERE installation=%s",(str(installation),))
+            self.assertEqual([r["identity_id"] for r in cur.fetchall()],["other-student"])
+        self.provider.post.assert_not_called()
