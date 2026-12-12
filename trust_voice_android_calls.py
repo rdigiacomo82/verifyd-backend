@@ -521,13 +521,15 @@ async def dispatch_invite(identity:dict,call:dict,is_current) -> bool:
         if not re.fullmatch(r'[a-z0-9][a-z0-9-]{5,62}',project):return False
         url=f'https://fcm.googleapis.com/v1/projects/{project}/messages:send'
         async with httpx.AsyncClient(timeout=2.0,follow_redirects=False) as client:
-            any_ok=False
-            for d in devices:
-                if not await is_current():
-                    break
+            async def send(d):
+                # Same preflight boundary as APNs: a sign-out, opt-out, or token
+                # rotation after the initial lookup cannot authorize a stale push.
+                current = await asyncio.to_thread(_devices_for_call, str(identity['id']), invite.call_type)
+                if d not in current or not await is_current():
+                    return False
                 time_left = invite.expires_at - time.time()
                 if time_left <= 0:
-                    break
+                    return False
                 remaining = min(30, int(time_left))
                 request={'message':{'token':d['fcm_token'],'data':fcm_data(invite),
                     'android':{'priority':'HIGH','ttl':f'{remaining}s',
@@ -535,8 +537,7 @@ async def dispatch_invite(identity:dict,call:dict,is_current) -> bool:
                 try:
                     r=await client.post(url,json=request,headers={'Authorization':f'Bearer {bearer}'})
                     if r.status_code == 200:
-                        any_ok = True
-                        continue
+                        return True
                     error_code = _fcm_error_code(r)
                     log.warning('Android FCM refused incoming invite, status=%d code=%s', r.status_code, error_code)
                     if r.status_code == 404 and error_code == 'UNREGISTERED':
@@ -546,9 +547,11 @@ async def dispatch_invite(identity:dict,call:dict,is_current) -> bool:
                             log.warning('Android FCM token invalidation failed')
                 except httpx.HTTPError:
                     log.warning('Android FCM request failed')
-            if any_ok:
-                log.info('Android FCM accepted incoming invite, call_id=%s', invite.call_id)
-            return any_ok
+                return False
+            results=await asyncio.wait_for(asyncio.gather(*(send(d) for d in devices), return_exceptions=True), timeout=5.0)
+            accepted=sum(r is True for r in results)
+            log.info('Android FCM incoming invite provider acceptance=%d/%d; device presentation unverified', accepted, len(devices))
+            return accepted > 0
     except Exception:
         log.warning('Android native push dispatch unavailable',exc_info=False)
         return False
