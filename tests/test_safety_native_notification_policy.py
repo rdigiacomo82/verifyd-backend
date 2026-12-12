@@ -28,7 +28,7 @@ class SafetyNotificationTests(unittest.TestCase):
             self.assertNotIn("private-incident-id", repr((apple, android)))
             self.assertEqual(android["priority"], "HIGH" if category == "urgent" else "NORMAL")
             self.assertEqual(apple["aps"]["interruption-level"], "time-sensitive" if category == "urgent" else "active")
-            self.assertEqual(apple["aps"]["sound"], "default")
+            self.assertEqual(apple["aps"]["sound"], {"urgent": "verifyd_emergency_v2.wav", "all_clear": "verifyd_all_clear.wav", "routine": "default"}[category])
 
     def test_message_is_ordinary_and_backward_compatible(self):
         apple, android = native_payloads("message", "private-reply-id", 120, 900)
@@ -37,3 +37,13 @@ class SafetyNotificationTests(unittest.TestCase):
         self.assertEqual(android["data"]["type"], "routine")
         self.assertEqual(android["data"]["notice"], "message")
         self.assertNotIn("private-reply-id", repr((apple, android)))
+
+    def test_ordinary_and_critical_notification_boundaries(self):
+        for category in ("routine", "message", "school_media"):
+            apple, android = native_payloads(category, "tag", 120, 900)
+            self.assertEqual(apple["aps"]["sound"], "default")
+            self.assertEqual(apple["aps"]["interruption-level"], "active")
+            self.assertEqual(android["priority"], "NORMAL")
+        apple, android = native_payloads("urgent", "tag", 120, 900, critical=True)
+        self.assertEqual(apple["aps"]["sound"], {"critical": 1, "name": "default", "volume": 1.0})
+        self.assertEqual(apple["aps"]["interruption-level"], "critical")
