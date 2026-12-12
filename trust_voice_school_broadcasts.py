@@ -667,9 +667,10 @@ def _deliver(job):
             body=("District drill. Open VeriFYD Safety for the exercise instructions and acknowledge." if district_test else "Open VeriFYD Safety for the authorized all-clear and acknowledge." if job["category"]=="all_clear" else
                 "Designated backup response requested. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
                 "Open VeriFYD Safety for school emergency instructions and acknowledge."),
-            url="/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
+            url="/Safety/student" if job["role_kind"]=="student" else "/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
             data={"safety_notice":"all_clear" if job["category"]=="all_clear" else "backup" if job.get("backup") else "broadcast"},
-            ttl=30 if job.get("enhanced") and job.get("attempts",0)>1 else 120)
+            ttl=30 if job.get("enhanced") and job.get("attempts",0)>1 else 120,
+            **({"student_school_id":job["school_id"]} if job["role_kind"]=="student" else {}))
         if int(result.get("sent") or 0)>0:
             with get_db() as conn:
                 conn.cursor().execute("""UPDATE verifyd_safety_broadcast_recipients
