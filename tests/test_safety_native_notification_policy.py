@@ -47,3 +47,15 @@ class SafetyNotificationTests(unittest.TestCase):
         apple, android = native_payloads("urgent", "tag", 120, 900, critical=True)
         self.assertEqual(apple["aps"]["sound"], {"critical": 1, "name": "default", "volume": 1.0})
         self.assertEqual(apple["aps"]["interruption-level"], "critical")
+
+    def test_district_drill_never_uses_emergency_sound_or_critical_level(self):
+        for detail in ("broadcast","all_clear","backup"):
+            category=notice_class("school_safety_principal_alert",{"district_drill":True,"safety_notice":detail})
+            self.assertEqual(category,"drill")
+            apple,android=native_payloads(category,"test",120,900,critical=True)
+            self.assertIn("DRILL",apple["aps"]["alert"]["title"])
+            self.assertEqual(apple["aps"]["interruption-level"],"active")
+            self.assertEqual(apple["aps"]["sound"],"default")
+            self.assertEqual(android["priority"],"NORMAL")
+            self.assertEqual(android["data"]["type"],"routine")
+            self.assertEqual(android["data"]["notice"],"drill")
