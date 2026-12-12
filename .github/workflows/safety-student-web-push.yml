@@ -1,0 +1,17 @@
+name: Safety restricted student web push contracts
+on:
+  pull_request:
+    paths: ['trust_voice_push.py','trust_voice_school_broadcasts.py','tests/test_safety_student_web_push.py','.github/workflows/safety-student-web-push.yml']
+jobs:
+  student-web-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install fastapi pydantic psycopg2-binary requests pywebpush cryptography python-multipart python-dotenv httpx pyjwt
+      - run: python -m py_compile trust_voice_push.py trust_voice_school_broadcasts.py
+      - run: python -m unittest discover -s tests -p test_safety_student_web_push.py -v

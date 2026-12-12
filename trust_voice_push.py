@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -17,6 +18,7 @@ import uuid
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
@@ -202,6 +204,7 @@ def ensure_push_schema() -> None:
             """
         )
 
+        cur.execute("ALTER TABLE verifyd_voice_push_subscriptions ADD COLUMN IF NOT EXISTS student_school_id TEXT, ADD COLUMN IF NOT EXISTS student_session_hash TEXT")
         cur.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_verifyd_voice_push_identity
@@ -261,6 +264,7 @@ def _active_subscriptions(identity_id: str) -> list[dict]:
             SELECT ps.*
             FROM verifyd_voice_push_subscriptions ps
             WHERE ps.identity_id = %s
+              AND ps.student_school_id IS NULL
               AND ps.disabled_at IS NULL
               AND (
                   ps.session_id IS NULL
@@ -403,6 +407,7 @@ def notify_identity_push(
     tag: str = "",
     data: Optional[dict[str, Any]] = None,
     ttl: int = 600,
+    student_school_id: Optional[str] = None,
 ) -> dict:
     """Best-effort push delivery; never raises into product paths."""
     from safety_notification_policy import notice_class
@@ -413,6 +418,11 @@ def notify_identity_push(
         attempted_native, sent_native = deliver(identity_id, category, tag, ttl)
     web_available = _enabled() and _configured()
     subscriptions = _active_subscriptions(str(identity_id or "")) if web_available else []
+    if web_available and student_school_id and notification_type == "school_safety_principal_alert":
+        try:
+            subscriptions += _student_subscriptions(str(identity_id), student_school_id)
+        except Exception:
+            log.warning("Supervised Safety Web Push lookup unavailable")
     if not subscriptions:
         return {"configured": bool(web_available or attempted_native), "attempted": attempted_native,
                 "sent": sent_native, "failed": attempted_native - sent_native}
@@ -450,6 +460,8 @@ def notify_identity_push(
     high_urgency = notification_type == "call_incoming" or category == "urgent"
 
     for subscription in subscriptions:
+        if subscription.get("student_school_id") and not _student_subscription_current(subscription, str(identity_id), student_school_id):
+            continue
         subscription_id = str(
             subscription.get("subscription_id") or ""
         )
@@ -1097,6 +1109,110 @@ def push_health():
     }
 
 
+
+def _student_push_enabled(school_id):
+    return (_env_bool("VERIFYD_SAFETY_STUDENT_WEB_PUSH_ENABLED")
+            and school_id in {s.strip() for s in os.getenv("VERIFYD_SAFETY_STUDENT_WEB_PUSH_SCHOOL_IDS","").split(",") if s.strip() and s.strip()!="*"})
+
+def _student_push_context(session):
+    from trust_voice_school_student_device import _session, _digest
+    ctx = _session(session)
+    if not _student_push_enabled(ctx["school_id"]) or not _enabled() or not _configured():
+        raise HTTPException(503, detail={"error":"student_web_push_unavailable"})
+    return ctx, _digest(session)
+
+def _student_endpoint(payload):
+    # Restricted accounts may only submit known browser push provider endpoints.
+    try:
+        endpoint = _validate_endpoint(payload.endpoint)
+        u = urlsplit(endpoint)
+        host = u.hostname or ""
+        allowed = (host in {"fcm.googleapis.com","updates.push.services.mozilla.com","web.push.apple.com"}
+                   or host.endswith(".push.services.mozilla.com")
+                   or host.endswith(".web.push.apple.com")
+                   or host.endswith(".notify.windows.com"))
+        if not allowed or u.username or u.password or u.port not in (None,443) or u.fragment or not u.path.startswith("/"):
+            raise ValueError()
+        def decode(s, n):
+            if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}",s):raise ValueError()
+            raw=base64.urlsafe_b64decode(s+"="*((-len(s))%4))
+            if len(raw)!=n:raise ValueError()
+            return raw
+        if decode(payload.keys.p256dh,65)[0]!=4:raise ValueError()
+        decode(payload.keys.auth,16)
+        return endpoint
+    except Exception:
+        raise HTTPException(422,detail={"error":"invalid_student_push_subscription"})
+
+def _student_subscription_current(row, identity_id, school_id):
+    if not _student_push_enabled(school_id):
+        return False
+    try:
+        from trust_voice_school_student_device import _session_by_digest
+        ctx=_session_by_digest(row["student_session_hash"])
+        if ctx["school_id"]!=school_id or ctx["student_id"]!=identity_id:
+            return False
+        # Re-read the endpoint ownership to reject a registration replaced on a shared device.
+        with get_db() as conn:
+            cur=conn.cursor()
+            cur.execute("""SELECT 1 FROM verifyd_voice_push_subscriptions WHERE subscription_id=%s
+                AND identity_id=%s AND student_school_id=%s AND student_session_hash=%s AND disabled_at IS NULL""",
+                (row["subscription_id"],identity_id,school_id,row["student_session_hash"]))
+            return bool(cur.fetchone())
+    except Exception:
+        return False
+
+def _student_subscriptions(identity_id,school_id):
+    if not _student_push_enabled(school_id):return []
+    ensure_push_schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT ps.* FROM verifyd_voice_push_subscriptions ps
+            JOIN verifyd_safety_student_device_sessions s ON s.session_hash=ps.student_session_hash
+                AND s.school_id=ps.student_school_id AND s.student_id=ps.identity_id
+            WHERE ps.identity_id=%s AND ps.student_school_id=%s AND ps.disabled_at IS NULL
+                AND s.revoked_at IS NULL AND s.expires_at>NOW()
+            ORDER BY ps.updated_at DESC LIMIT 8""",(identity_id,school_id))
+        return [dict(row) for row in cur.fetchall()]
+
+@router.get("/push/student-config")
+def student_push_config(response: Response, session: Optional[str]=Header(None,alias="X-VeriFYD-Safety-Session")):
+    _student_push_context(session)
+    response.headers["Cache-Control"]="no-store"
+    return {"ok":True,"configured":True,"public_key":_vapid_public_key()}
+
+@router.post("/push/student-subscriptions")
+def student_push_register(payload: PushSubscriptionPayload,request:Request,
+        session:Optional[str]=Header(None,alias="X-VeriFYD-Safety-Session")):
+    ctx,digest=_student_push_context(session)
+    endpoint=_student_endpoint(payload)
+    ensure_push_schema()
+    now=_now_iso()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("student-web-push:"+ctx["student_id"],))
+        cur.execute("""SELECT count(*) AS n FROM verifyd_voice_push_subscriptions ps
+            JOIN verifyd_safety_student_device_sessions s ON s.session_hash=ps.student_session_hash
+                AND s.school_id=ps.student_school_id AND s.student_id=ps.identity_id
+            WHERE ps.identity_id=%s AND ps.student_school_id=%s AND ps.disabled_at IS NULL
+                AND s.revoked_at IS NULL AND s.expires_at>NOW() AND ps.endpoint<>%s""",
+            (ctx["student_id"],ctx["school_id"],endpoint))
+        if cur.fetchone()["n"]>=8:raise HTTPException(409,detail={"error":"student_push_device_limit"})
+        # Replacing the endpoint changes its owner atomically. Never leave an adult
+        # subscription active for the same browser after restricted student enrollment.
+        cur.execute("""INSERT INTO verifyd_voice_push_subscriptions
+            (subscription_id,identity_id,session_id,endpoint,p256dh,auth_secret,user_agent,created_at,updated_at,
+             student_school_id,student_session_hash)
+            VALUES(%s,%s,NULL,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(endpoint) DO UPDATE SET subscription_id=EXCLUDED.subscription_id,
+            identity_id=EXCLUDED.identity_id,session_id=NULL,p256dh=EXCLUDED.p256dh,
+            auth_secret=EXCLUDED.auth_secret,user_agent=EXCLUDED.user_agent,updated_at=EXCLUDED.updated_at,
+            student_school_id=EXCLUDED.student_school_id,student_session_hash=EXCLUDED.student_session_hash,
+            failure_count=0,disabled_at=NULL,disabled_reason=NULL,last_success_at=NULL,last_failure_at=NULL""",
+            ("tvpush_"+uuid.uuid4().hex,ctx["student_id"],endpoint,payload.keys.p256dh,payload.keys.auth,
+             str(request.headers.get("user-agent") or "")[:500],now,now,ctx["school_id"],digest))
+    return {"ok":True,"subscribed":True}
+
 @router.get("/push/config")
 def push_config(
     authorization: Optional[str] = Header(default=None),
@@ -1212,8 +1328,11 @@ def register_push_subscription(
             )
             ON CONFLICT (endpoint)
             DO UPDATE SET
+                subscription_id = EXCLUDED.subscription_id,
                 identity_id = EXCLUDED.identity_id,
                 session_id = EXCLUDED.session_id,
+                student_school_id = NULL,
+                student_session_hash = NULL,
                 p256dh = EXCLUDED.p256dh,
                 auth_secret = EXCLUDED.auth_secret,
                 user_agent = EXCLUDED.user_agent,
@@ -1270,6 +1389,7 @@ def unregister_push_subscription(
                 updated_at = %s
             WHERE endpoint = %s
               AND identity_id = %s
+              AND student_school_id IS NULL
               AND disabled_at IS NULL
             """,
             (
