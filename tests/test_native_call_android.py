@@ -246,6 +246,21 @@ class AndroidPilotTests(unittest.TestCase):
             sent = asyncio.run(android.dispatch_invite(IDENTITY, call, AsyncMock(return_value=ringing)))
         return sent, post
 
+    def test_fcm_revoked_or_rotated_after_initial_lookup_is_not_sent(self):
+        device={'installation_id': INSTALLATION, 'package_name': android.PACKAGE,
+                'token_hash': 'test-token-hash', 'fcm_token': BODY['fcm_token']}
+        for current in ([], [dict(device, token_hash='rotated')]):
+            with self.subTest(current_registration=bool(current)):
+                post=AsyncMock(return_value=httpx.Response(200))
+                client=MagicMock()
+                client.return_value.__aenter__.return_value.post=post
+                call={'call_id': CALL_ID, 'call_type': 'audio', 'created_at': 1990}
+                with patch.dict(os.environ, ENV, clear=True), patch.object(android.time,'time',return_value=2000), \
+                     patch.object(android,'active_devices',side_effect=[[device],current]), \
+                     patch.object(android,'_access_token',return_value='test-only'), patch.object(android.httpx,'AsyncClient',client):
+                    self.assertFalse(asyncio.run(android.dispatch_invite(IDENTITY,call,AsyncMock(return_value=True))))
+                post.assert_not_awaited()
+
     def test_fcm_uses_original_expiry_and_circle_package(self):
         sent, post = self.dispatch(ringing=True, age=10)
         self.assertTrue(sent)
