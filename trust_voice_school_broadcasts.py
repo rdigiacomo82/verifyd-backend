@@ -668,7 +668,7 @@ def _deliver(job):
                 "Designated backup response requested. Open VeriFYD Safety and follow school response procedures." if job.get("backup") else
                 "Open VeriFYD Safety for school emergency instructions and acknowledge."),
             url="/Safety/student" if job["role_kind"]=="student" else "/Safety",tag="verifyd-broadcast-"+(job["parent_alert_id"] or job["alert_id"]),
-            data={"safety_notice":"all_clear" if job["category"]=="all_clear" else "backup" if job.get("backup") else "broadcast"},
+            data={"safety_notice":"all_clear" if job["category"]=="all_clear" else "backup" if job.get("backup") else "broadcast", "district_drill":district_test},
             ttl=30 if job.get("enhanced") and job.get("attempts",0)>1 else 120,
             **({"student_school_id":job["school_id"]} if job["role_kind"]=="student" else {}))
         if int(result.get("sent") or 0)>0:

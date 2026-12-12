@@ -5,6 +5,8 @@ import hashlib
 def notice_class(kind, data):
     detail = (data or {}).get("safety_notice")
     if kind == "school_safety_principal_alert":
+        if (data or {}).get("district_drill") is True:
+            return "drill"
         return "all_clear" if detail == "all_clear" else "urgent"
     if kind in {"school_safety_live_escalation", "school_safety_live_alert"}:
         return "message" if detail == "reply" else "urgent"
@@ -21,12 +23,13 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     # No student identity, text, school, or incident identifier on lock screens.
     text = {"urgent": "An urgent school safety notification requires your attention.",
             "routine": "Open VeriFYD Safety to view an update.",
+            "drill": "District drill only. Open VeriFYD Safety for exercise instructions.",
             "message": "You have a new Safety message. Open the app to view it.",
             "all_clear": "Open VeriFYD Safety for the authorized all-clear.",
             "school_media": "Incoming school communication. Open VeriFYD Safety to listen."}[category]
     key = hashlib.sha256(tag.encode()).hexdigest()
     urgent = category == "urgent"
-    aps = {"alert": {"title": "VeriFYD Safety", "body": text}, "sound": "default",
+    aps = {"alert": {"title": "VeriFYD Safety — DISTRICT DRILL" if category == "drill" else "VeriFYD Safety", "body": text}, "sound": "default",
            "interruption-level": "time-sensitive" if urgent else "active"}
     # iOS falls back to its default sound if an older app lacks the resource.
     # Keep routine messages and Android delivery unchanged.
@@ -39,9 +42,9 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
                     "interruption-level": "critical"})
     android = {"priority": "HIGH" if urgent else "NORMAL", "ttl": f"{ttl}s",
                "restricted_package_name": "com.verifyd.safety",
-               "data": {"type": "routine" if category in {"message","school_media"} else category, "key": key, "expires_at": str(expires_at)}}
+               "data": {"type": "routine" if category in {"message","school_media","drill"} else category, "key": key, "expires_at": str(expires_at)}}
     # Older Safety builds display a normal generic update. Newer builds use
     # the dedicated message notification channel, never the VoIP channel.
-    if category == "message":
-        android["data"]["notice"] = "message"
+    if category in {"message","drill"}:
+        android["data"]["notice"] = category
     return {"aps": aps}, android
