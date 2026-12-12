@@ -97,10 +97,10 @@ def student_enabled(school_id):
     return (enabled() and os.getenv("VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED","").strip().lower()=="true"
             and str(school_id) in {s.strip() for s in os.getenv("VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_SCHOOL_IDS","").split(",") if s.strip() and s.strip()!="*"})
 
-def _student_context(session):
+def _student_context(session, *, require_enabled=True):
     from trust_voice_school_student_device import _session, _digest
     ctx=_session(session)
-    if not student_enabled(ctx["school_id"]):
+    if require_enabled and not student_enabled(ctx["school_id"]):
         raise HTTPException(503,"Supervised native alert enrollment unavailable")
     return ctx,_digest(session)
 
@@ -135,7 +135,9 @@ def register_student(body: Registration, session: Optional[str]=Header(None,alia
 
 @router.delete("/student-devices/{installation}")
 def unregister_student(installation: UUID,session: Optional[str]=Header(None,alias="X-VeriFYD-Safety-Session")):
-    ctx,session_hash=_student_context(session)
+    # Revoking an authenticated installation must remain possible when the
+    # delivery gate or school allowlist is switched off. Do not relax auth.
+    ctx,session_hash=_student_context(session,require_enabled=False)
     with get_db() as conn:
         cur=conn.cursor()
         schema(cur)
