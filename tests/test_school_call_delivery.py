@@ -110,3 +110,28 @@ class SchoolCallDeliveryTests(TestCase):
         self.call["foreground_only"]=True
         deliver("school",uuid4())
         self.http.post.assert_not_called()
+
+    def test_confirmed_invalid_fcm_digest_is_rejected_on_reenrollment(self):
+        from trust_voice_school_call_delivery import check_fcm_registration
+        self.cur.fetchone.return_value={"present":1}
+        with self.assertRaises(HTTPException) as err:
+            check_fcm_registration(self.cur,"invalid-digest")
+        self.assertEqual(err.exception.status_code,409)
+        self.assertEqual(err.exception.detail["error"],"school_call_fcm_token_unregistered")
+        self.cur.fetchone.return_value=None
+        check_fcm_registration(self.cur,"new-digest")
+
+    def test_invalid_token_marker_only_written_after_matching_delete(self):
+        device=dict(installation=uuid4(),identity_id="recipient",session_ref="session",
+                    digest="invalid-digest",credential_hash="old-credential")
+        self.cur.rowcount=0
+        self.assertFalse(_remove_unregistered_fcm("school",device))
+        self.assertFalse(any("INSERT INTO verifyd_school_call_invalid_fcm" in c.args[0]
+                             for c in self.cur.execute.call_args_list))
+        self.cur.reset_mock()
+        self.cur.rowcount=1
+        self.assertTrue(_remove_unregistered_fcm("school",device))
+        inserts=[c for c in self.cur.execute.call_args_list
+                 if "INSERT INTO verifyd_school_call_invalid_fcm" in c.args[0]]
+        self.assertEqual(len(inserts),1)
+        self.assertEqual(inserts[0].args[1],("invalid-digest",))
