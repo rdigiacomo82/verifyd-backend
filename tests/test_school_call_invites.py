@@ -148,14 +148,3 @@ class SchoolCalls(unittest.TestCase):
             self.assertEqual(cur.execute.call_args.args[1], ("school", "delegate"))
             self.assertIn("recipient=%s", cur.execute.call_args.args[0])
             self.assertIn("expires_at>clock_timestamp()", cur.execute.call_args.args[0])
-
-    def test_foreground_test_requires_exact_allowlist_and_synthetic_name(self):
-        from trust_voice_school_call_invites import foreground_test_allowed
-        cur=Mock()
-        with patch.dict("os.environ",{"VERIFYD_SAFETY_TEST_CALL_SCHOOL_IDS":"synthetic"}):
-            self.assertFalse(foreground_test_allowed(cur,"other"))
-            cur.execute.assert_not_called()
-            cur.fetchone.return_value={"school_name":"Actual School"}
-            self.assertFalse(foreground_test_allowed(cur,"synthetic"))
-            cur.fetchone.return_value={"school_name":"Test School"}
-            self.assertTrue(foreground_test_allowed(cur,"synthetic"))

@@ -44,31 +44,3 @@ class InviteTransactions(unittest.TestCase):
         with self.assertRaises(HTTPException) as ctx:
             respond(self.school,call["id"],"accept",self.tasks,"guardian")
         self.assertEqual(ctx.exception.status_code,409)
-
-    def test_foreground_call_is_persisted_and_never_dispatches_native_push(self):
-        self.body = self.body.model_copy(update={"foreground_only":True})
-        with patch("trust_voice_school_call_invites.foreground_test_allowed",return_value=True):
-            first=invite(self.school,self.body,self.tasks,"child")
-            repeat=invite(self.school,self.body,self.tasks,"child")
-            self.assertTrue(first["foreground_only"])
-            self.assertEqual(first["id"],repeat["id"])
-            self.assertEqual(len(self.tasks.tasks),0)
-            self.assertTrue(status(self.school,first["id"],"guardian")["foreground_only"])
-            with self.assertRaises(HTTPException) as err:
-                invite(self.school,self.body.model_copy(update={"foreground_only":False}),self.tasks,"child")
-            self.assertEqual(err.exception.status_code,409)
-            accepted=respond(self.school,first["id"],"accept",self.tasks,"guardian")
-            self.assertTrue(accepted["foreground_only"])
-            self.assertEqual(accepted["state"],"accepted")
-
-    def test_foreground_test_never_allowed_for_other_schools_or_video(self):
-        self.body=self.body.model_copy(update={"foreground_only":True})
-        with patch("trust_voice_school_call_invites.foreground_test_allowed",return_value=False):
-            with self.assertRaises(HTTPException) as err:
-                invite(self.school,self.body,self.tasks,"child")
-            self.assertEqual(err.exception.status_code,403)
-        with patch("trust_voice_school_call_invites.foreground_test_allowed",return_value=True):
-            with self.assertRaises(HTTPException) as err:
-                invite(self.school,self.body.model_copy(update={"media":"video"}),self.tasks,"child")
-            self.assertEqual(err.exception.status_code,403)
-        self.assertEqual(len(self.tasks.tasks),0)

@@ -40,19 +40,6 @@ def ensure_devices(cur):
         PRIMARY KEY(school, installation, transport), UNIQUE(school, transport, digest))""")
 
 
-def ensure_invalid_fcm(cur):
-    # Same transaction lock as enroll/delete; retain only a digest and expiry.
-    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_invalid_fcm (
-        digest TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL)""")
-
-
-def check_fcm_registration(cur, digest):
-    ensure_invalid_fcm(cur)
-    cur.execute("SELECT 1 FROM verifyd_school_call_invalid_fcm WHERE digest=%s AND expires_at>now()", (digest,))
-    if cur.fetchone():
-        fail(409, "school_call_fcm_token_unregistered")
-
-
 @router.put("/schools/{school}/call-devices/{installation}")
 def enroll(school: str, installation: UUID, body: CallDevice, identity: str = Depends(actor),
            authorization: Optional[str] = Header(None),
@@ -72,8 +59,6 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
         cur = conn.cursor()
         authorized_call_role(cur, school, identity)
         ensure_devices(cur)
-        if body.transport == "fcm":
-            check_fcm_registration(cur, digest)
         cur.execute("""DELETE FROM verifyd_school_call_devices
             WHERE transport=%s AND (digest=%s OR installation=%s) AND identity_id<>%s""",
             (body.transport,digest,str(installation),identity))
@@ -99,42 +84,6 @@ def unregister(school: str, installation: UUID, identity: str = Depends(actor)):
     return {"registered":False}
 
 
-def _fcm_unregistered(response):
-    # HTTP 404 alone can indicate a project or endpoint error. Revoke only
-    # explicit FCM UNREGISTERED, never quota/auth/transient/ambiguous errors.
-    if response.status_code != 404:
-        return False
-    try:
-        details = response.json().get("error", {}).get("details", [])
-        return any(isinstance(d, dict) and
-                   d.get("@type") == "type.googleapis.com/google.firebase.fcm.v1.FcmError" and
-                   d.get("errorCode") == "UNREGISTERED" for d in details)
-    except (ValueError, AttributeError, TypeError):
-        return False
-
-
-def _remove_unregistered_fcm(school, device):
-    from database import get_db
-    # Match exact installation, token digest, credential and session snapshot.
-    # A new registration or rotated token must survive a delayed response.
-    with get_db() as conn:
-        cur = conn.cursor()
-        ensure_devices(cur)
-        ensure_invalid_fcm(cur)
-        cur.execute("""DELETE FROM verifyd_school_call_devices
-            WHERE school=%s AND installation=%s AND transport='fcm'
-            AND identity_id=%s AND session_ref=%s AND digest=%s AND credential_hash=%s""",
-            (school, str(device["installation"]), device["identity_id"],
-             device["session_ref"], device["digest"], device["credential_hash"]))
-        removed = cur.rowcount == 1
-        if removed:
-            cur.execute("DELETE FROM verifyd_school_call_invalid_fcm WHERE expires_at<=now()")
-            cur.execute("""INSERT INTO verifyd_school_call_invalid_fcm(digest,expires_at)
-                VALUES (%s,now()+interval '7 days') ON CONFLICT(digest) DO UPDATE
-                SET expires_at=EXCLUDED.expires_at""", (device["digest"],))
-        return removed
-
-
 def deliver(school, call_id):
     from database import get_db
     from trust_voice_native_calls import _provider_token, _token_cipher
@@ -145,7 +94,7 @@ def deliver(school, call_id):
         cur.execute("""SELECT * FROM verifyd_school_call_invites WHERE school_id=%s AND id=%s
             AND state='ringing' AND expires_at>now()""",(school,str(call_id)))
         call = cur.fetchone()
-        if not call or call.get("foreground_only", False):
+        if not call:
             return
         check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
         cur.execute("""SELECT d.* FROM verifyd_school_call_devices d WHERE school=%s AND identity_id=%s AND
@@ -188,10 +137,6 @@ def deliver(school, call_id):
                         str(call_id), device["transport"])
                 else:
                     logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_accepted=false status=%s", str(call_id), device["transport"], response.status_code)
-                    if device["transport"] == "fcm" and _fcm_unregistered(response):
-                        removed = _remove_unregistered_fcm(school, device)
-                        logging.getLogger(__name__).info(
-                            "safety_call_trace stage=unregistered_fcm_cleanup removed=%s", removed)
             except Exception as exc:
                 logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_error=%s", str(call_id), device["transport"], type(exc).__name__)
 
