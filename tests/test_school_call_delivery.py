@@ -105,3 +105,8 @@ class SchoolCallDeliveryTests(TestCase):
         with patch("trust_voice_school_call_delivery._remove_unregistered_fcm") as cleanup:
             deliver("school",uuid4())
             cleanup.assert_not_called()
+
+    def test_foreground_test_invite_never_reaches_firebase_even_if_delivery_called(self):
+        self.call["foreground_only"]=True
+        deliver("school",uuid4())
+        self.http.post.assert_not_called()

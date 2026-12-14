@@ -18,6 +18,8 @@ class CallRequest(BaseModel, extra="forbid"):
     request_id: UUID
     recipient_id: str = Field(min_length=1, max_length=128)
     media: Literal["audio", "video"]
+    # Explicit diagnostic option; never the default for routine or emergency calls.
+    foreground_only: bool = False
     # Omitting the room requests a private one-to-one call.
     response_room_id: Optional[str] = Field(default=None, pattern=r"^scomms_[0-9a-f]{32}$")
 
@@ -132,8 +134,30 @@ def check_participants(cur, school, caller, recipient, room):
             fail(403, "response_room_membership_required")
 
 
+def foreground_test_allowed(cur, school):
+    if not test_call_school(school):
+        return False
+    cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s", (school,))
+    record = cur.fetchone()
+    return bool(record and record["school_name"].strip().casefold() == "test school")
+
+
+def foreground_call_schema(cur):
+    # Called under the existing invitation schema advisory lock. Avoid taking
+    # an ALTER TABLE lock on every status poll or invitation after migration.
+    cur.execute("""SELECT EXISTS (SELECT 1 FROM pg_attribute
+        WHERE attrelid='verifyd_school_call_invites'::regclass
+        AND attname='foreground_only' AND NOT attisdropped) AS present""")
+    if not cur.fetchone()["present"]:
+        cur.execute("""ALTER TABLE verifyd_school_call_invites
+            ADD COLUMN IF NOT EXISTS foreground_only BOOLEAN NOT NULL DEFAULT FALSE""")
+
+
 def public(row):
-    return {k: row[k] for k in ("id","media","response_room_id","state","expires_at")}
+    result = {k: row[k] for k in ("id","media","response_room_id","state","expires_at")}
+    if row.get("foreground_only", False):
+        result["foreground_only"] = True
+    return result
 
 
 @router.get("/schools/{school}/calls/readiness")
@@ -211,7 +235,11 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
                 fail(403,"school_call_forbidden")
             recipient = str(result["id"])
         check_participants(cur, school, caller, recipient, body.response_room_id)
+        if body.foreground_only and (body.media != "audio" or body.response_room_id is not None
+                                     or not foreground_test_allowed(cur, school)):
+            fail(403, "foreground_test_voice_only")
         schema(cur)
+        foreground_call_schema(cur)
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (school + "/" + caller,))
         cur.execute("""SELECT count(*) AS n FROM verifyd_school_call_invites
             WHERE school_id=%s AND caller=%s AND expires_at > now()-interval '30 seconds' AND request_id<>%s""",
@@ -219,10 +247,10 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
         if cur.fetchone()["n"] >= 12:
             fail(429, "too_many_school_calls")
         cur.execute("""INSERT INTO verifyd_school_call_invites
-            (id,school_id,request_id,caller,recipient,media,response_room_id,expires_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,now() + %s) ON CONFLICT DO NOTHING""",
+            (id,school_id,request_id,caller,recipient,media,response_room_id,expires_at,foreground_only)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,now() + %s,%s) ON CONFLICT DO NOTHING""",
             (str(uuid4()),school,str(body.request_id),caller,recipient,body.media,
-             body.response_room_id,timedelta(seconds=RING_SECONDS)))
+             body.response_room_id,timedelta(seconds=RING_SECONDS),body.foreground_only))
         created = cur.rowcount == 1
         cur.execute("""SELECT * FROM verifyd_school_call_invites
             WHERE school_id=%s AND caller=%s AND request_id=%s""",(school,caller,str(body.request_id)))
@@ -230,9 +258,15 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
         if (row["recipient"],row["media"],row["response_room_id"]) != (
                 recipient,body.media,body.response_room_id):
             fail(409, "request_id_conflict")
+        if bool(row.get("foreground_only", False)) != body.foreground_only:
+            fail(409, "request_id_conflict")
         if created:
-            from trust_voice_school_call_delivery import deliver
-            tasks.add_task(deliver, school, row["id"])
+            if body.foreground_only:
+                import logging
+                logging.getLogger(__name__).info("safety_call_trace call_id=%s stage=foreground_test_native_push_skipped", str(row["id"]))
+            else:
+                from trust_voice_school_call_delivery import deliver
+                tasks.add_task(deliver, school, row["id"])
         return public(row)
 
 
