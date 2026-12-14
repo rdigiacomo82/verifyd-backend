@@ -122,7 +122,7 @@ def deliver(school, call_id):
         cur.execute("""SELECT * FROM verifyd_school_call_invites WHERE school_id=%s AND id=%s
             AND state='ringing' AND expires_at>now()""",(school,str(call_id)))
         call = cur.fetchone()
-        if not call:
+        if not call or call.get("foreground_only", False):
             return
         check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
         cur.execute("""SELECT d.* FROM verifyd_school_call_devices d WHERE school=%s AND identity_id=%s AND
