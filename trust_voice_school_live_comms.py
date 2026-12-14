@@ -112,6 +112,8 @@ def end_session(school_id: str, session_id: str, authorization: Optional[str] = 
 
 import trust_voice_school_call_delivery  # Registers call-device routes before mounting.
 router.include_router(school_calls_router)
+from trust_voice_school_call_network import router as school_network_router
+router.include_router(school_network_router)
 
 # Separately gated synthetic Test School media pilot; does not enable live emergency delivery.
 from trust_voice_school_test_live_media import router as test_live_media_router

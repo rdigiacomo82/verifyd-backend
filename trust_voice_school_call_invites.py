@@ -182,6 +182,12 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
                              "provider_configuration_present": bool(
                                  ("fcm" in transports and fcm) or
                                  ({"voip-production", "voip-sandbox"} & transports and apns))})
+        from trust_voice_school_call_network import callable_destinations
+        try:
+            contacts.extend(callable_destinations(cur,school,caller,contacts))
+        except HTTPException:
+            # A disabled or unauthorized network cannot break ordinary direct calling.
+            pass
     return JSONResponse({"ok": True, "school_id": school, "media_configured": bool(_configured()),
                          "contacts": contacts, "test_call_scope": test_call_school(school), "physical_delivery_verified": False},
                         headers={"Cache-Control": "no-store"})
@@ -193,7 +199,10 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
     with get_db() as conn:
         cur = conn.cursor()
         recipient = body.recipient_id
-        if recipient.startswith("@"):
+        if recipient.startswith("network:"):
+            from trust_voice_school_call_network import resolve
+            recipient = resolve(cur,school,caller,recipient,body.response_room_id)
+        elif recipient.startswith("@"):
             cur.execute("""SELECT i.id FROM verifyd_identities i JOIN verifyd_safety_training_members m
                     ON i.id=m.identity_id WHERE m.school_id=%s AND i.handle_lower=lower(%s)
                     AND i.status IN ('active','supervised_child') LIMIT 1""",(school,recipient.lstrip("@")))
