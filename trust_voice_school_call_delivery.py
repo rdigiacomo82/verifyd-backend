@@ -40,6 +40,19 @@ def ensure_devices(cur):
         PRIMARY KEY(school, installation, transport), UNIQUE(school, transport, digest))""")
 
 
+def ensure_invalid_fcm(cur):
+    # Same transaction lock as enroll/delete; retain only a digest and expiry.
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_invalid_fcm (
+        digest TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL)""")
+
+
+def check_fcm_registration(cur, digest):
+    ensure_invalid_fcm(cur)
+    cur.execute("SELECT 1 FROM verifyd_school_call_invalid_fcm WHERE digest=%s AND expires_at>now()", (digest,))
+    if cur.fetchone():
+        fail(409, "school_call_fcm_token_unregistered")
+
+
 @router.put("/schools/{school}/call-devices/{installation}")
 def enroll(school: str, installation: UUID, body: CallDevice, identity: str = Depends(actor),
            authorization: Optional[str] = Header(None),
@@ -59,6 +72,8 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
         cur = conn.cursor()
         authorized_call_role(cur, school, identity)
         ensure_devices(cur)
+        if body.transport == "fcm":
+            check_fcm_registration(cur, digest)
         cur.execute("""DELETE FROM verifyd_school_call_devices
             WHERE transport=%s AND (digest=%s OR installation=%s) AND identity_id<>%s""",
             (body.transport,digest,str(installation),identity))
@@ -104,12 +119,20 @@ def _remove_unregistered_fcm(school, device):
     # A new registration or rotated token must survive a delayed response.
     with get_db() as conn:
         cur = conn.cursor()
+        ensure_devices(cur)
+        ensure_invalid_fcm(cur)
         cur.execute("""DELETE FROM verifyd_school_call_devices
             WHERE school=%s AND installation=%s AND transport='fcm'
             AND identity_id=%s AND session_ref=%s AND digest=%s AND credential_hash=%s""",
             (school, str(device["installation"]), device["identity_id"],
              device["session_ref"], device["digest"], device["credential_hash"]))
-        return cur.rowcount == 1
+        removed = cur.rowcount == 1
+        if removed:
+            cur.execute("DELETE FROM verifyd_school_call_invalid_fcm WHERE expires_at<=now()")
+            cur.execute("""INSERT INTO verifyd_school_call_invalid_fcm(digest,expires_at)
+                VALUES (%s,now()+interval '7 days') ON CONFLICT(digest) DO UPDATE
+                SET expires_at=EXCLUDED.expires_at""", (device["digest"],))
+        return removed
 
 
 def deliver(school, call_id):
