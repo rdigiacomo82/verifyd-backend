@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'trust_voice_school_call*.py'
+      - 'trust_voice_school_live_comms.py'
       - 'tests/test_school_call*.py'
       - '.github/workflows/safety-native-school-calls.yml'
 permissions:
