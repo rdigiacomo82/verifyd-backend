@@ -7,7 +7,7 @@ import os
 import sys
 
 from fastapi import HTTPException
-from trust_voice_school_call_delivery import CallDevice, deliver, device_identity
+from trust_voice_school_call_delivery import CallDevice, deliver, device_identity, _fcm_unregistered, _remove_unregistered_fcm
 from trust_voice_school_call_invites import call_actor
 
 
@@ -76,3 +76,32 @@ class SchoolCallDeliveryTests(TestCase):
         from pydantic import ValidationError
         with self.assertRaises(ValidationError):
             CallDevice(transport="apns-production",token="a"*64)
+
+    def test_fcm_only_explicit_unregistered_cleans_exact_snapshot(self):
+        device = dict(transport="fcm",ciphertext="synthetic",student=False,
+                      installation=uuid4(),identity_id="recipient",session_ref="session",
+                      digest="old-digest",credential_hash="old-credential")
+        self.cur.fetchall.return_value=[device]
+        result=Mock(is_success=False,status_code=404)
+        result.json.return_value={"error":{"details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}
+        self.http.post.return_value=result
+        self.cur.rowcount=1
+        deliver("school",uuid4())
+        deletes=[c for c in self.cur.execute.call_args_list if "DELETE FROM verifyd_school_call_devices" in c.args[0]]
+        self.assertEqual(len(deletes),1)
+        self.assertEqual(deletes[0].args[1],("school",str(device["installation"]),"recipient","session","old-digest","old-credential"))
+        self.assertIn("credential_hash=%s",deletes[0].args[0])
+        self.assertIn("digest=%s",deletes[0].args[0])
+
+    def test_ambiguous_404_and_transient_response_never_remove_device(self):
+        for status, payload in [(404,{"error":{"status":"NOT_FOUND"}}),
+                                (403,{"error":{"details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}),
+                                (503,{})]:
+            result=Mock(status_code=status,is_success=False)
+            result.json.return_value=payload
+            self.assertFalse(_fcm_unregistered(result))
+        self.cur.fetchall.return_value=[dict(transport="fcm",ciphertext="synthetic",student=False)]
+        self.http.post.return_value=Mock(status_code=404,is_success=False,json=Mock(return_value={"error":{"status":"NOT_FOUND"}}))
+        with patch("trust_voice_school_call_delivery._remove_unregistered_fcm") as cleanup:
+            deliver("school",uuid4())
+            cleanup.assert_not_called()
