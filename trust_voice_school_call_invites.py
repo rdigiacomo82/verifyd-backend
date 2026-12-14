@@ -145,14 +145,12 @@ def foreground_test_allowed(cur, school):
 def foreground_call_schema(cur):
     # Called under the existing invitation schema advisory lock. Avoid taking
     # an ALTER TABLE lock on every status poll or invitation after migration.
-    cur.execute("""DO $ BEGIN
-        IF NOT EXISTS (SELECT 1 FROM pg_attribute
-            WHERE attrelid='verifyd_school_call_invites'::regclass
-            AND attname='foreground_only' AND NOT attisdropped) THEN
-            ALTER TABLE verifyd_school_call_invites
-                ADD COLUMN foreground_only BOOLEAN NOT NULL DEFAULT FALSE;
-        END IF;
-    END $""")
+    cur.execute("""SELECT EXISTS (SELECT 1 FROM pg_attribute
+        WHERE attrelid='verifyd_school_call_invites'::regclass
+        AND attname='foreground_only' AND NOT attisdropped) AS present""")
+    if not cur.fetchone()["present"]:
+        cur.execute("""ALTER TABLE verifyd_school_call_invites
+            ADD COLUMN IF NOT EXISTS foreground_only BOOLEAN NOT NULL DEFAULT FALSE""")
 
 
 def public(row):
