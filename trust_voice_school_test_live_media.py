@@ -153,6 +153,7 @@ def ensure(cur):
       written_instruction TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
       closed_at TIMESTAMPTZ, UNIQUE(school_id,creator_id,client_id), UNIQUE(school_id,session_id))""")
     cur.execute("""ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS endpoint_label TEXT NOT NULL DEFAULT ''""")
+    cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS network_group_id UUID")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_id TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_recipient_id TEXT")
     cur.execute("ALTER TABLE verifyd_safety_test_live_media ADD COLUMN IF NOT EXISTS district_initiated BOOLEAN NOT NULL DEFAULT FALSE")
@@ -246,6 +247,11 @@ def invalid_room(cur, row):
         cur.execute("""SELECT identity_id FROM verifyd_safety_test_live_media_members
           WHERE school_id=%s AND session_id=%s""",(school,sid))
         members=cur.fetchall()
+        if row.get("network_group_id"):
+            from trust_voice_school_call_groups import conference_valid
+            if row["mode"]!="response_room" or row.get("district_id") or not conference_valid(
+                    cur,school,row["network_group_id"],row["creator_id"],{str(m["identity_id"]) for m in members}):
+                return True
         if row.get("district_id"):
             if row["mode"]!="intercom" or not district_media_enabled() or {m["identity_id"] for m in members}!={row["creator_id"],row["district_recipient_id"]}:
                 return True
@@ -398,6 +404,7 @@ def public(row, identity):
     return {"session_id": str(row["session_id"]), "mode": row["mode"],
             "written_instruction": row["written_instruction"], "expires_at": row["expires_at"],
             "closed_at": row["closed_at"], "is_creator": row["creator_id"] == identity,
+            "network_group_id":str(row["network_group_id"]) if row.get("network_group_id") else None,
             "test_only": True, "endpoint_label":row.get("endpoint_label",""), "floor_held":bool(row.get("floor_owner")), "floor_is_mine":row.get("floor_owner")==identity, "floor_speaker":row.get("floor_speaker") if row.get("floor_owner") else None, "trip_membership_accepted":bool(row.get("acknowledged_at"))}
 
 
@@ -422,7 +429,7 @@ def member_session(cur, school, sid, identity, *, student_device=False):
     principal=authorize(cur, school, row["creator_id"])
     if row["mode"] in {"announcement","trip"} and not principal:
         fail(403,"principal_required")
-    if row["mode"] in {"radio","intercom","trip"} and invalid_room(cur,{**row,"expired":False}):
+    if (row["mode"] in {"radio","intercom","trip"} or row.get("network_group_id")) and invalid_room(cur,{**row,"expired":False}):
         fail(409,"current_media_scope_changed")
     return row
 
@@ -519,7 +526,7 @@ def list_pilot(school: str, authorization: Optional[str] = Header(None)):
                 continue
             try:
                 authorize(cur,school,row["creator_id"])
-                if row["mode"] in {"intercom","trip"} and invalid_room(cur,{**row,"expired":False}):
+                if (row["mode"] in {"intercom","trip"} or row.get("network_group_id")) and invalid_room(cur,{**row,"expired":False}):
                     continue
             except HTTPException as exc:
                 if exc.status_code in (401,403,404,409):
@@ -686,6 +693,9 @@ def close(school: str, sid: uuid.UUID, tasks: BackgroundTasks, authorization: Op
         row=cur.fetchone()
         if not row or (not principal and row["creator_id"]!=identity):
             fail(404,"pilot_session_not_found")
+        if row.get("network_group_id"):
+            cur.execute("SELECT 1 FROM verifyd_safety_test_live_media_members WHERE school_id=%s AND session_id=%s AND identity_id=%s",(school,str(sid),identity))
+            if not cur.fetchone():fail(404,"pilot_session_not_found")
         cur.execute("""UPDATE verifyd_safety_test_live_media
             SET closed_at=COALESCE(closed_at,clock_timestamp()) WHERE school_id=%s AND session_id=%s""",
             (school,str(sid)))
