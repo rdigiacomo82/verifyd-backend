@@ -36,4 +36,4 @@ jobs:
           python-version: '3.12'
       - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9,<3'
       - run: python -m py_compile trust_voice_school_comms_setup.py trust_voice_school_district_store.py trust_voice_school_district_invitations.py trust_voice_school_district_registration.py trust_voice_school_district_dashboard.py trust_voice_school_live_comms.py main.py
-      - run: python tests/test_safety_comms_setup_contract.py -v
+      - run: python -m unittest discover -s tests -p test_safety_comms_setup_contract.py -v
