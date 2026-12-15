@@ -993,7 +993,7 @@ def district_media_list(school:str,authorization:Optional[str]=Header(None)):
 
 
 @router.post("/schools/{school}/district-intercom/sessions")
-def district_media_start(school:str,body:DistrictCallRequest,authorization:Optional[str]=Header(None)):
+def district_media_start(school:str,body:DistrictCallRequest,tasks:BackgroundTasks,authorization:Optional[str]=Header(None)):
     from trust_voice_group_video import _configured
     identity,ref=district_media_actor(school,authorization)
     if identity==body.recipient_id:
@@ -1029,6 +1029,9 @@ def district_media_start(school:str,body:DistrictCallRequest,authorization:Optio
             cur.execute("""INSERT INTO verifyd_safety_test_live_media_members(school_id,session_id,identity_id)
               VALUES(%s,%s,%s)""",(school,sid,participant))
         record_grant(cur,school,sid,identity,ref)
+    from trust_voice_school_native_media import dispatch_native_notice, native_listen_enabled
+    if native_listen_enabled(school):
+        tasks.add_task(dispatch_native_notice,school,sid,identity)
     return json_response({"ok":True,"session":district_public(row,identity),"created":True})
 
 
