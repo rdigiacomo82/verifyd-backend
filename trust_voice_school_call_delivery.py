@@ -17,6 +17,7 @@ from trust_voice_school_call_invites import actor, check_participants, fail, rou
 class CallDevice(BaseModel, extra="forbid"):
     transport: Literal["fcm", "voip-production", "voip-sandbox"]
     token: str = Field(min_length=32, max_length=4096, pattern=r"^[A-Za-z0-9_:.-]+$")
+    background_refresh: bool = False
 
     @model_validator(mode="after")
     def validate_apns(self):
@@ -54,6 +55,32 @@ def check_fcm_registration(cur, digest):
         fail(409, "school_call_fcm_token_unregistered")
 
 
+def ensure_refresh_grants(cur):
+    # Independent of delivery rows: provider invalidation removes only the
+    # dead delivery registration, never the session-bound recovery grant.
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_refresh_grants (
+        school TEXT NOT NULL, installation UUID NOT NULL, identity_id TEXT NOT NULL,
+        session_ref TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE,
+        digest TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY(school,installation))""")
+
+
+def _call_credential(school, installation, transport, identity, session_ref, digest):
+    message = "\x00".join((school, str(installation), transport, identity, str(session_ref), digest))
+    key = os.environ["VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY"].encode()
+    return hmac.new(key, b"safety-call-device-v1\0" + message.encode(), hashlib.sha256).hexdigest()
+
+
+def _refresh_credential(school, installation, identity, session_ref):
+    message = "\x00".join((school, str(installation), identity, str(session_ref)))
+    key = os.environ["VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY"].encode()
+    return hmac.new(key, b"safety-fcm-refresh-v1\0" + message.encode(), hashlib.sha256).hexdigest()
+
+
+def _secret_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
 @router.put("/schools/{school}/call-devices/{installation}")
 def enroll(school: str, installation: UUID, body: CallDevice, identity: str = Depends(actor),
            authorization: Optional[str] = Header(None),
@@ -61,20 +88,38 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
     from database import get_db
     from trust_voice_native_calls import _auth, _token_cipher
     from trust_voice_school_student_device import _digest
-    from trust_voice_school_call_invites import authorized_call_role
+    from trust_voice_school_call_invites import authorized_call_role, test_call_school
     session_ref = _digest(student) if student else _auth(authorization, require_pilot=False)[1]["session_id"]
     digest = hashlib.sha256(body.token.encode()).hexdigest()
     ciphertext = _token_cipher().encrypt(body.token.encode()).decode()
-    message = "\x00".join((school, str(installation), body.transport, identity, str(session_ref), digest))
-    key = os.environ["VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY"].encode()
-    credential = hmac.new(key, b"safety-call-device-v1\0" + message.encode(), hashlib.sha256).hexdigest()
-    credential_hash = hashlib.sha256(credential.encode()).hexdigest()
+    credential = _call_credential(school, installation, body.transport, identity, session_ref, digest)
+    credential_hash = _secret_hash(credential)
+    refresh = None
     with get_db() as conn:
         cur = conn.cursor()
-        authorized_call_role(cur, school, identity)
+        kind, _ = authorized_call_role(cur, school, identity)
         ensure_devices(cur)
         if body.transport == "fcm":
             check_fcm_registration(cur, digest)
+            ensure_refresh_grants(cur)
+            cur.execute("""DELETE FROM verifyd_school_call_refresh_grants WHERE expires_at<=now()
+                OR ((installation=%s OR digest=%s) AND identity_id<>%s)
+                OR (school=%s AND digest=%s AND installation<>%s)""",
+                (str(installation),digest,identity,school,digest,str(installation)))
+            # Explicitly opt in only for the Android Test School administrator pilot.
+            # An older client or explicit non-opt-in cannot leave a recovery grant active.
+            if body.background_refresh and not student and kind=="admin" and test_call_school(school):
+                refresh = _refresh_credential(school, installation, identity, session_ref)
+                cur.execute("""INSERT INTO verifyd_school_call_refresh_grants
+                    (school,installation,identity_id,session_ref,secret_hash,digest,expires_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,now()+interval '30 days')
+                    ON CONFLICT(school,installation) DO UPDATE SET identity_id=EXCLUDED.identity_id,
+                    session_ref=EXCLUDED.session_ref,secret_hash=EXCLUDED.secret_hash,
+                    digest=EXCLUDED.digest,expires_at=EXCLUDED.expires_at""",
+                    (school,str(installation),identity,session_ref,_secret_hash(refresh),digest))
+            else:
+                cur.execute("DELETE FROM verifyd_school_call_refresh_grants WHERE school=%s AND installation=%s",
+                            (school,str(installation)))
         cur.execute("""DELETE FROM verifyd_school_call_devices
             WHERE transport=%s AND (digest=%s OR installation=%s) AND identity_id<>%s""",
             (body.transport,digest,str(installation),identity))
@@ -86,7 +131,10 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
             session_ref=EXCLUDED.session_ref,student=EXCLUDED.student,digest=EXCLUDED.digest,ciphertext=EXCLUDED.ciphertext,credential_hash=EXCLUDED.credential_hash""",
             (school,str(installation),body.transport,identity,session_ref,bool(student),digest,ciphertext,credential_hash))
     from fastapi.responses import JSONResponse
-    return JSONResponse({"registered": True, "call_device": credential},headers={"Cache-Control":"no-store"})
+    result = {"registered": True, "call_device": credential}
+    if refresh:
+        result.update(refresh_device=refresh, token_digest=digest)
+    return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 
 @router.delete("/schools/{school}/call-devices/{installation}")
@@ -97,7 +145,74 @@ def unregister(school: str, installation: UUID, identity: str = Depends(actor)):
         ensure_devices(cur)
         cur.execute("DELETE FROM verifyd_school_call_devices WHERE school=%s AND installation=%s AND identity_id=%s",
                     (school,str(installation),identity))
+        ensure_refresh_grants(cur)
+        cur.execute("DELETE FROM verifyd_school_call_refresh_grants WHERE school=%s AND installation=%s AND identity_id=%s",
+                    (school,str(installation),identity))
     return {"registered":False}
+
+
+class BackgroundFcmRefresh(BaseModel, extra="forbid"):
+    token: str = Field(min_length=32, max_length=4096, pattern=r"^[A-Za-z0-9_:.-]+$")
+    previous_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.put("/schools/{school}/call-devices/{installation}/fcm-refresh")
+def refresh_fcm(school: str, installation: UUID, body: BackgroundFcmRefresh,
+                secret: Optional[str] = Header(None, alias="X-VeriFYD-FCM-Refresh")):
+    from database import get_db
+    from trust_voice_native_calls import _token_cipher
+    from trust_voice_school_call_invites import authorized_call_role, test_call_school
+    from fastapi.responses import JSONResponse
+    if not test_call_school(school):
+        fail(404,"not_found")
+    if not secret or len(secret)!=64 or any(c not in "0123456789abcdef" for c in secret):
+        fail(401,"invalid_fcm_refresh")
+    digest = _secret_hash(body.token)
+    with get_db() as conn:
+        cur = conn.cursor()
+        ensure_devices(cur)
+        ensure_refresh_grants(cur)
+        cur.execute("""SELECT g.* FROM verifyd_school_call_refresh_grants g
+            WHERE g.school=%s AND g.installation=%s AND g.secret_hash=%s AND g.expires_at>now()
+            AND EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.identity_id=g.identity_id
+                AND v.session_id=g.session_ref AND v.revoked_at IS NULL)""",
+            (school,str(installation),_secret_hash(secret)))
+        grant = cur.fetchone()
+        if not grant:
+            fail(401,"invalid_fcm_refresh")
+        identity, session_ref = grant["identity_id"], grant["session_ref"]
+        kind, _ = authorized_call_role(cur,school,identity)
+        if kind!="admin":
+            fail(403,"school_call_forbidden")
+        # CAS prevents a delayed worker from replacing a newer foreground token.
+        # Repeating the same successful token is idempotent after a lost response.
+        if grant["digest"] not in (body.previous_digest,digest):
+            fail(409,"fcm_refresh_stale")
+        check_fcm_registration(cur,digest)
+        cur.execute("""SELECT 1 FROM verifyd_school_call_devices WHERE transport='fcm'
+            AND ((school=%s AND installation=%s AND (identity_id<>%s OR session_ref<>%s))
+            OR (digest=%s AND (installation<>%s OR identity_id<>%s))) LIMIT 1""",
+            (school,str(installation),identity,session_ref,digest,str(installation),identity))
+        if cur.fetchone():
+            fail(409,"fcm_refresh_conflict")
+        cur.execute("""SELECT 1 FROM verifyd_school_call_refresh_grants
+            WHERE digest=%s AND expires_at>now() AND (installation<>%s OR identity_id<>%s) LIMIT 1""",
+            (digest,str(installation),identity))
+        if cur.fetchone():
+            fail(409,"fcm_refresh_conflict")
+        credential = _call_credential(school,installation,"fcm",identity,session_ref,digest)
+        ciphertext = _token_cipher().encrypt(body.token.encode()).decode()
+        cur.execute("""INSERT INTO verifyd_school_call_devices
+            (school,installation,transport,identity_id,session_ref,student,digest,ciphertext,credential_hash)
+            VALUES (%s,%s,'fcm',%s,%s,false,%s,%s,%s)
+            ON CONFLICT(school,installation,transport) DO UPDATE SET
+            digest=EXCLUDED.digest,ciphertext=EXCLUDED.ciphertext,credential_hash=EXCLUDED.credential_hash""",
+            (school,str(installation),identity,session_ref,digest,ciphertext,_secret_hash(credential)))
+        cur.execute("""UPDATE verifyd_school_call_refresh_grants SET digest=%s
+            WHERE school=%s AND installation=%s""",(digest,school,str(installation)))
+    logging.getLogger(__name__).info("safety_fcm_refresh stage=registered changed=%s",grant["digest"]!=digest)
+    return JSONResponse({"registered":True,"call_device":credential,"token_digest":digest},
+                        headers={"Cache-Control":"no-store"})
 
 
 def fcm_error_category(response):

@@ -203,3 +203,50 @@ class SchoolCallDeliveryTests(TestCase):
         from trust_voice_school_call_delivery import NativeCallReceipt
         with self.assertRaises(ValidationError):
             NativeCallReceipt(stage="private token")
+
+    def test_background_refresh_requires_pilot_and_live_grant(self):
+        from trust_voice_school_call_delivery import BackgroundFcmRefresh, refresh_fcm
+        body=BackgroundFcmRefresh(token="a"*48,previous_digest="b"*64)
+        with patch("trust_voice_school_call_invites.test_call_school",return_value=False):
+            with self.assertRaises(HTTPException) as err:
+                refresh_fcm("school",uuid4(),body,"c"*64)
+            self.assertEqual(err.exception.status_code,404)
+        with patch("trust_voice_school_call_invites.test_call_school",return_value=True):
+            self.cur.fetchone.return_value=None
+            with self.assertRaises(HTTPException) as err:
+                refresh_fcm("school",uuid4(),body,"c"*64)
+            self.assertEqual(err.exception.status_code,401)
+            self.assertTrue(any("revoked_at IS NULL" in c.args[0] for c in self.cur.execute.call_args_list))
+
+    def test_background_refresh_recreates_removed_delivery_row_and_checks_cas(self):
+        from trust_voice_school_call_delivery import BackgroundFcmRefresh, refresh_fcm, _secret_hash
+        import json
+        cid=uuid4()
+        body=BackgroundFcmRefresh(token="a"*48,previous_digest="b"*64)
+        grant={"identity_id":"recipient","session_ref":"session","digest":"b"*64}
+        self.modules["trust_voice_native_calls"]._token_cipher.return_value.encrypt.return_value=b"encrypted"
+        with patch("trust_voice_school_call_invites.test_call_school",return_value=True), patch("trust_voice_school_call_invites.authorized_call_role",return_value=("admin",None)), patch.dict(os.environ,{"VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY":"test-only"}):
+            self.cur.fetchone.side_effect=[grant,None,None,None]
+            result=refresh_fcm("school",cid,body,"c"*64)
+            payload=json.loads(result.body)
+            self.assertEqual(payload["token_digest"],_secret_hash(body.token))
+            self.assertTrue(payload["registered"])
+            self.assertNotIn("refresh_device",payload)
+            self.assertTrue(any("INSERT INTO verifyd_school_call_devices" in c.args[0] for c in self.cur.execute.call_args_list))
+            self.cur.reset_mock()
+            self.cur.fetchone.side_effect=[dict(grant,digest="d"*64)]
+            with self.assertRaises(HTTPException) as err:
+                refresh_fcm("school",cid,body,"c"*64)
+            self.assertEqual(err.exception.detail["error"],"fcm_refresh_stale")
+            self.assertFalse(any("INSERT INTO verifyd_school_call_devices" in c.args[0] for c in self.cur.execute.call_args_list))
+
+    def test_background_refresh_conflicting_device_is_not_taken_over(self):
+        from trust_voice_school_call_delivery import BackgroundFcmRefresh, refresh_fcm
+        body=BackgroundFcmRefresh(token="a"*48,previous_digest="b"*64)
+        grant={"identity_id":"recipient","session_ref":"session","digest":"b"*64}
+        with patch("trust_voice_school_call_invites.test_call_school",return_value=True), patch("trust_voice_school_call_invites.authorized_call_role",return_value=("admin",None)):
+            self.cur.fetchone.side_effect=[grant,None,{"conflict":1}]
+            with self.assertRaises(HTTPException) as err:
+                refresh_fcm("school",uuid4(),body,"c"*64)
+            self.assertEqual(err.exception.detail["error"],"fcm_refresh_conflict")
+            self.assertFalse(any("INSERT INTO verifyd_school_call_devices" in c.args[0] for c in self.cur.execute.call_args_list))
