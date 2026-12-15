@@ -612,7 +612,7 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
             row=dict(row)
             row["acknowledged_at"]=True
         record_grant(cur,school,sid,identity,ref)
-    if tasks is not None and body.mode in {"announcement","radio","intercom"}:
+    if tasks is not None and body.mode in {"announcement","radio","intercom","response_room","trip"}:
         from trust_voice_school_native_media import dispatch_native_notice, native_listen_enabled
         if native_listen_enabled(school):
             tasks.add_task(dispatch_native_notice,school,sid,identity)
