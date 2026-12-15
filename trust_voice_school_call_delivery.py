@@ -84,6 +84,27 @@ def unregister(school: str, installation: UUID, identity: str = Depends(actor)):
     return {"registered":False}
 
 
+def fcm_error_category(response):
+    """Allowlisted provider codes only: never log response text, token or credentials."""
+    allowed = {"UNREGISTERED", "SENDER_ID_MISMATCH", "INVALID_ARGUMENT",
+               "QUOTA_EXCEEDED", "UNAVAILABLE", "INTERNAL", "THIRD_PARTY_AUTH_ERROR"}
+    statuses = {"NOT_FOUND", "PERMISSION_DENIED", "UNAUTHENTICATED",
+                "INVALID_ARGUMENT", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL"}
+    try:
+        error = response.json().get("error", {})
+        for detail in error.get("details", []):
+            if isinstance(detail, dict) and detail.get("@type") == "type.googleapis.com/google.firebase.fcm.v1.FcmError":
+                code = detail.get("errorCode")
+                if isinstance(code, str) and code in allowed:
+                    return code
+        status = error.get("status")
+        if isinstance(status, str) and status in statuses:
+            return status
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return "UNKNOWN"
+
+
 def deliver(school, call_id):
     from database import get_db
     from trust_voice_native_calls import _provider_token, _token_cipher
@@ -137,6 +158,10 @@ def deliver(school, call_id):
                         str(call_id), device["transport"])
                 else:
                     logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_accepted=false status=%s", str(call_id), device["transport"], response.status_code)
+                    if device["transport"] == "fcm":
+                        logging.getLogger(__name__).warning(
+                            "safety_call_trace call_id=%s stage=fcm_rejected category=%s",
+                            str(call_id), fcm_error_category(response))
             except Exception as exc:
                 logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_error=%s", str(call_id), device["transport"], type(exc).__name__)
 
