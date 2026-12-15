@@ -112,7 +112,9 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
     before sending. Repeat radio wakes at most once per 20 seconds per session.
     """
     if not native_listen_enabled(school):
+        log.warning("native_school_media skipped disabled")
         return
+    log.warning("native_school_media dispatch started repeat=%s",radio_repeat)
     try:
         import httpx
         from trust_voice_native_calls import _token_cipher
@@ -126,6 +128,7 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                 AND closed_at IS NULL AND expires_at>clock_timestamp()""",(school,str(sid)))
             row=cur.fetchone()
             if not row or row["mode"] not in NOTICE_MODES or pilot.invalid_room(cur,row):
+                log.warning("native_school_media skipped inactive_or_invalid_room")
                 return
             district=bool(row.get("district_id"))
             if district and (radio_repeat or sender!=row["creator_id"]):
@@ -140,6 +143,7 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                WHERE verifyd_safety_test_native_notice_throttle.last_sent<clock_timestamp()-interval '20 seconds'
                RETURNING session_id""",(str(sid),))
             if not cur.fetchone():
+                log.warning("native_school_media skipped throttle mode=%s",notice_mode)
                 return
             cur.execute("""SELECT identity_id FROM verifyd_safety_test_live_media_members
                 WHERE school_id=%s AND session_id=%s AND identity_id<>%s""",
@@ -165,6 +169,7 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                    WHERE d.school=%s AND d.identity_id=ANY(%s) AND d.transport='fcm' AND NOT d.student
                    AND v.revoked_at IS NULL LIMIT 80""",(school,recipients))
                 devices=cur.fetchall()
+            log.warning("native_school_media targets mode=%s recipients=%s devices=%s",notice_mode,len(recipients),len(devices))
         expires=min(int(row["expires_at"].timestamp()),int(time.time())+30)
         with httpx.Client(timeout=3) as client:
             for d in devices:
@@ -175,6 +180,7 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                     with get_db() as conn:
                         cur=conn.cursor()
                         if not native_device_valid(cur,school,d["identity_id"],d["credential_hash"]):
+                            log.warning("native_school_media skipped invalid_device")
                             continue
                         if district:
                             pilot.district_session(cur,school,sid,d["identity_id"])
@@ -186,7 +192,7 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                     response=client.post("https://fcm.googleapis.com/v1/projects/"+os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]+"/messages:send",
                         headers={"Authorization":"Bearer "+_access_token()},
                         json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s","restricted_package_name":"com.verifyd.safety"},"data":data}})
-                    log.info("native_school_media provider=fcm mode=%s accepted=%s",notice_mode,response.is_success)
+                    log.warning("native_school_media provider=fcm mode=%s accepted=%s status=%s",notice_mode,response.is_success,response.status_code)
                 except Exception as exc:
                     log.warning("native_school_media fcm failed: %s",type(exc).__name__)
         # Ordinary APNs alerts only; no PushKit or claims of background playback.

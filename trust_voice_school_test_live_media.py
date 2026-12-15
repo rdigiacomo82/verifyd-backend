@@ -4,6 +4,7 @@ Disabled by default, separate from live emergency activation and Circle media.
 Do not enable before isolated media, revocation, and device delivery tests.
 """
 import os
+import logging
 import uuid
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -612,9 +613,11 @@ def start_pilot(school: str, body: PilotRequest, authorization: Optional[str] = 
             row=dict(row)
             row["acknowledged_at"]=True
         record_grant(cur,school,sid,identity,ref)
-    if tasks is not None and body.mode in {"announcement","radio","intercom","response_room","trip"}:
+    if body.mode in {"announcement","radio","intercom","response_room","trip"}:
         from trust_voice_school_native_media import dispatch_native_notice, native_listen_enabled
-        if native_listen_enabled(school):
+        enabled=native_listen_enabled(school)
+        logging.getLogger(__name__).warning("native_school_media schedule mode=%s tasks=%s enabled=%s",body.mode,tasks is not None,enabled)
+        if tasks is not None and enabled:
             tasks.add_task(dispatch_native_notice,school,sid,identity)
     return json_response({"ok":True,"session":public(row,identity),"created":True})
 
