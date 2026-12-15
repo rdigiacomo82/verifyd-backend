@@ -59,3 +59,10 @@ class SafetyNotificationTests(unittest.TestCase):
             self.assertEqual(android["priority"],"NORMAL")
             self.assertEqual(android["data"]["type"],"routine")
             self.assertEqual(android["data"]["notice"],"drill")
+
+    def test_all_clear_has_distinct_native_notification_identity(self):
+        _, urgent = native_payloads("urgent", "same-broadcast", 120, 900)
+        _, clear = native_payloads("all_clear", "same-broadcast", 120, 900)
+        _, retry = native_payloads("all_clear", "same-broadcast", 120, 901)
+        self.assertNotEqual(urgent["data"]["key"], clear["data"]["key"])
+        self.assertEqual(clear["data"]["key"], retry["data"]["key"])
