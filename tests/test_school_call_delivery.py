@@ -175,3 +175,31 @@ class SchoolCallDeliveryTests(TestCase):
         joined = " ".join(logs.output)
         self.assertIn("stage=delivery_failed_before_completion error_type=RuntimeError", joined)
         self.assertNotIn("synthetic confidential string", joined)
+
+    def test_native_receipt_is_pilot_only_and_recipient_bound(self):
+        from trust_voice_school_call_delivery import native_call_receipt, NativeCallReceipt
+        cid=uuid4()
+        event=NativeCallReceipt(stage="fcm_received_high")
+        with patch("trust_voice_school_call_invites.test_call_school", return_value=False), patch("trust_voice_school_call_delivery.device_identity") as identity:
+            with self.assertRaises(HTTPException) as err:
+                native_call_receipt("school",cid,event,"credential")
+            self.assertEqual(err.exception.status_code,404)
+            identity.assert_not_called()
+        with patch("trust_voice_school_call_invites.test_call_school", return_value=True), patch("trust_voice_school_call_delivery.device_identity", return_value="recipient"):
+            self.cur.fetchone.return_value=None
+            with self.assertRaises(HTTPException) as err:
+                native_call_receipt("school",cid,event,"credential")
+            self.assertEqual(err.exception.status_code,404)
+            self.cur.fetchone.return_value={"caller":"caller","recipient":"recipient","response_room_id":None}
+            self.cur.rowcount=1
+            with self.assertLogs("trust_voice_school_call_delivery", level="WARNING") as logs:
+                self.assertEqual(native_call_receipt("school",cid,event,"credential"),{"ok":True})
+            self.assertIn("stage=native_fcm_received_high", " ".join(logs.output))
+            self.assertNotIn("credential", " ".join(logs.output))
+            self.allowed.assert_called_with(self.cur,"school","caller","recipient",None)
+
+    def test_native_receipt_rejects_arbitrary_stage(self):
+        from pydantic import ValidationError
+        from trust_voice_school_call_delivery import NativeCallReceipt
+        with self.assertRaises(ValidationError):
+            NativeCallReceipt(stage="private token")
