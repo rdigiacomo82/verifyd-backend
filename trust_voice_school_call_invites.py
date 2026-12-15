@@ -368,4 +368,11 @@ def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
         if not row:
             fail(404,"not_found")
         check_participants(cur,school,row["caller"],row["recipient"],row["response_room_id"])
-        return public(row)
+        result = public(row)
+        # Display metadata is recipient-only and never part of push delivery.
+        if identity == row["recipient"] and row["state"] == "ringing" and row["response_room_id"] is None:
+            cur.execute("SELECT handle FROM verifyd_identities WHERE id=%s", (row["caller"],))
+            caller = cur.fetchone()
+            if caller and caller.get("handle"):
+                result["caller_handle"] = caller["handle"]
+        return result
