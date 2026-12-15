@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Literal, Optional
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from trust_voice_school_live_comms_policy import AUDIENCES, enabled
@@ -357,7 +357,7 @@ def incoming_calls(school: str, identity: str = Depends(actor)):
 
 
 @router.get("/schools/{school}/calls/{call_id}")
-def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
+def status(school: str, call_id: UUID, identity: str = Depends(call_actor), response: Response = None):
     from database import get_db
     with get_db() as conn:
         cur = conn.cursor()
@@ -390,6 +390,6 @@ def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
                 logging.getLogger(__name__).warning("Safety optional caller display unavailable")
             finally:
                 cur.execute("RELEASE SAVEPOINT safety_caller_display")
-        from fastapi.responses import JSONResponse
-        from fastapi.encoders import jsonable_encoder
-        return JSONResponse(jsonable_encoder(result), headers={"Cache-Control":"no-store"})
+        if response is not None:
+            response.headers["Cache-Control"] = "no-store"
+        return result
