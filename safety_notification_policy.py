@@ -27,7 +27,7 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
             "message": "You have a new Safety message. Open the app to view it.",
             "all_clear": "Open VeriFYD Safety for the authorized all-clear.",
             "school_media": "Incoming school communication. Open VeriFYD Safety to listen."}[category]
-    key = hashlib.sha256(tag.encode()).hexdigest()
+    key = hashlib.sha256((("all_clear:" + tag) if category == "all_clear" else tag).encode()).hexdigest()
     urgent = category == "urgent"
     aps = {"alert": {"title": "VeriFYD Safety — DISTRICT DRILL" if category == "drill" else "VeriFYD Safety", "body": text}, "sound": "default",
            "interruption-level": "time-sensitive" if urgent else "active"}
