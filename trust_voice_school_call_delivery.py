@@ -235,6 +235,49 @@ def _deliver(school, call_id):
             except Exception as exc:
                 logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_error=%s", str(call_id), device["transport"], type(exc).__name__)
 
+class NativeCallReceipt(BaseModel, extra="forbid"):
+    stage: Literal["fcm_received_high", "fcm_received_normal", "telecom_submitted",
+                   "telecom_denied", "telecom_busy", "telecom_failed",
+                   "notifications_disabled", "notification_posted_fullscreen",
+                   "notification_posted_standard", "fallback_posted", "notification_failed"]
+
+
+@router.post("/schools/{school}/native-call-receipts/{call_id}")
+def native_call_receipt(school: str, call_id: UUID, body: NativeCallReceipt,
+                        credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
+    # Pilot diagnostics only. The native credential must still belong to
+    # the current recipient and a current authorized school session.
+    from trust_voice_school_call_invites import test_call_school
+    from database import get_db
+    if not test_call_school(school):
+        fail(404, "not_found")
+    identity = device_identity(school, credential)
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT caller,recipient,response_room_id FROM verifyd_school_call_invites
+            WHERE school_id=%s AND id=%s AND recipient=%s
+            AND expires_at>clock_timestamp()-interval '2 minutes'""",
+            (school, str(call_id), identity))
+        row = cur.fetchone()
+        if not row:
+            fail(404, "not_found")
+        check_participants(cur, school, row["caller"], identity, row["response_room_id"])
+        # No token, credential, name, handle, or device identifier is retained.
+        # A bounded per-call stage record is idempotent across Render instances.
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_native_receipts (
+            call_id UUID NOT NULL, stage TEXT NOT NULL, received_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY(call_id,stage))""")
+        cur.execute("""INSERT INTO verifyd_school_call_native_receipts(call_id,stage)
+            VALUES (%s,%s) ON CONFLICT DO NOTHING""",(str(call_id),body.stage))
+        created = cur.rowcount == 1
+        cur.execute("""DELETE FROM verifyd_school_call_native_receipts
+            WHERE received_at<clock_timestamp()-interval '7 days'""")
+    if created:
+        logging.getLogger(__name__).warning("safety_call_trace call_id=%s stage=native_%s",
+                                            str(call_id), body.stage)
+    return {"ok": True}
+
+
 def device_identity(school, credential):
     from database import get_db
     if not credential or len(credential) != 64:
