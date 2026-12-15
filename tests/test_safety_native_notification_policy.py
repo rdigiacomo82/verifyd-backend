@@ -26,7 +26,7 @@ class SafetyNotificationTests(unittest.TestCase):
             self.assertEqual(android["restricted_package_name"], "com.verifyd.safety")
             self.assertEqual(android["data"]["expires_at"], "900")
             self.assertNotIn("private-incident-id", repr((apple, android)))
-            self.assertEqual(android["priority"], "HIGH" if category == "urgent" else "NORMAL")
+            self.assertEqual(android["priority"], "HIGH" if category in {"urgent", "all_clear"} else "NORMAL")
             self.assertEqual(apple["aps"]["interruption-level"], "time-sensitive" if category == "urgent" else "active")
             self.assertEqual(apple["aps"]["sound"], {"urgent": "verifyd_emergency_v2.wav", "all_clear": "verifyd_all_clear.wav", "routine": "default"}[category])
 
