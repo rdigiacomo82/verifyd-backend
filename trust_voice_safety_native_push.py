@@ -78,6 +78,16 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
         cur.execute("""DELETE FROM verifyd_safety_native_devices d USING verifyd_voice_sessions s
             WHERE d.identity_id=%s AND d.identity_id=s.identity_id
             AND d.session_id=s.session_id AND s.revoked_at IS NOT NULL""", (identity["id"],))
+        # Both Safety registries send through VERIFYD_SAFETY_FCM_PROJECT_ID.
+        # Only explicit provider UNREGISTERED tombstones are eligible for cleanup.
+        from trust_voice_school_call_delivery import ensure_invalid_fcm
+        ensure_invalid_fcm(cur)
+        cur.execute("""DELETE FROM verifyd_safety_native_devices d
+            USING verifyd_school_call_invalid_fcm f
+            WHERE d.identity_id=%s AND d.transport='fcm'
+            AND d.digest=f.digest AND f.expires_at>now()""", (identity["id"],))
+        if cur.rowcount:
+            log.info("Safety native obsolete registrations removed count=%d", cur.rowcount)
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_native_devices d
             JOIN verifyd_voice_sessions s USING (session_id,identity_id)
             WHERE d.identity_id=%s AND s.revoked_at IS NULL AND installation<>%s
