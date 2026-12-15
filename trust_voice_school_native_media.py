@@ -19,6 +19,7 @@ import trust_voice_school_test_live_media as pilot
 router=APIRouter()
 log=logging.getLogger(__name__)
 MODES={"announcement","radio","intercom"}
+NOTICE_MODES=MODES | {"response_room","trip"}
 
 
 def native_listen_enabled(school):
@@ -124,7 +125,7 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                 FROM verifyd_safety_test_live_media WHERE school_id=%s AND session_id=%s
                 AND closed_at IS NULL AND expires_at>clock_timestamp()""",(school,str(sid)))
             row=cur.fetchone()
-            if not row or row["mode"] not in MODES or row.get("district_id") or pilot.invalid_room(cur,row):
+            if not row or row["mode"] not in NOTICE_MODES or row.get("district_id") or pilot.invalid_room(cur,row):
                 return
             if radio_repeat and (row["mode"]!="radio" or row.get("floor_owner")!=sender or not row.get("floor_ready")):
                 return
@@ -168,14 +169,14 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                         cur=conn.cursor()
                         if not native_device_valid(cur,school,d["identity_id"],d["credential_hash"]):
                             continue
-                        scoped_session(cur,school,sid,d["identity_id"])
+                        pilot.member_session(cur,school,sid,d["identity_id"])
                     token=_token_cipher().decrypt(d["ciphertext"].encode()).decode()
                     data={"type":"school_media","school":school,"session_id":str(sid),
                           "mode":row["mode"],"expires_at":str(expires)}
                     response=client.post("https://fcm.googleapis.com/v1/projects/"+os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]+"/messages:send",
                         headers={"Authorization":"Bearer "+_access_token()},
                         json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s","restricted_package_name":"com.verifyd.safety"},"data":data}})
-                    log.info("native_school_media provider=fcm accepted=%s",response.is_success)
+                    log.info("native_school_media provider=fcm mode=%s accepted=%s",row["mode"],response.is_success)
                 except Exception as exc:
                     log.warning("native_school_media fcm failed: %s",type(exc).__name__)
         # Ordinary APNs alerts only; no PushKit or claims of background playback.
@@ -186,7 +187,7 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                 if ttl<=0:break
                 try:
                     with get_db() as conn:
-                        scoped_session(conn.cursor(),school,sid,identity)
+                        pilot.member_session(conn.cursor(),school,sid,identity)
                     deliver(identity,"school_media","school-media:"+str(sid),ttl,apns_only=True)
                 except Exception as exc:
                     log.warning("native_school_media apns failed: %s",type(exc).__name__)
