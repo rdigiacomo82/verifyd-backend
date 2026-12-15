@@ -157,3 +157,21 @@ class SchoolCallDeliveryTests(TestCase):
                  if "INSERT INTO verifyd_school_call_invalid_fcm" in c.args[0]]
         self.assertEqual(len(inserts),1)
         self.assertEqual(inserts[0].args[1],("invalid-digest",))
+
+    def test_delivery_trace_distinguishes_missing_invite_from_push_attempt(self):
+        self.cur.fetchone.return_value = None
+        with self.assertLogs("trust_voice_school_call_delivery", level="INFO") as logs:
+            deliver("school", uuid4())
+        joined = " ".join(logs.output)
+        self.assertIn("stage=delivery_started", joined)
+        self.assertIn("stage=delivery_skipped_not_ringing_or_expired", joined)
+        self.http.post.assert_not_called()
+
+    def test_delivery_failure_traces_exception_type_not_secret(self):
+        self.cur.execute.side_effect = RuntimeError("synthetic confidential string")
+        with self.assertLogs("trust_voice_school_call_delivery", level="INFO") as logs:
+            with self.assertRaises(RuntimeError):
+                deliver("school", uuid4())
+        joined = " ".join(logs.output)
+        self.assertIn("stage=delivery_failed_before_completion error_type=RuntimeError", joined)
+        self.assertNotIn("synthetic confidential string", joined)

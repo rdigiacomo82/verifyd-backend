@@ -1,6 +1,7 @@
 """Device registrations for Safety conversations. Ordinary school alerts use a different registry."""
 import hashlib
 import hmac
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Literal, Optional
@@ -157,6 +158,17 @@ def _remove_unregistered_fcm(school, device):
 
 
 def deliver(school, call_id):
+    log = logging.getLogger(__name__)
+    log.info("safety_call_trace call_id=%s stage=delivery_started", str(call_id))
+    try:
+        return _deliver(school, call_id)
+    except Exception as exc:
+        log.warning("safety_call_trace call_id=%s stage=delivery_failed_before_completion error_type=%s",
+                    str(call_id), type(exc).__name__)
+        raise
+
+
+def _deliver(school, call_id):
     from database import get_db
     from trust_voice_native_calls import _provider_token, _token_cipher
     from trust_voice_android_calls import _access_token
@@ -167,6 +179,8 @@ def deliver(school, call_id):
             AND state='ringing' AND expires_at>now()""",(school,str(call_id)))
         call = cur.fetchone()
         if not call:
+            logging.getLogger(__name__).info(
+                "safety_call_trace call_id=%s stage=delivery_skipped_not_ringing_or_expired", str(call_id))
             return
         check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
         cur.execute("""SELECT d.* FROM verifyd_school_call_devices d WHERE school=%s AND identity_id=%s AND
@@ -176,15 +190,15 @@ def deliver(school, call_id):
                 AND s.student_id=d.identity_id AND s.session_hash=d.session_ref AND s.revoked_at IS NULL AND s.expires_at>now())))""",
             (school,call["recipient"]))
         devices = cur.fetchall()
-    import logging
     logging.getLogger(__name__).info("safety_call_trace call_id=%s stage=eligible_native_devices count=%d", str(call_id), len(devices))
     expires = int(call["expires_at"].timestamp())
     data = {"type":"school_call","school":school,"call_id":str(call_id),"media":call["media"],"expires_at":str(expires)}
-    import logging
     with httpx.Client(http2=True,timeout=3) as client:
         for device in devices:
             ttl = expires - int(datetime.now(timezone.utc).timestamp())
             if ttl <= 0:
+                logging.getLogger(__name__).info(
+                    "safety_call_trace call_id=%s stage=delivery_stopped_expired", str(call_id))
                 return
             try:
                 if device["student"]:
