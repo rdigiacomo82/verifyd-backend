@@ -371,8 +371,14 @@ def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
         result = public(row)
         # Display metadata is recipient-only and never part of push delivery.
         if identity == row["recipient"] and row["state"] == "ringing" and row["response_room_id"] is None:
-            cur.execute("SELECT handle FROM verifyd_identities WHERE id=%s", (row["caller"],))
+            cur.execute("SELECT handle, display_name FROM verifyd_identities WHERE id=%s", (row["caller"],))
             caller = cur.fetchone()
             if caller and caller.get("handle"):
                 result["caller_handle"] = caller["handle"]
+                result["caller_name"] = caller.get("display_name") or caller["handle"]
+                kind, principal = authorized_call_role(cur, school, row["caller"])
+                result["caller_role"] = "Principal" if principal else "School administrator" if kind == "admin" else kind
+                cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s", (school,))
+                record = cur.fetchone()
+                result["caller_school"] = record["school_name"] if record else ""
         return result
