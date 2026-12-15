@@ -1,5 +1,6 @@
 """School-scoped, short-lived invitations for genuine audio/video conversations."""
 import os
+import logging
 from datetime import timedelta
 from hashlib import sha256
 from typing import Literal, Optional
@@ -233,6 +234,9 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
         if created:
             from trust_voice_school_call_delivery import deliver
             tasks.add_task(deliver, school, row["id"])
+        logging.getLogger(__name__).info(
+            "safety_call_trace call_id=%s stage=%s", str(row["id"]),
+            "delivery_scheduled" if created else "idempotent_replay_no_new_delivery")
         return public(row)
 
 
