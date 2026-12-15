@@ -250,3 +250,26 @@ class SchoolCallDeliveryTests(TestCase):
                 refresh_fcm("school",uuid4(),body,"c"*64)
             self.assertEqual(err.exception.detail["error"],"fcm_refresh_conflict")
             self.assertFalse(any("INSERT INTO verifyd_school_call_devices" in c.args[0] for c in self.cur.execute.call_args_list))
+
+    def test_rejected_initial_token_bootstraps_refresh_only_for_new_pilot_client(self):
+        from trust_voice_school_call_delivery import enroll, CallDevice
+        import json
+        from uuid import uuid4
+        self.modules["trust_voice_native_calls"]._auth.return_value=(None,{"session_id":"session"})
+        self.modules["trust_voice_native_calls"]._token_cipher.return_value.encrypt.return_value=b"encrypted"
+        with patch("trust_voice_school_call_invites.test_call_school",return_value=True), patch("trust_voice_school_call_invites.authorized_call_role",return_value=("admin",True)), patch.dict(os.environ,{"VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY":"test-only"}):
+            self.cur.fetchone.side_effect=[{"invalid":1},None,None]
+            response=enroll("school",uuid4(),CallDevice(transport="fcm",token="a"*48,background_refresh=True,client_build=23),"recipient","Bearer session",None)
+            payload=json.loads(response.body)
+            self.assertFalse(payload["registered"])
+            self.assertTrue(payload["recovery_required"])
+            self.assertRegex(payload["refresh_device"],r"^[0-9a-f]{64}$")
+            self.assertNotIn("call_device",payload)
+            self.assertFalse(any("INSERT INTO verifyd_school_call_devices" in c.args[0] for c in self.cur.execute.call_args_list))
+            self.assertTrue(any("INSERT INTO verifyd_school_call_refresh_grants" in c.args[0] for c in self.cur.execute.call_args_list))
+            self.cur.reset_mock()
+            self.cur.fetchone.side_effect=[{"invalid":1}]
+            with self.assertRaises(HTTPException) as err:
+                enroll("school",uuid4(),CallDevice(transport="fcm",token="a"*48,background_refresh=True),"recipient","Bearer session",None)
+            self.assertEqual(err.exception.status_code,409)
+            self.assertFalse(any("INSERT INTO verifyd_school_call_refresh_grants" in c.args[0] for c in self.cur.execute.call_args_list))
