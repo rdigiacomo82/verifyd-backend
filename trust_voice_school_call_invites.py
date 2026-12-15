@@ -369,16 +369,27 @@ def status(school: str, call_id: UUID, identity: str = Depends(call_actor)):
             fail(404,"not_found")
         check_participants(cur,school,row["caller"],row["recipient"],row["response_room_id"])
         result = public(row)
-        # Display metadata is recipient-only and never part of push delivery.
-        if identity == row["recipient"] and row["state"] == "ringing" and row["response_room_id"] is None:
-            cur.execute("SELECT handle, display_name FROM verifyd_identities WHERE id=%s", (row["caller"],))
-            caller = cur.fetchone()
-            if caller and caller.get("handle"):
-                result["caller_handle"] = caller["handle"]
-                result["caller_name"] = caller.get("display_name") or caller["handle"]
-                kind, principal = authorized_call_role(cur, school, row["caller"])
-                result["caller_role"] = "Principal" if principal else "School administrator" if kind == "admin" else kind
-                cur.execute("SELECT school_name FROM verifyd_safety_training_schools WHERE school_id=%s", (school,))
-                record = cur.fetchone()
-                result["caller_school"] = record["school_name"] if record else ""
-        return result
+        # Optional display data must never break the existing call status contract.
+        if str(identity) == str(row["recipient"]) and row["state"] == "ringing" and row["response_room_id"] is None:
+            cur.execute("SAVEPOINT safety_caller_display")
+            try:
+                cur.execute("""SELECT i.handle,i.display_name,m.role,s.school_name
+                    FROM verifyd_identities i
+                    JOIN verifyd_safety_training_members m ON m.identity_id=i.id
+                    JOIN verifyd_safety_training_schools s ON s.school_id=m.school_id
+                    WHERE i.id=%s AND m.school_id=%s AND %s>clock_timestamp()""",
+                    (row["caller"],school,row["expires_at"]))
+                caller = cur.fetchone()
+                if caller and caller.get("handle"):
+                    result.update(caller_handle=caller["handle"],
+                        caller_name=caller.get("display_name") or caller["handle"],
+                        caller_role="Principal" if caller["role"]=="principal" else "School administrator",
+                        caller_school=caller.get("school_name") or "")
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT safety_caller_display")
+                logging.getLogger(__name__).warning("Safety optional caller display unavailable")
+            finally:
+                cur.execute("RELEASE SAVEPOINT safety_caller_display")
+        from fastapi.responses import JSONResponse
+        from fastapi.encoders import jsonable_encoder
+        return JSONResponse(jsonable_encoder(result), headers={"Cache-Control":"no-store"})
