@@ -73,11 +73,27 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
         schema(cur)
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (str(identity["id"]),))
         _installation_lock(cur,body,digest)
+        # Remove only registrations whose owning session is explicitly revoked.
+        # Permanent trusted sessions must not be expired by age.
+        cur.execute("""DELETE FROM verifyd_safety_native_devices d USING verifyd_voice_sessions s
+            WHERE d.identity_id=%s AND d.identity_id=s.identity_id
+            AND d.session_id=s.session_id AND s.revoked_at IS NOT NULL""", (identity["id"],))
+        # Both Safety registries send through VERIFYD_SAFETY_FCM_PROJECT_ID.
+        # Only explicit provider UNREGISTERED tombstones are eligible for cleanup.
+        from trust_voice_school_call_delivery import ensure_invalid_fcm
+        ensure_invalid_fcm(cur)
+        cur.execute("""DELETE FROM verifyd_safety_native_devices d
+            USING verifyd_school_call_invalid_fcm f
+            WHERE d.identity_id=%s AND d.transport='fcm'
+            AND d.digest=f.digest AND f.expires_at>now()""", (identity["id"],))
+        if cur.rowcount:
+            log.info("Safety native obsolete registrations removed count=%d", cur.rowcount)
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_native_devices d
             JOIN verifyd_voice_sessions s USING (session_id,identity_id)
             WHERE d.identity_id=%s AND s.revoked_at IS NULL AND installation<>%s
             AND digest<>%s""", (identity["id"], str(body.installation), digest))
         if cur.fetchone()["n"] >= 8:
+            log.warning("Safety native enrollment rejected reason=device_limit transport=%s", body.transport)
             raise HTTPException(409, "Device limit reached")
         cur.execute("DELETE FROM verifyd_safety_native_devices WHERE digest=%s AND transport=%s AND installation<>%s",
                     (digest, body.transport, str(body.installation)))
@@ -246,6 +262,7 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                         invalid = response.status_code == 410
                     accepted += int(response.is_success)
                     if invalid:
+                        log.info("Safety native provider rejected obsolete registration transport=%s", device["transport"])
                         table="verifyd_safety_student_native_devices" if "session_hash" in device else "verifyd_safety_native_devices"
                         with get_db() as conn:
                             conn.cursor().execute("DELETE FROM "+table+" WHERE installation=%s AND transport=%s AND ciphertext=%s",
