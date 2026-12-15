@@ -18,6 +18,7 @@ class CallDevice(BaseModel, extra="forbid"):
     transport: Literal["fcm", "voip-production", "voip-sandbox"]
     token: str = Field(min_length=32, max_length=4096, pattern=r"^[A-Za-z0-9_:.-]+$")
     background_refresh: bool = False
+    client_build: Optional[int] = Field(default=None,ge=1,le=1000000)
 
     @model_validator(mode="after")
     def validate_apns(self):
@@ -95,20 +96,44 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
     credential = _call_credential(school, installation, body.transport, identity, session_ref, digest)
     credential_hash = _secret_hash(credential)
     refresh = None
+    needs_recovery = False
+    pilot = test_call_school(school)
     with get_db() as conn:
         cur = conn.cursor()
         kind, _ = authorized_call_role(cur, school, identity)
         ensure_devices(cur)
         if body.transport == "fcm":
-            check_fcm_registration(cur, digest)
+            # A current authorized pilot administrator can bootstrap a limited
+            # recovery grant even when the provider has already rejected the
+            # initial token. Never create a delivery row for a rejected token.
+            can_bootstrap = (body.background_refresh and body.client_build is not None
+                             and body.client_build>=23 and not student and kind=="admin" and pilot)
+            try:
+                check_fcm_registration(cur, digest)
+            except HTTPException as exc:
+                if not can_bootstrap or exc.status_code!=409 or exc.detail.get("error")!="school_call_fcm_token_unregistered":
+                    raise
+                needs_recovery = True
+                # Do not take over another installation/account's registration.
+                cur.execute("""SELECT 1 FROM verifyd_school_call_devices
+                    WHERE transport='fcm' AND (installation=%s OR digest=%s)
+                    AND identity_id<>%s LIMIT 1""",(str(installation),digest,identity))
+                if cur.fetchone():
+                    fail(409,"fcm_refresh_conflict")
             ensure_refresh_grants(cur)
+            if needs_recovery:
+                cur.execute("""SELECT 1 FROM verifyd_school_call_refresh_grants
+                    WHERE (installation=%s OR digest=%s) AND identity_id<>%s
+                    AND expires_at>now() LIMIT 1""",(str(installation),digest,identity))
+                if cur.fetchone():
+                    fail(409,"fcm_refresh_conflict")
             cur.execute("""DELETE FROM verifyd_school_call_refresh_grants WHERE expires_at<=now()
                 OR ((installation=%s OR digest=%s) AND identity_id<>%s)
                 OR (school=%s AND digest=%s AND installation<>%s)""",
                 (str(installation),digest,identity,school,digest,str(installation)))
             # Explicitly opt in only for the Android Test School administrator pilot.
             # An older client or explicit non-opt-in cannot leave a recovery grant active.
-            if body.background_refresh and not student and kind=="admin" and test_call_school(school):
+            if body.background_refresh and not student and kind=="admin" and pilot:
                 refresh = _refresh_credential(school, installation, identity, session_ref)
                 cur.execute("""INSERT INTO verifyd_school_call_refresh_grants
                     (school,installation,identity_id,session_ref,secret_hash,digest,expires_at)
@@ -120,6 +145,18 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
             else:
                 cur.execute("DELETE FROM verifyd_school_call_refresh_grants WHERE school=%s AND installation=%s",
                             (school,str(installation)))
+        if needs_recovery:
+            # Remove only an exact obsolete row owned by this same session;
+            # leave a newer token untouched. Recovery credentials cannot answer calls.
+            cur.execute("""DELETE FROM verifyd_school_call_devices
+                WHERE school=%s AND installation=%s AND transport='fcm'
+                AND identity_id=%s AND session_ref=%s AND digest=%s""",
+                (school,str(installation),identity,session_ref,digest))
+            from fastapi.responses import JSONResponse
+            logging.getLogger(__name__).warning(
+                "safety_fcm_enrollment build=%s stage=recovery_bootstrapped",body.client_build)
+            return JSONResponse({"registered":False,"recovery_required":True,
+                "refresh_device":refresh,"token_digest":digest},headers={"Cache-Control":"no-store"})
         cur.execute("""DELETE FROM verifyd_school_call_devices
             WHERE transport=%s AND (digest=%s OR installation=%s) AND identity_id<>%s""",
             (body.transport,digest,str(installation),identity))
@@ -134,6 +171,10 @@ def enroll(school: str, installation: UUID, body: CallDevice, identity: str = De
     result = {"registered": True, "call_device": credential}
     if refresh:
         result.update(refresh_device=refresh, token_digest=digest)
+    if pilot and body.transport=="fcm":
+        logging.getLogger(__name__).warning(
+            "safety_fcm_enrollment build=%s stage=registered refresh_requested=%s refresh_granted=%s role=%s",
+            body.client_build or "unreported",body.background_refresh,bool(refresh),kind)
     return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
 
