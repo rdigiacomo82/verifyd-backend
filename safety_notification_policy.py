@@ -40,7 +40,7 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     if urgent and critical:
         aps.update({"sound": {"critical": 1, "name": "default", "volume": 1.0},
                     "interruption-level": "critical"})
-    android = {"priority": "HIGH" if urgent else "NORMAL", "ttl": f"{ttl}s",
+    android = {"priority": "HIGH" if category in {"urgent", "all_clear"} else "NORMAL", "ttl": f"{ttl}s",
                "restricted_package_name": "com.verifyd.safety",
                "data": {"type": "routine" if category in {"message","school_media","drill"} else category, "key": key, "expires_at": str(expires_at)}}
     # Older Safety builds display a normal generic update. Newer builds use
