@@ -76,3 +76,30 @@ class SchoolCallDeliveryTests(TestCase):
         from pydantic import ValidationError
         with self.assertRaises(ValidationError):
             CallDevice(transport="apns-production",token="a"*64)
+
+    def test_provider_error_category_is_allowlisted(self):
+        from trust_voice_school_call_delivery import fcm_error_category
+        for code in ("UNREGISTERED", "SENDER_ID_MISMATCH", "INVALID_ARGUMENT"):
+            response = Mock()
+            response.json.return_value = {"error": {"status": "NOT_FOUND",
+                "message": "private token", "details": [
+                    {"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": code}]}}
+            self.assertEqual(fcm_error_category(response), code)
+        response.json.return_value = {"error": {"status": "NOT_FOUND", "message": "private token"}}
+        self.assertEqual(fcm_error_category(response), "NOT_FOUND")
+        response.json.return_value = {"error": {"status": "private token", "details": [
+            {"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError", "errorCode": "private token"}]}}
+        self.assertEqual(fcm_error_category(response), "UNKNOWN")
+        response.json.side_effect = ValueError()
+        self.assertEqual(fcm_error_category(response), "UNKNOWN")
+
+    def test_rejected_fcm_logs_category_without_provider_body(self):
+        self.cur.fetchall.return_value = [self.devices[0]]
+        self.http.post.return_value = Mock(is_success=False, status_code=404)
+        self.http.post.return_value.json.return_value = {"error": {"message": "private token",
+            "details": [{"@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+                         "errorCode": "UNREGISTERED"}]}}
+        with self.assertLogs("trust_voice_school_call_delivery", level="WARNING") as logs:
+            deliver("school", uuid4())
+        self.assertIn("category=UNREGISTERED", " ".join(logs.output))
+        self.assertNotIn("private token", " ".join(logs.output))
