@@ -125,8 +125,12 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                 FROM verifyd_safety_test_live_media WHERE school_id=%s AND session_id=%s
                 AND closed_at IS NULL AND expires_at>clock_timestamp()""",(school,str(sid)))
             row=cur.fetchone()
-            if not row or row["mode"] not in NOTICE_MODES or row.get("district_id") or pilot.invalid_room(cur,row):
+            if not row or row["mode"] not in NOTICE_MODES or pilot.invalid_room(cur,row):
                 return
+            district=bool(row.get("district_id"))
+            if district and (radio_repeat or sender!=row["creator_id"]):
+                return
+            notice_mode="district" if district else row["mode"]
             if radio_repeat and (row["mode"]!="radio" or row.get("floor_owner")!=sender or not row.get("floor_ready")):
                 return
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_test_native_notice_throttle(
@@ -145,7 +149,10 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                 if row["mode"]!="radio" and member["identity_id"]==row["creator_id"]:
                     continue
                 try:
-                    pilot.authorize_media_member(cur,school,member["identity_id"],row["mode"])
+                    if district:
+                        pilot.district_session(cur,school,sid,member["identity_id"])
+                    else:
+                        pilot.authorize_media_member(cur,school,member["identity_id"],row["mode"])
                     recipients.append(member["identity_id"])
                 except HTTPException:
                     continue
@@ -169,14 +176,17 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                         cur=conn.cursor()
                         if not native_device_valid(cur,school,d["identity_id"],d["credential_hash"]):
                             continue
-                        pilot.member_session(cur,school,sid,d["identity_id"])
+                        if district:
+                            pilot.district_session(cur,school,sid,d["identity_id"])
+                        else:
+                            pilot.member_session(cur,school,sid,d["identity_id"])
                     token=_token_cipher().decrypt(d["ciphertext"].encode()).decode()
                     data={"type":"school_media","school":school,"session_id":str(sid),
-                          "mode":row["mode"],"expires_at":str(expires)}
+                          "mode":notice_mode,"expires_at":str(expires)}
                     response=client.post("https://fcm.googleapis.com/v1/projects/"+os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]+"/messages:send",
                         headers={"Authorization":"Bearer "+_access_token()},
                         json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s","restricted_package_name":"com.verifyd.safety"},"data":data}})
-                    log.info("native_school_media provider=fcm mode=%s accepted=%s",row["mode"],response.is_success)
+                    log.info("native_school_media provider=fcm mode=%s accepted=%s",notice_mode,response.is_success)
                 except Exception as exc:
                     log.warning("native_school_media fcm failed: %s",type(exc).__name__)
         # Ordinary APNs alerts only; no PushKit or claims of background playback.
@@ -187,7 +197,10 @@ def dispatch_native_notice(school,sid,sender,radio_repeat=False):
                 if ttl<=0:break
                 try:
                     with get_db() as conn:
-                        pilot.member_session(conn.cursor(),school,sid,identity)
+                        if district:
+                            pilot.district_session(conn.cursor(),school,sid,identity)
+                        else:
+                            pilot.member_session(conn.cursor(),school,sid,identity)
                     deliver(identity,"school_media","school-media:"+str(sid),ttl,apns_only=True)
                 except Exception as exc:
                     log.warning("native_school_media apns failed: %s",type(exc).__name__)
