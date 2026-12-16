@@ -2054,6 +2054,75 @@ def _public_call_identity(identity: Optional[dict]) -> Optional[dict]:
     return public
 
 
+# Circle only. Never return the account key, cache a response in a shared
+# cache, or log the provider response (it contains temporary credentials).
+_circle_turn_windows = {}
+
+
+async def _circle_turn_call(call_id, participant):
+    call = await _get_call_state(call_id)
+    if (not call or call.get("state") != "answered" or not participant
+            or participant not in (call.get("caller_id"), call.get("callee_id"))
+            or (call.get("resume_legs") and resume_protocol.expired(call, time.time()))):
+        raise HTTPException(403, detail={"error": "active_call_required"})
+
+
+@router.post("/calls/{call_id}/ice-servers")
+async def circle_ice_servers(call_id: str, authorization: Optional[str] = Header(default=None)):
+    import httpx
+    from fastapi.responses import JSONResponse
+
+    _require_enabled()
+    if not _webrtc_enabled() or not call_id.startswith("tvcall_") or len(call_id) > 96:
+        raise HTTPException(404, detail={"error": "call_not_found"})
+    identity = await run_in_threadpool(_identity_from_http_authorization, authorization)
+    participant = str(identity["id"])
+    await _circle_turn_call(call_id, participant)
+    key = os.getenv("VERIFYD_CIRCLE_TURN_KEY_ID", "").strip()
+    secret = os.getenv("VERIFYD_CIRCLE_TURN_SECRET", "").strip()
+    if not key or not secret:
+        raise HTTPException(503, detail={"error": "relay_unconfigured"})
+
+    now = time.monotonic()
+    if len(_circle_turn_windows) >= 4096:
+        for owner, (until, _) in list(_circle_turn_windows.items()):
+            if until <= now:
+                _circle_turn_windows.pop(owner, None)
+    until, count = _circle_turn_windows.get(participant, (0, 0))
+    if until <= now:
+        until, count = now + 60, 0
+    if count >= 12 or (participant not in _circle_turn_windows and len(_circle_turn_windows) >= 4096):
+        raise HTTPException(429, detail={"error": "relay_rate_limit"})
+    _circle_turn_windows[participant] = (until, count + 1)
+
+    try:
+        async with httpx.AsyncClient(timeout=2.5, follow_redirects=False, trust_env=False) as client:
+            resp = await asyncio.wait_for(client.post(
+                f"https://rtc.live.cloudflare.com/v1/turn/keys/{key}/credentials/generate-ice-servers",
+                headers={"Authorization": "Bearer " + secret}, json={"ttl": 7200}
+            ), timeout=3)
+        resp.raise_for_status()
+        servers = []
+        for entry in resp.json()["iceServers"]:
+            urls = [u for u in entry["urls"] if u in (
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turn:turn.cloudflare.com:3478?transport=tcp",
+                "turns:turn.cloudflare.com:5349?transport=tcp",
+                "turns:turn.cloudflare.com:443?transport=tcp",
+            )]
+            if urls and all(isinstance(entry.get(k), str) and entry[k] for k in ("username", "credential")):
+                servers.append(dict(urls=urls, username=entry["username"], credential=entry["credential"]))
+        if not servers:
+            raise ValueError("missing relay")
+    except (httpx.HTTPError, asyncio.TimeoutError, KeyError, ValueError, TypeError, AttributeError) as exc:
+        log.warning("circle_turn unavailable kind=%s", type(exc).__name__)
+        raise HTTPException(503, detail={"error": "relay_unavailable"}) from None
+
+    await _circle_turn_call(call_id, participant)
+    log.info("call_trace event=relay_available call_id=%s", call_id)
+    return JSONResponse({"iceServers": servers}, headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/calls/summary")
 def call_summary(
     authorization: Optional[str] = Header(default=None),
