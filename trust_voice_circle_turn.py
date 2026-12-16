@@ -6,7 +6,8 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from urllib.request import Request, urlopen
+
+import requests
 
 log = logging.getLogger("verifyd.trust_voice.circle_turn")
 TTL = 4 * 60 * 60
@@ -20,15 +21,27 @@ def _request_servers():
     secret = os.environ.get("VERIFYD_CIRCLE_TURN_SECRET", "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key) or not secret:
         return None
-    request = Request(
-        f"https://rtc.live.cloudflare.com/v1/turn/keys/{key}/credentials/generate-ice-servers",
-        data=json.dumps({"ttl": TTL}).encode(),
-        headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
-        method="POST",
-    )
+    # Use the installed HTTPS client verified against Realtime from production.
+    # Never follow redirects with the long-lived provider bearer token.
     try:
-        with urlopen(request, timeout=4) as response:
-            raw = json.loads(response.read(32768))
+        with requests.post(
+            f"https://rtc.live.cloudflare.com/v1/turn/keys/{key}/credentials/generate-ice-servers",
+            json={"ttl": TTL},
+            headers={"Authorization": f"Bearer {secret}"},
+            timeout=4,
+            allow_redirects=False,
+            stream=True,
+        ) as response:
+            if not 200 <= response.status_code < 300:
+                log.warning("circle_turn_provider_failed status=%s", response.status_code)
+                return None
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=8192):
+                body.extend(chunk)
+                if len(body) > 32768:
+                    log.warning("circle_turn_provider_failed reason=response_too_large")
+                    return None
+            raw = json.loads(body)
         result = []
         for server in raw.get("iceServers", []):
             urls = server.get("urls", [])
@@ -43,7 +56,9 @@ def _request_servers():
             if turn and isinstance(server.get("username"), str) and server["username"] and isinstance(server.get("credential"), str) and server["credential"]:
                 result.append({"urls": turn, "username": server["username"], "credential": server["credential"]})
         if any("credential" in server for server in result):
+            log.info("circle_turn_provider_issued server_count=%s", len(result))
             return result
+        log.warning("circle_turn_provider_failed reason=no_relay_credentials")
     except Exception as exc:
         # Do not log key IDs, provider response, credentials, or request URLs.
         log.warning("circle_turn_provider_failed error_type=%s", type(exc).__name__)
