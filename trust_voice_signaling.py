@@ -2054,6 +2054,33 @@ def _public_call_identity(identity: Optional[dict]) -> Optional[dict]:
     return public
 
 
+@router.post("/calls/{call_id}/circle-ice")
+async def circle_call_ice(
+    call_id: str,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Issue temporary TURN credentials to authenticated Circle call participants."""
+    from fastapi.responses import JSONResponse
+    from trust_voice_circle_turn import get_ice_servers
+
+    _require_enabled()
+    if not _webrtc_enabled():
+        raise HTTPException(409, detail={"error": "webrtc_not_enabled"})
+    identity = await run_in_threadpool(_identity_from_http_authorization, authorization)
+    call = await _get_call_state(call_id)
+    if not call or identity["id"] not in {call.get("caller_id"), call.get("callee_id")}:
+        raise HTTPException(404, detail={"error": "call_not_found"})
+    if call.get("state") != "answered":
+        raise HTTPException(409, detail={"error": "invalid_call_state"})
+    # School Safety has its own media routes and never uses this endpoint.
+    servers = await run_in_threadpool(get_ice_servers, call_id, identity["id"])
+    if not servers:
+        log.info("call_trace event=circle_turn call_id=%s available=False", call_id)
+        raise HTTPException(503, detail={"error": "circle_turn_unavailable"})
+    log.info("call_trace event=circle_turn call_id=%s available=True", call_id)
+    return JSONResponse({"iceServers": servers}, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/calls/summary")
 def call_summary(
     authorization: Optional[str] = Header(default=None),
