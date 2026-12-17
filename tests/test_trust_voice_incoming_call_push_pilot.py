@@ -18,6 +18,7 @@ FN_NAMES = {
     "_incoming_call_push_subscription_ready",
     "_send_incoming_call_pilot_push",
     "_replay_pilot_ringing_calls",
+    "_send_call_event",
 }
 
 

@@ -198,7 +198,7 @@ class AndroidPilotTests(unittest.TestCase):
 
     def test_scoped_device_can_decline_but_cannot_answer_without_media(self):
         with patch.dict(os.environ, ENV, clear=True), \
-             patch.object(android, '_paired_identity', return_value=IDENTITY['id']), \
+             patch.object(android, '_authorized_device', return_value={'package_name': android.PACKAGE, 'identity_id': IDENTITY['id']}), \
              patch.object(signaling, 'native_call_snapshot', new_callable=AsyncMock,
                           return_value={'is_callee': True}), \
              patch.object(signaling, 'apply_call_action', new_callable=AsyncMock,

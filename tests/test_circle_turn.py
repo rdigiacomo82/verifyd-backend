@@ -5,7 +5,7 @@ import os
 import unittest
 from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
-from typing import Optional
+from typing import Literal, Optional
 from fastapi import HTTPException, Header
 from fastapi.concurrency import run_in_threadpool
 import trust_voice_circle_turn as turn
@@ -74,9 +74,9 @@ class TestRoute(unittest.IsolatedAsyncioTestCase):
         source = (Path(__file__).resolve().parents[1] / "trust_voice_signaling.py").read_text()
         function = next(n for n in ast.parse(source).body if isinstance(n, ast.AsyncFunctionDef) and n.name == "circle_call_ice")
         function.decorator_list = []
-        self.namespace = {"Optional": Optional, "Header": Header, "HTTPException": HTTPException,
+        self.namespace = {"Optional": Optional, "Literal": Literal, "Header": Header, "HTTPException": HTTPException,
             "run_in_threadpool": run_in_threadpool, "_require_enabled": MagicMock(),
-            "_webrtc_enabled": lambda: True, "_identity_from_http_authorization": lambda token: {"id": "alice"},
+            "_webrtc_enabled": lambda: True, "_identity_from_http_authorization": lambda token, scope: {"id": "alice"},
             "_get_call_state": AsyncMock(return_value={"caller_id": "alice", "callee_id": "bob", "state": "answered"}),
             "log": MagicMock()}
         exec(compile(ast.Module(body=[function], type_ignores=[]), "<isolated route>", "exec"), self.namespace)

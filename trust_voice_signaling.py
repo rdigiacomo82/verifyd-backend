@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Literal, Optional, Set
 
 from fastapi import (
     APIRouter,
@@ -89,10 +89,13 @@ async def _local_send_to_identity(identity_id: str, payload: dict) -> int:
     """Deliver to sockets owned by this process only."""
     async with _state_lock:
         sockets = list(_connections.get(identity_id, set()))
+        if payload.get("call_id"):
+            scope = payload.get("_call_app_scope", "circle")
+            sockets = [ws for ws in sockets if _connection_meta.get(id(ws), {}).get("app_scope", "circle") == scope]
         target_connection = payload.get("_resume_target_connection")
         if target_connection:
             sockets = [ws for ws in sockets if _connection_meta.get(id(ws), {}).get("connection_id") == target_connection]
-    payload = {k: v for k, v in payload.items() if k != "_resume_target_connection"}
+    payload = {k: v for k, v in payload.items() if k not in {"_resume_target_connection", "_call_app_scope"}}
     sent = 0
     # Native resume media is delivered only to the exact bound connection.
     # Untargeted terminal events may close all scoped sockets for this call.
@@ -391,6 +394,7 @@ def ensure_call_history_schema() -> None:
             )
             """
         )
+        cur.execute("ALTER TABLE verifyd_voice_calls ADD COLUMN IF NOT EXISTS app_scope TEXT NOT NULL DEFAULT 'circle'")
         cur.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_verifyd_voice_calls_callee_missed
@@ -442,6 +446,7 @@ def _create_call_history(
     caller_identity_id: str,
     callee_identity_id: str,
     call_type: str = "audio",
+    app_scope: str = "circle",
 ) -> None:
     ensure_call_history_schema()
 
@@ -456,6 +461,7 @@ def _create_call_history(
                 caller_identity_id,
                 callee_identity_id,
                 call_type,
+                app_scope,
                 status,
                 started_at,
                 answered_at,
@@ -465,7 +471,7 @@ def _create_call_history(
                 ended_reason
             )
             VALUES (
-                %s, %s, %s, %s, 'ringing', %s,
+                %s, %s, %s, %s, %s, 'ringing', %s,
                 NULL, NULL, NULL, NULL, NULL
             )
             ON CONFLICT (call_id) DO NOTHING
@@ -475,6 +481,7 @@ def _create_call_history(
                 caller_identity_id,
                 callee_identity_id,
                 call_type,
+                app_scope,
                 now,
             ),
         )
@@ -587,7 +594,7 @@ async def _shared_call_expired(call_id: str, call: dict) -> None:
     if call.get("resume_expired"):
         await asyncio.to_thread(_record_call_terminal, call_id, "ended", "resume_timeout")
         for identity_id in (call["caller_id"], call["callee_id"]):
-            await _send_to_identity(identity_id, {"type": "call_ended", "call_id": call_id, "reason": "resume_timeout"})
+            await _send_call_event(call, identity_id, {"type": "call_ended", "call_id": call_id, "reason": "resume_timeout"})
         return
     await _finish_expired_call(call_id, call)
 
@@ -598,16 +605,18 @@ async def _finish_expired_call(call_id: str, call: dict) -> None:
     missed_at = _record_call_terminal(call_id, "missed", "no_answer")
     caller_identity = _identity_by_id(caller_id) if caller_id else None
 
-    await _send_to_identity(caller_id, {
+    await _send_call_event(call, caller_id, {
         "type": "call_no_answer", "call_id": call_id, "reason": "no_answer",
     })
-    await _send_to_identity(callee_id, {
+    await _send_call_event(call, callee_id, {
         "type": "call_missed",
         "call_id": call_id,
         "caller": _public_identity(caller_identity) if caller_identity else None,
         "missed_at": missed_at,
     })
 
+    if call.get("app_scope") == "therapy":
+        return  # The shared browser push subscription belongs to the Voice/Circle client.
     try:
         from trust_voice_push import notify_identity_push
         caller_public = _public_identity(caller_identity) if caller_identity else None
@@ -1100,6 +1109,10 @@ async def _send(
         return False
 
 
+async def _send_call_event(call: dict, identity_id: str, payload: dict) -> int:
+    return await _send_to_identity(identity_id, {**payload, "_call_app_scope": call.get("app_scope", "circle")})
+
+
 async def _send_to_identity(
     identity_id: str,
     payload: dict,
@@ -1242,7 +1255,7 @@ async def _send_incoming_call_pilot_push(
         return False
 
 
-async def _replay_pilot_ringing_calls(identity_id: str, websocket: WebSocket) -> set[str]:
+async def _replay_pilot_ringing_calls(identity_id: str, websocket: WebSocket, app_scope: str = "circle") -> set[str]:
     """Deliver live invitations and return the call IDs sent on this socket."""
     replayed_call_ids = set()
     list_state_fn = globals().get("_list_call_states")
@@ -1257,7 +1270,7 @@ async def _replay_pilot_ringing_calls(identity_id: str, websocket: WebSocket) ->
             ]
     pending = [
         dict(call) for call in calls
-        if call.get("state") == "ringing"
+        if call.get("app_scope", "circle") == app_scope and call.get("state") == "ringing"
         and (call.get("pilot_incoming_push") or call.get("native_incoming_push") or call.get("android_incoming_push"))
         and str(call.get("callee_id") or "") == identity_id
     ]
@@ -1294,27 +1307,31 @@ async def _replay_pilot_ringing_calls(identity_id: str, websocket: WebSocket) ->
 
 
 async def _presence(
-    identity_id: str,
+    identity_id: str, app_scope: Optional[str] = None,
 ) -> bool:
     if _shared_state_enabled():
         state = await _shared_state()
-        return await state.is_online(identity_id)
+        key = f"calls:{app_scope}:{identity_id}" if app_scope else identity_id
+        return await state.is_online(key)
     async with _state_lock:
-        return bool(
-            _connections.get(
-                identity_id
-            )
-        )
+        return any(app_scope is None or _connection_meta.get(id(ws), {}).get("app_scope", "circle") == app_scope
+                   for ws in _connections.get(identity_id, ()))
 
 
 async def _register(
     identity_id: str,
     ws: WebSocket,
     token_payload: dict,
+    app_scope: str = "circle",
 ) -> None:
     if _shared_state_enabled():
         state = await _shared_state()
         await state.add_connection(identity_id)
+        try:
+            await state.add_connection(f"calls:{app_scope}:{identity_id}")
+        except Exception:
+            await state.remove_connection(identity_id)
+            raise
 
     async with _state_lock:
         _connections[
@@ -1326,6 +1343,7 @@ async def _register(
         _connection_meta[
             id(ws)
         ] = {
+            "app_scope": app_scope,
             "connection_id": uuid.uuid4().hex,
             "identity_id": (
                 identity_id
@@ -1366,13 +1384,15 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
 
         # Only tear down calls if this identity has no remaining live
         # Trust Voice socket on another tab/device.
-        identity_still_online = bool(_connections.get(identity_id))
+        app_scope = disconnected_meta.get("app_scope", "circle")
+        identity_still_online = any(_connection_meta.get(id(peer), {}).get("app_scope", "circle") == app_scope
+                                    for peer in _connections.get(identity_id, ()))
         shared_mode = bool(globals().get("_shared_state_enabled", lambda: False)())
         affected = []
 
         if not identity_still_online and not shared_mode:
             for call_id, call in list(_active_calls.items()):
-                if identity_id in {
+                if call.get("app_scope", "circle") == app_scope and identity_id in {
                     call.get("caller_id"),
                     call.get("callee_id"),
                 }:
@@ -1395,9 +1415,10 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
     if shared_mode:
         state = await _shared_state()
         await state.remove_connection(identity_id)
-        identity_still_online = await _presence(identity_id)
+        await state.remove_connection(f"calls:{app_scope}:{identity_id}")
+        identity_still_online = await _presence(identity_id, app_scope)
         # Only the bound leg may enter grace; unrelated tabs do not extend it.
-        records = await _list_call_states(identity_id)
+        records = [r for r in await _list_call_states(identity_id) if r.get("app_scope", "circle") == app_scope]
         for record in records:
             if record.get("resume_legs"):
                 await state.update_call(record["call_id"], expected_state="answered",
@@ -1450,7 +1471,8 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
                     "callee_disconnected",
                 )
 
-                await _send_to_identity(
+                await _send_call_event(
+                    call,
                     caller_id,
                     {
                         "type": "call_no_answer",
@@ -1461,7 +1483,8 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
 
                 caller_identity = _identity_by_id(caller_id)
 
-                await _send_to_identity(
+                await _send_call_event(
+                    call,
                     callee_id,
                     {
                         "type": "call_missed",
@@ -1482,7 +1505,8 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
                     "caller_disconnected",
                 )
 
-                await _send_to_identity(
+                await _send_call_event(
+                    call,
                     peer_id,
                     {
                         "type": "call_ended",
@@ -1500,7 +1524,7 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
         )
 
         event = {"type": "call_ended", "call_id": call_id, "reason": "peer_disconnected"}
-        await _send_to_identity(peer_id, event)
+        await _send_call_event(call, peer_id, event)
         if call.get("android_media_socket") is not None:
             await _send(call["android_media_socket"], event)
 
@@ -2025,10 +2049,13 @@ def revoke_all_sessions(
 
 
 def _identity_from_http_authorization(
-    authorization: Optional[str],
+    authorization: Optional[str], app_scope: str = "circle",
 ) -> dict:
     token = _token_from_authorization(authorization)
     payload = _verify_token(token)
+
+    if app_scope == "therapy" and (payload.get("purpose") != "trust_voice_session" or not payload.get("session_id")):
+        raise HTTPException(401, detail={"error": "persistent_session_required"})
 
     identity = _identity_by_id(
         str(payload.get("identity_id") or "")
@@ -2058,6 +2085,7 @@ def _public_call_identity(identity: Optional[dict]) -> Optional[dict]:
 async def circle_call_ice(
     call_id: str,
     authorization: Optional[str] = Header(default=None),
+    app_scope: Literal["circle", "therapy"] = "circle",
 ):
     """Issue temporary TURN credentials to authenticated Circle call participants."""
     from fastapi.responses import JSONResponse
@@ -2066,12 +2094,14 @@ async def circle_call_ice(
     _require_enabled()
     if not _webrtc_enabled():
         raise HTTPException(409, detail={"error": "webrtc_not_enabled"})
-    identity = await run_in_threadpool(_identity_from_http_authorization, authorization)
+    identity = await run_in_threadpool(_identity_from_http_authorization, authorization, app_scope)
     call = await _get_call_state(call_id)
-    if not call or identity["id"] not in {call.get("caller_id"), call.get("callee_id")}:
+    if not call or call.get("app_scope", "circle") != app_scope or identity["id"] not in {call.get("caller_id"), call.get("callee_id")}:
         raise HTTPException(404, detail={"error": "call_not_found"})
     if call.get("state") != "answered":
         raise HTTPException(409, detail={"error": "invalid_call_state"})
+    if app_scope == "therapy":
+        await run_in_threadpool(_therapy_call_contacts, call)
     # School Safety has its own media routes and never uses this endpoint.
     servers = await run_in_threadpool(get_ice_servers, call_id, identity["id"])
     if not servers:
@@ -2084,11 +2114,12 @@ async def circle_call_ice(
 @router.get("/calls/summary")
 def call_summary(
     authorization: Optional[str] = Header(default=None),
+    app_scope: Literal["circle", "therapy"] = "circle",
 ):
     _require_enabled()
 
     identity = _identity_from_http_authorization(
-        authorization
+        authorization, app_scope
     )
     ensure_call_history_schema()
 
@@ -2099,11 +2130,13 @@ def call_summary(
             SELECT COUNT(*) AS unread_missed_count
             FROM verifyd_voice_calls
             WHERE callee_identity_id = %s
+              AND app_scope = %s
               AND status = 'missed'
               AND missed_seen_at IS NULL
             """,
             (
                 identity["id"],
+                app_scope,
             ),
         )
         row = cur.fetchone() or {}
@@ -2118,12 +2151,13 @@ def call_summary(
 @router.get("/calls/missed")
 def list_missed_calls(
     authorization: Optional[str] = Header(default=None),
+    app_scope: Literal["circle", "therapy"] = "circle",
     limit: int = Query(default=20, ge=1, le=100),
 ):
     _require_enabled()
 
     identity = _identity_from_http_authorization(
-        authorization
+        authorization, app_scope
     )
     ensure_call_history_schema()
 
@@ -2134,12 +2168,14 @@ def list_missed_calls(
             SELECT *
             FROM verifyd_voice_calls
             WHERE callee_identity_id = %s
+              AND app_scope = %s
               AND status = 'missed'
             ORDER BY missed_at DESC NULLS LAST
             LIMIT %s
             """,
             (
                 identity["id"],
+                app_scope,
                 limit,
             ),
         )
@@ -2153,11 +2189,13 @@ def list_missed_calls(
             SELECT COUNT(*) AS unread_missed_count
             FROM verifyd_voice_calls
             WHERE callee_identity_id = %s
+              AND app_scope = %s
               AND status = 'missed'
               AND missed_seen_at IS NULL
             """,
             (
                 identity["id"],
+                app_scope,
             ),
         )
         unread_row = cur.fetchone() or {}
@@ -2195,11 +2233,12 @@ def list_missed_calls(
 def mark_missed_call_read(
     call_id: str,
     authorization: Optional[str] = Header(default=None),
+    app_scope: Literal["circle", "therapy"] = "circle",
 ):
     _require_enabled()
 
     identity = _identity_from_http_authorization(
-        authorization
+        authorization, app_scope
     )
     ensure_call_history_schema()
     now = _now_iso()
@@ -2212,12 +2251,14 @@ def mark_missed_call_read(
             SET missed_seen_at = COALESCE(missed_seen_at, %s)
             WHERE call_id = %s
               AND callee_identity_id = %s
+              AND app_scope = %s
               AND status = 'missed'
             """,
             (
                 now,
                 call_id,
                 identity["id"],
+                app_scope,
             ),
         )
 
@@ -2237,11 +2278,12 @@ def mark_missed_call_read(
 @router.post("/calls/missed/read-all")
 def mark_all_missed_calls_read(
     authorization: Optional[str] = Header(default=None),
+    app_scope: Literal["circle", "therapy"] = "circle",
 ):
     _require_enabled()
 
     identity = _identity_from_http_authorization(
-        authorization
+        authorization, app_scope
     )
     ensure_call_history_schema()
     now = _now_iso()
@@ -2253,12 +2295,14 @@ def mark_all_missed_calls_read(
             UPDATE verifyd_voice_calls
             SET missed_seen_at = %s
             WHERE callee_identity_id = %s
+              AND app_scope = %s
               AND status = 'missed'
               AND missed_seen_at IS NULL
             """,
             (
                 now,
                 identity["id"],
+                app_scope,
             ),
         )
         updated = int(cur.rowcount or 0)
@@ -2312,14 +2356,27 @@ async def get_presence(
     }
 
 
-async def native_call_snapshot(call_id: str, identity_id: str) -> dict:
+def _therapy_call_contacts(call: dict) -> tuple[dict, dict]:
+    from trust_voice_blocking import identities_blocked
+    caller, callee = _identity_by_id(call["caller_id"]), _identity_by_id(call["callee_id"])
+    if caller and callee and not identities_blocked(call["caller_id"], call["callee_id"]):
+        allowed, _ = call_permission_decision(caller=caller, callee=callee)
+        if allowed:
+            return caller, callee
+    raise HTTPException(403, detail={"error": "not_allowed"})
+
+
+async def native_call_snapshot(call_id: str, identity_id: str, *, app_scope: str = "circle") -> dict:
     call = await _get_call_state(call_id)
-    if not call or identity_id not in {call.get("caller_id"), call.get("callee_id")}:
+    if not call or call.get("app_scope", "circle") != app_scope or identity_id not in {call.get("caller_id"), call.get("callee_id")}:
         raise HTTPException(404, detail={"error": "call_not_found"})
     if call.get("state") == "ringing" and time.time() >= call["created_at"] + INVITE_TTL_SECONDS:
         raise HTTPException(410, detail={"error": "call_expired"})
     from trust_voice_blocking import identities_blocked
-    if await asyncio.to_thread(identities_blocked, call["caller_id"], call["callee_id"]):
+    caller = None
+    if app_scope == "therapy":
+        caller, _ = await asyncio.to_thread(_therapy_call_contacts, call)
+    elif await asyncio.to_thread(identities_blocked, call["caller_id"], call["callee_id"]):
         raise HTTPException(403, detail={"error": "not_allowed"})
     # Reveal the caller's public @handle only to an authenticated participant,
     # after blocking/permission checks. Native UI decides whether it is safe to
@@ -2327,7 +2384,7 @@ async def native_call_snapshot(call_id: str, identity_id: str) -> dict:
     is_callee = identity_id == call["callee_id"]
     caller_handle = None
     if is_callee:
-        caller = await asyncio.to_thread(_identity_by_id, str(call["caller_id"]))
+        caller = caller or await asyncio.to_thread(_identity_by_id, str(call["caller_id"]))
         if caller:
             caller_handle = str(caller.get("handle") or caller.get("handle_lower") or "").strip()[:80] or None
     return {"ok": True, "call_id": call_id, "state": call["state"],
@@ -2370,7 +2427,7 @@ async def _handle_resume_message(websocket, identity_id, message):
         return resume_protocol.transition(current, now, str(identity_id),
             meta.get("session_id"), meta.get("connection_id"), action, message.get("resume_key"))
     import copy
-    if not call or not change(copy.deepcopy(call), time.time()):
+    if not call or call.get("app_scope", "circle") != meta.get("app_scope", "circle") or not change(copy.deepcopy(call), time.time()):
         raise HTTPException(409, detail={"error": "call_resume_rejected"})
     if not await asyncio.to_thread(_resume_sessions_valid, call):
         await apply_call_action(cid, str(identity_id), "call_end", transport="resume_revocation")
@@ -2385,7 +2442,7 @@ async def _handle_resume_message(websocket, identity_id, message):
                 "lease_seconds": resume_protocol.LEASE_SECONDS}
     await _send(websocket, response)
     if action == "resume" and peer["connection_id"]:
-        await _send_to_identity(peer_id, {"type": "call_peer_resumed", "call_id": cid,
+        await _send_call_event(call, peer_id, {"type": "call_peer_resumed", "call_id": cid,
             "_resume_target_connection": peer["connection_id"]})
 
 
@@ -2456,7 +2513,7 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
             if not peer_leg or not peer_leg["connection_id"]:
                 raise HTTPException(409, detail={"error": "webrtc_peer_reconnecting"})
             event["_resume_target_connection"] = peer_leg["connection_id"]
-        sent = await _send_to_identity(peer_id, event)
+        sent = await _send_call_event(call, peer_id, event)
         if kind != "webrtc_ice":
             log.info("call_trace event=media_relay call_id=%s kind=%s route=%s local_sockets=%d shared=%s",
                      call_id, kind, "scoped" if call.get("resume_legs") else "web",
@@ -2467,13 +2524,13 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
             return
         # Local socket count does not include remote nodes. Presence is a
         # routing hint, not an acknowledgement of remote delivery.
-        if not sent and not (_shared_state_enabled() and await _presence(peer_id)):
+        if not sent and not (_shared_state_enabled() and await _presence(peer_id, call.get("app_scope", "circle"))):
             raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"})
 
 
 async def apply_call_action(call_id: str, identity_id: str, action: str, *,
                             android_socket: Optional[WebSocket] = None,
-                            transport: str = "native_http", resume_binding=None) -> dict:
+                            transport: str = "native_http", resume_binding=None, app_scope: Optional[str] = None) -> dict:
     """Atomically coordinate a call transition across backend instances."""
     if action not in {"call_answer", "call_decline", "call_end"}:
         raise HTTPException(400, detail={"error": "invalid_action"})
@@ -2481,7 +2538,8 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
         raise HTTPException(400, detail={"error": "call_id_required"})
 
     call = await _get_call_state(call_id)
-    if not call or identity_id not in {call.get("caller_id"), call.get("callee_id")}:
+    if (not call or (app_scope is not None and app_scope != call.get("app_scope", "circle"))
+            or identity_id not in {call.get("caller_id"), call.get("callee_id")}):
         raise HTTPException(404, detail={"error": "call_not_found"})
 
     if action == "call_answer":
@@ -2514,7 +2572,7 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
         if not _webrtc_enabled() or (call.get("call_type") != "audio" and not (
                 call.get("call_type") == "video" and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") == "1")):
             raise HTTPException(409, detail={"error": "native_audio_unavailable"})
-        if not await _presence(call["caller_id"]):
+        if not await _presence(call["caller_id"], call.get("app_scope", "circle")):
             raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"})
         async with _state_lock:
             local = dict(_active_calls.get(call_id) or {})
@@ -2587,20 +2645,20 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
                  "android_media" if android_socket is not None else transport, old_state)
 
     if transport in {"android_resume","ios_resume"} and action == "call_answer" and updated.get("resume_legs"):
-        await _send_to_identity(call["callee_id"], {
+        await _send_call_event(call, call["callee_id"], {
             "type": "call_ended", "call_id": call_id, "reason": "answered_on_another_device",
         })
         for leg in updated["resume_legs"]:
-            await _send_to_identity(leg["identity_id"], {**event, "_resume_target_connection": leg["connection_id"]})
+            await _send_call_event(call, leg["identity_id"], {**event, "_resume_target_connection": leg["connection_id"]})
     elif native is not None and action == "call_answer":
         await _send(native, event)
-        await _send_to_identity(call["callee_id"], {
+        await _send_call_event(call, call["callee_id"], {
             "type": "call_ended", "call_id": call_id, "reason": "answered_on_another_device",
         })
-        await _send_to_identity(call["caller_id"], event)
+        await _send_call_event(call, call["caller_id"], event)
     else:
-        await _send_to_identity(call["caller_id"], event)
-        await _send_to_identity(call["callee_id"], event)
+        await _send_call_event(call, call["caller_id"], event)
+        await _send_call_event(call, call["callee_id"], event)
         if native is not None:
             await _send(native, event)
     return {"ok": True, **event}
@@ -2640,6 +2698,11 @@ async def signaling_ws(
         )
         return
 
+    app_scope = getattr(websocket, "query_params", {}).get("app_scope", "circle")
+    if app_scope not in {"circle", "therapy"} or (app_scope == "therapy" and os.getenv("VERIFYD_ANDROID_THERAPY_CALLS_ENABLED") != "1"):
+        await websocket.close(code=4400)
+        return
+
     # Browser clients can authenticate by WebSocket subprotocol without
     # transmitting session credentials in URL query strings.
     token, negotiated_protocol = _websocket_auth_from_scope(websocket, token)
@@ -2647,6 +2710,9 @@ async def signaling_ws(
     try:
         # Do not run blocking PostgreSQL session queries on the event loop.
         token_payload = await run_in_threadpool(_verify_token, token)
+        if app_scope == "therapy" and (token_payload.get("purpose") != "trust_voice_session" or not token_payload.get("session_id")):
+            await websocket.close(code=4401)
+            return
         identity = await run_in_threadpool(
             _identity_by_id, token_payload["identity_id"]
         )
@@ -2690,6 +2756,7 @@ async def signaling_ws(
             identity_id,
             websocket,
             token_payload,
+            app_scope,
         )
     except Exception:
         log.exception("Trust Voice shared signaling state unavailable during websocket registration")
@@ -2750,7 +2817,7 @@ async def signaling_ws(
         or native_pilot_allowed(identity)
         or android_pilot_allowed(identity)
     ):
-        replayed_call_ids = await _replay_pilot_ringing_calls(str(identity_id), websocket)
+        replayed_call_ids = await _replay_pilot_ringing_calls(str(identity_id), websocket, app_scope)
 
     try:
         while True:
@@ -2815,6 +2882,9 @@ async def signaling_ws(
                 pending_call_id = str(message.get("call_id") or "")
                 if pending_call_id:
                     pending_call = await _get_call_state(pending_call_id)
+                    if pending_call and pending_call.get("app_scope", "circle") != app_scope:
+                        await _send(websocket, {"type": "error", "error": "call_not_found"})
+                        continue
                     if pending_call and identity_id in {
                         str(pending_call.get("caller_id") or ""),
                         str(pending_call.get("callee_id") or ""),
@@ -2848,6 +2918,9 @@ async def signaling_ws(
                 continue
 
             if msg_type == "call_invite":
+                if message.get("app_scope", app_scope) != app_scope:
+                    await _send(websocket, {"type": "error", "error": "invalid_app_scope"})
+                    continue
                 target_handle = (
                     _normalize_handle(
                         str(
@@ -3000,17 +3073,17 @@ async def signaling_ws(
 
                     continue
 
-                recipient_online = await _presence(target["id"])
+                recipient_online = await _presence(target["id"], app_scope)
                 pilot_push_reachable = False
-                if _incoming_call_push_pilot_enabled(target):
+                if app_scope == "circle" and _incoming_call_push_pilot_enabled(target):
                     pilot_push_reachable = await asyncio.to_thread(
                         _incoming_call_push_subscription_ready, str(target["id"])
                     )
 
                 from trust_voice_native_calls import reachable as native_reachable
-                native_push_reachable = await asyncio.to_thread(native_reachable, target)
+                native_push_reachable = app_scope == "circle" and await asyncio.to_thread(native_reachable, target)
                 from trust_voice_android_calls import reachable as android_reachable
-                android_push_reachable = await asyncio.to_thread(android_reachable, target, call_type)
+                android_push_reachable = await asyncio.to_thread(android_reachable, target, call_type, app_scope)
                 if not any((
                     recipient_online, pilot_push_reachable,
                     native_push_reachable, android_push_reachable,
@@ -3038,6 +3111,7 @@ async def signaling_ws(
                 )
 
                 call = {
+                    "app_scope": app_scope,
                     "call_id": (
                         call_id
                     ),
@@ -3070,6 +3144,7 @@ async def signaling_ws(
                     caller_identity_id=identity_id,
                     callee_identity_id=str(target["id"]),
                     call_type=call_type,
+                    app_scope=app_scope,
                 )
                 try:
                     await _put_call_state(call)
@@ -3084,7 +3159,8 @@ async def signaling_ws(
                 _schedule_call_expiry(call_id)
 
                 delivered = (
-                    await _send_to_identity(
+                    await _send_call_event(
+                        call,
                         target["id"],
                         {
                             "type": (
@@ -3161,7 +3237,7 @@ async def signaling_ws(
                 # Preserve the original offline failure unless a subscriber's
                 # push service accepted the pilot invitation, or the device
                 # authenticated again during the best-effort push attempt.
-                if delivered == 0 and not push_sent and not await _presence(str(target["id"])):
+                if delivered == 0 and not push_sent and not await _presence(str(target["id"]), app_scope):
                     await _update_call_state(
                         call_id, expected_state="ringing",
                         changes={"state": "failed"}, remove=True,
@@ -3443,7 +3519,8 @@ async def signaling_ws(
                         continue
 
                     delivered = (
-                        await _send_to_identity(
+                        await _send_call_event(
+                            call,
                             peer_id,
                             relay,
                         )
@@ -3528,7 +3605,8 @@ async def signaling_ws(
                         )
                         continue
 
-                    await _send_to_identity(
+                    await _send_call_event(
+                        call,
                         peer_id,
                         {
                             "type": "recording_request",
@@ -3637,7 +3715,8 @@ async def signaling_ws(
                         )
                         continue
 
-                    await _send_to_identity(
+                    await _send_call_event(
+                        call,
                         requester_id,
                         {
                             "type": (
@@ -3708,7 +3787,8 @@ async def signaling_ws(
                         )
                         continue
 
-                    await _send_to_identity(
+                    await _send_call_event(
+                        call,
                         peer_id,
                         {
                             "type": "recording_started",
@@ -3792,7 +3872,8 @@ async def signaling_ws(
                         active_recorder_id
                         == identity_id
                     ):
-                        await _send_to_identity(
+                        await _send_call_event(
+                            call,
                             peer_id,
                             {
                                 "type": (
@@ -3807,7 +3888,8 @@ async def signaling_ws(
                             },
                         )
                     else:
-                        await _send_to_identity(
+                        await _send_call_event(
+                            call,
                             active_recorder_id,
                             {
                                 "type": "recording_stop",
@@ -3880,7 +3962,8 @@ async def signaling_ws(
                         )
                         continue
 
-                    await _send_to_identity(
+                    await _send_call_event(
+                        call,
                         peer_id,
                         {
                             "type": "recording_stopped",

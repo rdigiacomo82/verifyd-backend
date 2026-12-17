@@ -40,7 +40,7 @@ class AndroidMediaTests(unittest.TestCase):
             {'is_callee': True, 'state': 'answered', 'call_type': 'audio'},
         ):
             with self.subTest(snapshot=snapshot), patch.dict(os.environ, ENV, clear=True), \
-                 patch.object(android, '_paired_identity', return_value='callee'), \
+                 patch.object(android, '_authorized_device', return_value={'package_name': android.PACKAGE, 'identity_id': 'callee'}), \
                  patch.object(voice, 'native_call_snapshot', new_callable=AsyncMock, return_value=snapshot), \
                  patch.object(voice, 'apply_call_action', new_callable=AsyncMock) as action:
                 with self.assertRaises(WebSocketDisconnect):
@@ -50,7 +50,7 @@ class AndroidMediaTests(unittest.TestCase):
 
     def test_signaling_uses_only_the_call_from_the_url(self):
         with patch.dict(os.environ, ENV, clear=True), \
-             patch.object(android, '_paired_identity', return_value='callee'), \
+             patch.object(android, '_authorized_device', return_value={'package_name': android.PACKAGE, 'identity_id': 'callee'}), \
              patch.object(voice, 'native_call_snapshot', new_callable=AsyncMock,
                           return_value={'is_callee': True, 'state': 'ringing', 'call_type': 'audio'}), \
              patch.object(voice, 'apply_call_action', new_callable=AsyncMock) as action, \
