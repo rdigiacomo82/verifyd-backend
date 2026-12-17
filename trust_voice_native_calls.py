@@ -306,6 +306,8 @@ def _disable_invalid_token(device: dict) -> None:
 
 async def dispatch_invite(identity: dict, call: dict, is_current) -> bool:
     """Only real ringing calls; no retries and no refresh of the original expiry."""
+    if call.get("app_scope", "circle") != "circle":
+        return False
     if not pilot_allowed(identity) or not configured():
         return False
     try:
@@ -370,7 +372,7 @@ async def call_action(call_id: str, action: Literal["answer", "decline", "end"],
     _require_enabled()
     identity, _ = await asyncio.to_thread(_auth, authorization)
     from trust_voice_signaling import apply_call_action
-    return await apply_call_action(call_id, str(identity["id"]), "call_" + action)
+    return await apply_call_action(call_id, str(identity["id"]), "call_" + action, app_scope="circle")
 
 
 def _resume_device(identity_id,session_id,credential_hash):

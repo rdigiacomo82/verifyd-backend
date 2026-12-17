@@ -36,6 +36,7 @@ PAIRING_TTL_SECONDS = 120
 PAIR_CODE_PATTERN = re.compile(r'ap_[A-Za-z0-9_-]{43}')
 DEVICE_TOKEN_PATTERN = re.compile(r'ac_[A-Za-z0-9_-]{43}')
 PACKAGE = 'com.verifyd.circle'
+THERAPY_PACKAGE = 'com.verifyd.therapy'
 CIRCLE_PACKAGES = {PACKAGE, f'{PACKAGE}.dev', f'{PACKAGE}.pilot', f'{PACKAGE}.pilot.dev'}
 DETECTOR_PILOT_PACKAGE = 'com.verifyd.app.pilot.dev'
 TOKEN_PATTERN = r'^[a-zA-Z0-9_:\-]{80,4096}$'
@@ -80,7 +81,14 @@ def allowed_packages() -> set[str]:
     if (os.getenv('VERIFYD_ANDROID_DETECTOR_CALLS_ENABLED') == '1'
             and os.getenv('VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED') == '1'):
         supported = supported | {DETECTOR_PILOT_PACKAGE}
-    return supported.intersection(p.strip() for p in raw.split(','))
+    packages = supported.intersection(p.strip() for p in raw.split(','))
+    if os.getenv('VERIFYD_ANDROID_THERAPY_CALLS_ENABLED') == '1':
+        packages.add(THERAPY_PACKAGE)
+    return packages
+
+
+def _device_scope(device: dict) -> str:
+    return 'therapy' if device['package_name'] == THERAPY_PACKAGE else 'circle'
 
 
 def _require_enabled() -> None:
@@ -216,6 +224,8 @@ def redeem_pairing(body: AndroidDeviceRegistration, response: Response,
                    authorization: Optional[str] = Header(default=None)):
     from trust_voice_signaling import _token_from_authorization
     _require_enabled()
+    if body.package_name == THERAPY_PACKAGE:
+        raise HTTPException(422, detail={'error': 'invalid_package'})
     code = _token_from_authorization(authorization)
     if not PAIR_CODE_PATTERN.fullmatch(code):
         raise HTTPException(401, detail={'error': 'invalid_pairing'})
@@ -259,7 +269,31 @@ def register_authenticated_device(
     auto_flag = os.getenv('VERIFYD_ANDROID_CALLS_AUTO_REGISTRATION_ENABLED', '0').strip().lower()
     if auto_flag not in {'1', 'true', 'yes', 'on'}:
         raise HTTPException(404, detail={'error': 'not_found'})
+    if body.package_name == THERAPY_PACKAGE:
+        raise HTTPException(422, detail={'error': 'invalid_package'})
     identity, session = _auth(authorization)
+    return _register_session_device(body, response, identity, session)
+
+
+@router.post('/therapy/android-call-devices/register')
+def register_therapy_device(body: AndroidDeviceRegistration, response: Response,
+                            authorization: Optional[str] = Header(default=None)):
+    """Enroll an opted-in Therapy installation using its signed-in user's revocable session."""
+    _require_enabled()
+    if THERAPY_PACKAGE not in allowed_packages():
+        raise HTTPException(404, detail={'error': 'not_found'})
+    if body.package_name != THERAPY_PACKAGE:
+        raise HTTPException(422, detail={'error': 'invalid_package'})
+    if not configured():
+        raise HTTPException(503, detail={'error': 'native_push_not_configured'})
+    identity, session = _auth(authorization)
+    if session.get('purpose') != 'trust_voice_session':
+        raise HTTPException(401, detail={'error': 'persistent_session_required'})
+    registered = _register_session_device(body, response, identity, session)
+    return {**registered, 'identity_id': str(identity['id'])}
+
+
+def _register_session_device(body, response, identity, session):
     ensure_schema()
     device_token = 'ac_' + secrets.token_urlsafe(32)
     with get_db() as conn:
@@ -306,7 +340,7 @@ def _authorized_device(authorization: Optional[str], *, circle_video=False) -> d
     identity = _identity_by_id(device['identity_id'])
     if not identity or not pilot_allowed(identity) or device['package_name'] not in allowed_packages():
         raise HTTPException(403, detail={'error': 'android_call_pilot_required'})
-    if circle_video and device['package_name'] not in CIRCLE_PACKAGES:
+    if circle_video and device['package_name'] not in CIRCLE_PACKAGES | {THERAPY_PACKAGE}:
         raise HTTPException(403, detail={'error': 'unsupported_video_device'})
     return dict(device)
 
@@ -340,7 +374,7 @@ def resume_binding_current(leg: dict) -> bool:
             device = _paired_device(conn.cursor(), leg["android_device_binding"])
         identity = _identity_by_id(str(device["identity_id"]))
         return bool(identity and pilot_allowed(identity)
-                    and device["package_name"] == PACKAGE
+                    and device["package_name"] in {PACKAGE, THERAPY_PACKAGE} & allowed_packages()
                     and str(device["identity_id"]) == leg["identity_id"]
                     and str(device["session_id"]) == leg["session_id"])
     except HTTPException:
@@ -356,12 +390,13 @@ def current_device_readiness(response: Response, authorization: Optional[str] = 
     device = _authorized_device(authorization)
     response.headers["Cache-Control"] = "no-store"
     return {
+        **({"identity_id": str(device["identity_id"])} if device["package_name"] == THERAPY_PACKAGE else {}),
         "enrolled": True,
         "push_configured": configured(),
         "token_not_invalidated": device["fcm_token_invalidated_at"] is None,
         "native_audio_enabled": os.getenv("VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED") == "1",
         "native_video_enabled": (
-            device["package_name"] in CIRCLE_PACKAGES
+            device["package_name"] in CIRCLE_PACKAGES | {THERAPY_PACKAGE}
             and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") == "1"
         ),
         "physical_ringing_verified": False,
@@ -402,9 +437,14 @@ def unlink_paired_device(authorization: Optional[str] = Header(default=None)):
         cur.execute("SELECT to_regclass('verifyd_android_call_devices') AS registry")
         if cur.fetchone()['registry'] is None:
             raise HTTPException(401, detail={'error': 'invalid_android_device'})
-        device = _paired_device(cur, control_token_hash)
-        cur.execute('DELETE FROM verifyd_android_call_devices WHERE control_token_hash=%s',
-                    (device['control_token_hash'],))
+        # The phone can erase its own Therapy binding even after its user session is revoked.
+        # All call actions, token refresh and reads still require a live session.
+        cur.execute("DELETE FROM verifyd_android_call_devices WHERE package_name=%s AND control_token_hash=%s",
+                    (THERAPY_PACKAGE, control_token_hash))
+        if cur.rowcount != 1:
+            device = _paired_device(cur, control_token_hash)
+            cur.execute('DELETE FROM verifyd_android_call_devices WHERE control_token_hash=%s',
+                        (device['control_token_hash'],))
     return {'ok': True}
 
 
@@ -449,17 +489,18 @@ def configured() -> bool:
                 and os.getenv('VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY'))
 
 
-def _devices_for_call(identity_id: str, call_type: str) -> list[dict]:
-    if call_type == 'audio':
-        return active_devices(identity_id)
-    if call_type == 'video' and os.getenv('VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED') == '1':
-        return [d for d in active_devices(identity_id) if d['package_name'] in CIRCLE_PACKAGES]
-    return []
+def _devices_for_call(identity_id: str, call_type: str, app_scope: str = 'circle') -> list[dict]:
+    if call_type == 'video' and os.getenv('VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED') != '1':
+        return []
+    if call_type not in {'audio', 'video'}:
+        return []
+    return [d for d in active_devices(identity_id) if _device_scope(d) == app_scope
+            and (call_type == 'audio' or d['package_name'] in CIRCLE_PACKAGES | {THERAPY_PACKAGE})]
 
 
-def reachable(identity:dict, call_type: str = 'audio') -> bool:
+def reachable(identity:dict, call_type: str = 'audio', app_scope: str = 'circle') -> bool:
     if not pilot_allowed(identity) or not configured():return False
-    try:return bool(_devices_for_call(str(identity['id']), call_type))
+    try:return bool(_devices_for_call(str(identity['id']), call_type, app_scope))
     except Exception:
         log.warning('Android push registry unavailable')
         return False
@@ -514,7 +555,7 @@ async def dispatch_invite(identity:dict,call:dict,is_current) -> bool:
     if not pilot_allowed(identity) or not configured():return False
     try:
         invite=build_invite(call['call_id'],call['call_type'],call['created_at'])
-        devices=await asyncio.to_thread(_devices_for_call, str(identity['id']), invite.call_type)
+        devices=await asyncio.to_thread(_devices_for_call, str(identity['id']), invite.call_type, call.get('app_scope', 'circle'))
         if not devices or not await is_current():return False
         bearer=await asyncio.to_thread(_access_token)
         project=os.environ['VERIFYD_ANDROID_FIREBASE_PROJECT_ID']
@@ -524,7 +565,7 @@ async def dispatch_invite(identity:dict,call:dict,is_current) -> bool:
             async def send(d):
                 # Same preflight boundary as APNs: a sign-out, opt-out, or token
                 # rotation after the initial lookup cannot authorize a stale push.
-                current = await asyncio.to_thread(_devices_for_call, str(identity['id']), invite.call_type)
+                current = await asyncio.to_thread(_devices_for_call, str(identity['id']), invite.call_type, call.get('app_scope', 'circle'))
                 if d not in current or not await is_current():
                     return False
                 time_left = invite.expires_at - time.time()
@@ -557,14 +598,21 @@ async def dispatch_invite(identity:dict,call:dict,is_current) -> bool:
         return False
 
 
-@router.get('/android-calls/{call_id}')
-async def call_status(call_id:str,authorization:Optional[str]=Header(default=None)):
-    _require_enabled()
-    identity_id = await asyncio.to_thread(_paired_identity, authorization)
+async def _device_call_snapshot(call_id, authorization):
     from trust_voice_signaling import native_call_snapshot
-    snapshot = await native_call_snapshot(call_id, identity_id)
+    device = await asyncio.to_thread(_authorized_device, authorization)
+    identity_id = str(device['identity_id'])
+    snapshot = await native_call_snapshot(call_id, identity_id, app_scope=_device_scope(device))
     if not snapshot['is_callee']:
         raise HTTPException(404, detail={'error': 'call_not_found'})
+    return device, snapshot
+
+
+@router.get('/android-calls/{call_id}')
+async def call_status(call_id:str,response:Response,authorization:Optional[str]=Header(default=None)):
+    _require_enabled()
+    _, snapshot = await _device_call_snapshot(call_id, authorization)
+    response.headers["Cache-Control"] = "no-store"
     from trust_voice_call_resume import native_enabled
     from trust_voice_signaling import _shared_state_enabled, _get_call_state
     if native_enabled() and _shared_state_enabled() and snapshot['state'] == 'ringing':
@@ -576,15 +624,30 @@ async def call_status(call_id:str,authorization:Optional[str]=Header(default=Non
     return snapshot
 
 
+@router.post('/android-calls/{call_id}/ice')
+async def therapy_callee_ice(call_id: str, authorization: Optional[str] = Header(default=None)):
+    from fastapi.responses import JSONResponse
+    from trust_voice_circle_turn import get_ice_servers
+    from trust_voice_signaling import _webrtc_enabled
+    _require_enabled()
+    if not _webrtc_enabled() or THERAPY_PACKAGE not in allowed_packages():
+        raise HTTPException(404, detail={'error': 'not_found'})
+    device, snapshot = await _device_call_snapshot(call_id, authorization)
+    if device['package_name'] != THERAPY_PACKAGE or snapshot['state'] not in {'ringing', 'answered'}:
+        raise HTTPException(404, detail={'error': 'call_not_found'})
+    servers = await asyncio.to_thread(get_ice_servers, call_id, str(device['identity_id']))
+    if not servers:
+        raise HTTPException(503, detail={'error': 'turn_unavailable'})
+    return JSONResponse({'iceServers': servers}, headers={'Cache-Control': 'no-store'})
+
+
 @router.post('/android-calls/{call_id}/{action}')
 async def call_action(call_id:str,action:Literal['answer','decline','end'],
                       authorization:Optional[str]=Header(default=None)):
     _require_enabled()
-    identity_id = await asyncio.to_thread(_paired_identity, authorization)
-    from trust_voice_signaling import apply_call_action, native_call_snapshot
-    snapshot = await native_call_snapshot(call_id, identity_id)
-    if not snapshot['is_callee']:
-        raise HTTPException(404, detail={'error': 'call_not_found'})
+    from trust_voice_signaling import apply_call_action
+    device, _ = await _device_call_snapshot(call_id, authorization)
+    identity_id = str(device['identity_id'])
     if action != 'decline':
         raise HTTPException(409, detail={'error': 'native_media_not_ready'})
     return await apply_call_action(call_id, identity_id, 'call_decline')
@@ -604,11 +667,12 @@ async def android_call_media(websocket: WebSocket, call_id: str):
 
     authorization = websocket.headers.get('authorization')
     identity_id = None
+    owner = None
     attempted_claim = False
     try:
         _require_enabled()
-        identity_id = await asyncio.to_thread(_paired_identity, authorization)
-        snapshot = await native_call_snapshot(call_id, identity_id)
+        device, snapshot = await _device_call_snapshot(call_id, authorization)
+        identity_id = str(device['identity_id'])
         video = snapshot['call_type'] == 'video' and os.getenv('VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED') == '1'
         if video:
             await asyncio.to_thread(_paired_identity, authorization, circle_video=True)
@@ -626,8 +690,14 @@ async def android_call_media(websocket: WebSocket, call_id: str):
         if await asyncio.to_thread(_paired_identity, authorization) != identity_id:
             await websocket.close(code=4403)
             return
+        # Bind standard Therapy media to an exact socket even when the web and native
+        # legs connect to separate backend workers. Only the atomic answer winner owns it.
+        if device['package_name'] == THERAPY_PACKAGE:
+            from trust_voice_signaling import _native_resume_sockets
+            owner = uuid.uuid4().hex
+            _native_resume_sockets[owner] = (identity_id, call_id, websocket)
         attempted_claim = True
-        await apply_call_action(call_id, identity_id, 'call_answer', android_socket=websocket)
+        await apply_call_action(call_id, identity_id, 'call_answer', android_socket=websocket, android_owner=owner)
 
         # Recheck revocation on a monotonic schedule even on a busy connection.
         next_auth = time.monotonic() + 20
@@ -637,7 +707,7 @@ async def android_call_media(websocket: WebSocket, call_id: str):
                     await websocket.close(code=4403)
                     return
                 next_auth = time.monotonic() + 20
-                await native_call_snapshot(call_id, identity_id)
+                await native_call_snapshot(call_id, identity_id, app_scope=_device_scope(device))
             try:
                 message = await asyncio.wait_for(websocket.receive_json(),
                                                  timeout=max(0.01, next_auth - time.monotonic()))
@@ -652,7 +722,7 @@ async def android_call_media(websocket: WebSocket, call_id: str):
             if kind == 'ping':
                 await websocket.send_json({'type': 'pong'})
             elif kind in ('webrtc_answer', 'webrtc_ice'):
-                await relay_call_media(call_id, identity_id, message, android_socket=websocket)
+                await relay_call_media(call_id, identity_id, message, android_socket=websocket, android_owner=owner)
             else:
                 await websocket.close(code=4400)
                 return
@@ -666,9 +736,11 @@ async def android_call_media(websocket: WebSocket, call_id: str):
     finally:
         if attempted_claim:
             try:
-                await apply_call_action(call_id, identity_id, 'call_end', android_socket=websocket)
+                await apply_call_action(call_id, identity_id, 'call_end', android_socket=websocket, android_owner=owner)
             except HTTPException:
                 pass
+        if owner:
+            _native_resume_sockets.pop(owner, None)
 
 
 @router.websocket('/android-calls/{call_id}/resume-media')
@@ -701,13 +773,14 @@ async def scoped_native_resume_media(websocket: WebSocket, call_id: str, platfor
         else:
             _require_enabled()
             device = await asyncio.to_thread(_authorized_device, authorization)
-            if device["package_name"] != PACKAGE:
+            if device["package_name"] not in {PACKAGE, THERAPY_PACKAGE}:
                 await websocket.close(code=4403)
                 return
             ctx = dict(identity_id=str(device["identity_id"]),session_id=str(device["session_id"]),
                        device_binding=device["control_token_hash"],connection_id=connection_id)
         call = await voice._get_call_state(call_id)
-        if not call or call.get("callee_id") != ctx["identity_id"] or call.get("state") not in {"ringing","answered"} or (platform == "android" and call.get("call_type") == "video" and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") != "1"):
+        app_scope = "circle" if platform == "ios" else _device_scope(device)
+        if not call or app_scope != call.get("app_scope", "circle") or call.get("callee_id") != ctx["identity_id"] or call.get("state") not in {"ringing","answered"} or (platform == "android" and call.get("call_type") == "video" and os.getenv("VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED") != "1"):
             await websocket.close(code=4404)
             return
         state = await voice._shared_state()
@@ -749,7 +822,7 @@ async def scoped_native_resume_media(websocket: WebSocket, call_id: str, platfor
             await websocket.send_json({"type":"call_resumed","call_id":call_id,
                 "peer_connected":bool(peer["connection_id"]),"lease_seconds":resume.LEASE_SECONDS})
             if peer["connection_id"]:
-                await voice._send_to_identity(updated["caller_id"],{"type":"call_peer_resumed",
+                await voice._send_call_event(updated, updated["caller_id"],{"type":"call_peer_resumed",
                     "call_id":call_id,"_resume_target_connection":peer["connection_id"]})
         else:
             raise HTTPException(409,detail={"error":"call_resume_rejected"})
@@ -781,7 +854,7 @@ async def scoped_native_resume_media(websocket: WebSocket, call_id: str, platfor
                     raise HTTPException(409,detail={"error":"call_resume_rejected"})
                 await asyncio.to_thread(voice._record_call_terminal,call_id,"ended","ended")
                 for identity in (ended["caller_id"],ended["callee_id"]):
-                    await voice._send_to_identity(identity,{"type":"call_ended","call_id":call_id,"reason":"ended"})
+                    await voice._send_call_event(ended, identity,{"type":"call_ended","call_id":call_id,"reason":"ended"})
                 return
             else:
                 await websocket.close(code=4400)
