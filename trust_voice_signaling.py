@@ -37,6 +37,7 @@ import psycopg2.pool
 import secrets
 import time
 import uuid
+import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Literal, Optional, Set
@@ -1407,7 +1408,7 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
                         and (call.get("pilot_incoming_push") or call.get("native_incoming_push") or call.get("android_incoming_push"))
                     ):
                         continue
-                    if identity_id == call.get("callee_id") and call.get("android_media_socket") is not None:
+                    if identity_id == call.get("callee_id") and (call.get("android_media_socket") is not None or call.get("android_media_owner")):
                         continue
                     affected.append((call_id, dict(call)))
                     _active_calls.pop(call_id, None)
@@ -1434,7 +1435,7 @@ async def _unregister(identity_id: str, ws: WebSocket) -> None:
                         and (call.get("pilot_incoming_push") or call.get("native_incoming_push")
                              or call.get("android_incoming_push"))):
                     continue
-                if identity_id == call.get("callee_id") and call.get("android_media_socket") is not None:
+                if identity_id == call.get("callee_id") and (call.get("android_media_socket") is not None or call.get("android_media_owner")):
                     continue
                 old_state = str(call.get("state") or "")
                 terminal_state = (
@@ -2101,7 +2102,7 @@ async def circle_call_ice(
     if call.get("state") != "answered":
         raise HTTPException(409, detail={"error": "invalid_call_state"})
     if app_scope == "therapy":
-        await run_in_threadpool(_therapy_call_contacts, call)
+        await run_in_threadpool(_authorized_call_contacts, call)
     # School Safety has its own media routes and never uses this endpoint.
     servers = await run_in_threadpool(get_ice_servers, call_id, identity["id"])
     if not servers:
@@ -2356,7 +2357,7 @@ async def get_presence(
     }
 
 
-def _therapy_call_contacts(call: dict) -> tuple[dict, dict]:
+def _authorized_call_contacts(call: dict) -> tuple[dict, dict]:
     from trust_voice_blocking import identities_blocked
     caller, callee = _identity_by_id(call["caller_id"]), _identity_by_id(call["callee_id"])
     if caller and callee and not identities_blocked(call["caller_id"], call["callee_id"]):
@@ -2372,26 +2373,24 @@ async def native_call_snapshot(call_id: str, identity_id: str, *, app_scope: str
         raise HTTPException(404, detail={"error": "call_not_found"})
     if call.get("state") == "ringing" and time.time() >= call["created_at"] + INVITE_TTL_SECONDS:
         raise HTTPException(410, detail={"error": "call_expired"})
-    from trust_voice_blocking import identities_blocked
-    caller = None
-    if app_scope == "therapy":
-        caller, _ = await asyncio.to_thread(_therapy_call_contacts, call)
-    elif await asyncio.to_thread(identities_blocked, call["caller_id"], call["callee_id"]):
-        raise HTTPException(403, detail={"error": "not_allowed"})
-    # Reveal the caller's public @handle only to an authenticated participant,
-    # after blocking/permission checks. Native UI decides whether it is safe to
-    # show caller details on a locked screen; the unauthenticated push stays generic.
+    if call.get("state") not in {"ringing", "answered"}:
+        raise HTTPException(404, detail={"error": "call_not_found"})
+    caller, _ = await asyncio.to_thread(_authorized_call_contacts, call)
+    # Only existing public profile fields. Never use an email address or other account fields as fallback.
     is_callee = identity_id == call["callee_id"]
-    caller_handle = None
+    handle = None
+    display_name = None
     if is_callee:
-        caller = caller or await asyncio.to_thread(_identity_by_id, str(call["caller_id"]))
-        if caller:
-            caller_handle = str(caller.get("handle") or caller.get("handle_lower") or "").strip()[:80] or None
+        handle = str(caller.get("handle") or caller.get("handle_lower") or "").strip()[:80] or None
+        label = str(caller.get("display_name") or "")
+        label = " ".join("".join(ch for ch in label if unicodedata.category(ch) not in {"Cc", "Cf"}).split())[:80]
+        if label and "@" not in label and any(ch.isalpha() for ch in label):
+            display_name = label
     return {"ok": True, "call_id": call_id, "state": call["state"],
             "call_type": call["call_type"],
             "expires_at": int(call["created_at"] + INVITE_TTL_SECONDS),
             "is_callee": is_callee,
-            "caller_handle": caller_handle}
+            "caller_handle": handle, "caller_display_name": display_name}
 
 
 def _resume_sessions_valid(call):
@@ -2448,7 +2447,7 @@ async def _handle_resume_message(websocket, identity_id, message):
 
 async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
                            android_socket: Optional[WebSocket] = None,
-                           web_connection_id: Optional[str] = None) -> None:
+                           web_connection_id: Optional[str] = None, android_owner: Optional[str] = None) -> None:
     """Relay only SDP/ICE for an accepted call; a native socket owns one callee leg."""
     if not _webrtc_enabled():
         raise HTTPException(409, detail={"error": "webrtc_not_enabled"})
@@ -2470,7 +2469,10 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
                 or leg["connection_id"] != web_connection_id):
             raise HTTPException(409, detail={"error": "call_resume_required"})
     native = call.get("android_media_socket")
-    if (identity_id == callee_id and native is not android_socket
+    owner = call.get("android_media_owner")
+    if owner and identity_id == callee_id and android_owner != owner:
+        raise HTTPException(403, detail={"error": "call_media_owned_by_another_device"})
+    if (not owner and identity_id == callee_id and native is not android_socket
             or android_socket is not None and identity_id != callee_id):
         raise HTTPException(403, detail={"error": "call_media_owned_by_another_device"})
 
@@ -2513,11 +2515,15 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
             if not peer_leg or not peer_leg["connection_id"]:
                 raise HTTPException(409, detail={"error": "webrtc_peer_reconnecting"})
             event["_resume_target_connection"] = peer_leg["connection_id"]
+        if owner and peer_id == callee_id:
+            event["_resume_target_connection"] = owner
         sent = await _send_call_event(call, peer_id, event)
         if kind != "webrtc_ice":
             log.info("call_trace event=media_relay call_id=%s kind=%s route=%s local_sockets=%d shared=%s",
                      call_id, kind, "scoped" if call.get("resume_legs") else "web",
                      sent, _shared_state_enabled())
+        if owner and peer_id == callee_id and (sent or _shared_state_enabled()):
+            return
         if call.get("resume_legs") and (peer_leg.get("android_device_binding") or peer_leg.get("ios_device_binding")):
             # Scoped native sockets aren't ordinary web presence. Redis fans out
             # to the owning process; heartbeat/lease is the routing hint.
@@ -2530,7 +2536,8 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
 
 async def apply_call_action(call_id: str, identity_id: str, action: str, *,
                             android_socket: Optional[WebSocket] = None,
-                            transport: str = "native_http", resume_binding=None, app_scope: Optional[str] = None) -> dict:
+                            transport: str = "native_http", resume_binding=None, app_scope: Optional[str] = None,
+                            android_owner: Optional[str] = None) -> dict:
     """Atomically coordinate a call transition across backend instances."""
     if action not in {"call_answer", "call_decline", "call_end"}:
         raise HTTPException(400, detail={"error": "invalid_action"})
@@ -2562,7 +2569,10 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
             raise HTTPException(410, detail={"error": "call_expired"})
 
     native = call.get("android_media_socket")
-    if action == "call_end" and (
+    owner = call.get("android_media_owner")
+    if action == "call_end" and owner and identity_id == call["callee_id"] and android_owner != owner:
+        raise HTTPException(409, detail={"error": "call_media_owned_by_another_device"})
+    if action == "call_end" and not owner and (
         (android_socket is not None and native is not android_socket)
         or (native is not None and identity_id == call["callee_id"] and android_socket is None)
     ):
@@ -2574,10 +2584,11 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
             raise HTTPException(409, detail={"error": "native_audio_unavailable"})
         if not await _presence(call["caller_id"], call.get("app_scope", "circle")):
             raise HTTPException(409, detail={"error": "webrtc_peer_unavailable"})
-        async with _state_lock:
-            local = dict(_active_calls.get(call_id) or {})
-            local["android_media_socket"] = android_socket
-            _active_calls[call_id] = local
+        if not android_owner:
+            async with _state_lock:
+                local = dict(_active_calls.get(call_id) or {})
+                local["android_media_socket"] = android_socket
+                _active_calls[call_id] = local
         native = android_socket
 
     old_state = str(call.get("state") or "")
@@ -2593,6 +2604,8 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
 
     changes = {"state": target_state}
     if action == "call_answer":
+        if android_owner:
+            changes["android_media_owner"] = android_owner
         caller_binding = call.get("resume_caller_offer")
         if transport in {"android_resume","ios_resume"} and (
             not resume_protocol.native_enabled(transport.split("_")[0]) or not _shared_state_enabled()
@@ -2884,6 +2897,9 @@ async def signaling_ws(
                     pending_call = await _get_call_state(pending_call_id)
                     if pending_call and pending_call.get("app_scope", "circle") != app_scope:
                         await _send(websocket, {"type": "error", "error": "call_not_found"})
+                        continue
+                    if pending_call and pending_call.get("android_media_owner") and identity_id == pending_call.get("callee_id"):
+                        await _send(websocket, {"type": "error", "error": "call_media_owned_by_another_device"})
                         continue
                     if pending_call and identity_id in {
                         str(pending_call.get("caller_id") or ""),

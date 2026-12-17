@@ -13,11 +13,72 @@ assert os.environ["VOICE_LOAD_TEST_ISOLATED"]=="1"
 assert urlparse(os.environ["REDIS_URL"]).hostname=="127.0.0.1"
 os.environ.update(VERIFYD_TRUST_VOICE_CALL_RESUME_ENABLED="1",VERIFYD_NATIVE_CALL_RESUME_ENABLED="1",
     VERIFYD_ANDROID_CALLS_ENABLED="1",VERIFYD_ANDROID_CALLS_ALL_OPTED_IN_ENABLED="1",
-    VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED="1",VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED="1")
+    VERIFYD_ANDROID_NATIVE_AUDIO_ENABLED="1",VERIFYD_ANDROID_NATIVE_VIDEO_ENABLED="1",
+    VERIFYD_ANDROID_THERAPY_CALLS_ENABLED="1",VERIFYD_ANDROID_FIREBASE_PROJECT_ID="isolated-ci-only",
+    GOOGLE_APPLICATION_CREDENTIALS="/nonexistent/disposable-ci-firebase-credentials.json")
 os.environ.setdefault("VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY",Fernet.generate_key().decode())
 app=fixture.app
 app.include_router(router)
 PORTS=[18761,18762]
+async def check_therapy_transport(tokens):
+    """Two different workers, standard web caller and native callee, synthetic accounts only."""
+    base = f"http://127.0.0.1:{PORTS[0]}/trust-voice"
+    installation = "00000000-0000-4000-8000-000000000099"
+    body = {"installation_id":installation, "package_name":"com.verifyd.therapy",
+            "opted_in":True, "fcm_token":"syntheticFCM"*12}
+    def auth(token):
+        return {"Authorization":"Bearer "+token}
+    def web(i, node):
+        return connect(f"ws://127.0.0.1:{PORTS[node]}/trust-voice/ws?app_scope=therapy",
+                       subprotocols=["verifyd-auth-v1","verifyd-session."+tokens[i]], ping_interval=None)
+    async def send(ws, kind, **fields):
+        await ws.send(json.dumps({"type":kind, **fields}))
+    async with httpx.AsyncClient(timeout=5) as http:
+        r = await http.post(base+"/therapy/android-call-devices/register", headers=auth(tokens[1]), json=body)
+        r.raise_for_status()
+        assert r.json()["identity_id"] == "load-id-1"
+        device = r.json()["device_token"]
+        async with web(2, 0) as caller, web(1, 1) as foreground:
+            await fixture.receive(caller,"session_ready")
+            await fixture.receive(foreground,"session_ready")
+            await send(caller,"call_invite",target_handle="loaduser1",app_scope="therapy",call_type="video")
+            ring, incoming = await asyncio.gather(fixture.receive(caller,"call_ringing"), fixture.receive(foreground,"incoming_call"))
+            cid = ring["call_id"]
+            assert incoming["call_id"] == cid
+            def media(node):
+                return connect(f"ws://127.0.0.1:{PORTS[node]}/trust-voice/android-calls/{cid}/media",
+                               additional_headers=auth(device), ping_interval=None)
+            async with media(1) as native, media(0) as duplicate:
+                await send(native,"call_answer")
+                await asyncio.gather(fixture.receive(native,"call_answered"),fixture.receive(caller,"call_answered"))
+                assert (await fixture.receive(foreground,"call_ended"))["reason"] == "answered_on_another_device"
+                await send(duplicate,"call_answer")
+                try:
+                    await asyncio.wait_for(duplicate.recv(),5)
+                    raise AssertionError("duplicate native claim took ownership")
+                except ConnectionClosed:
+                    pass
+                await foreground.close()
+                await send(caller,"webrtc_offer",call_id=cid,sdp={"type":"offer","sdp":"v=0 synthetic"})
+                await fixture.receive(native,"webrtc_offer")
+                await send(native,"webrtc_answer",sdp={"type":"answer","sdp":"v=0 synthetic"})
+                await fixture.receive(caller,"webrtc_answer")
+                await send(caller,"webrtc_ice",call_id=cid,candidate={"candidate":"candidate:synthetic"})
+                await fixture.receive(native,"webrtc_ice")
+                await send(native,"call_end")
+                await fixture.receive(caller,"call_ended")
+        # Revocation immediately fences reads. Possession of this exact former device token can
+        # still unlink, and a different signed-in account can enroll this same handset.
+        with get_db() as conn:
+            conn.cursor().execute("UPDATE verifyd_voice_sessions SET revoked_at=%s WHERE session_id=%s",
+                                  (_now_iso(),"load-session-1"))
+        assert (await http.get(base+"/android-call-devices/current/readiness",headers=auth(device))).status_code == 401
+        assert (await http.delete(base+"/android-call-devices/current",headers=auth(device))).status_code == 200
+        new = await http.post(base+"/therapy/android-call-devices/register",headers=auth(tokens[0]),json=body)
+        new.raise_for_status()
+        assert new.json()["identity_id"] == "load-id-0" and new.json()["device_token"] != device
+
+
 async def main():
     fixture.N=3
     tokens=fixture.seed()
@@ -87,7 +148,8 @@ async def main():
         with get_db() as conn:
             cur=conn.cursor();cur.execute("SELECT status FROM verifyd_voice_calls WHERE call_id=%s",(cid,))
             assert cur.fetchone()["status"]=="ended"
-        print(json.dumps({"mixed_android_web_cross_node":True,"wrong_device_denied":True,"web_native_takeover_denied":True,"stale_socket_end_denied":True,"same_call_sdp_relay":True,"durable_terminal":True,"physical_media_tested":False}),flush=True)
+        await check_therapy_transport(tokens)
+        print(json.dumps({"therapy_web_native_cross_node":True,"therapy_revoked_account_switch":True,"mixed_android_web_cross_node":True,"wrong_device_denied":True,"web_native_takeover_denied":True,"stale_socket_end_denied":True,"same_call_sdp_relay":True,"durable_terminal":True,"physical_media_tested":False}),flush=True)
     finally:
         await asyncio.gather(*(w.close() for w in sockets),return_exceptions=True)
         for p in processes:p.terminate()

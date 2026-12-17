@@ -3,6 +3,8 @@ on:
   push:
     paths:
       - 'native_call_contract.py'
+      - 'trust_voice_android_calls.py'
+      - 'trust_voice_circle_turn.py'
       - 'trust_voice_native_calls.py'
       - 'trust_voice_signaling.py'
       - 'tests/test_native_call*.py'
@@ -14,6 +16,8 @@ on:
   pull_request:
     paths:
       - 'native_call_contract.py'
+      - 'trust_voice_android_calls.py'
+      - 'trust_voice_circle_turn.py'
       - 'trust_voice_native_calls.py'
       - 'trust_voice_signaling.py'
       - 'tests/test_native_call*.py'

@@ -609,9 +609,10 @@ async def _device_call_snapshot(call_id, authorization):
 
 
 @router.get('/android-calls/{call_id}')
-async def call_status(call_id:str,authorization:Optional[str]=Header(default=None)):
+async def call_status(call_id:str,response:Response,authorization:Optional[str]=Header(default=None)):
     _require_enabled()
     _, snapshot = await _device_call_snapshot(call_id, authorization)
+    response.headers["Cache-Control"] = "no-store"
     from trust_voice_call_resume import native_enabled
     from trust_voice_signaling import _shared_state_enabled, _get_call_state
     if native_enabled() and _shared_state_enabled() and snapshot['state'] == 'ringing':
@@ -666,6 +667,7 @@ async def android_call_media(websocket: WebSocket, call_id: str):
 
     authorization = websocket.headers.get('authorization')
     identity_id = None
+    owner = None
     attempted_claim = False
     try:
         _require_enabled()
@@ -688,8 +690,14 @@ async def android_call_media(websocket: WebSocket, call_id: str):
         if await asyncio.to_thread(_paired_identity, authorization) != identity_id:
             await websocket.close(code=4403)
             return
+        # Bind standard Therapy media to an exact socket even when the web and native
+        # legs connect to separate backend workers. Only the atomic answer winner owns it.
+        if device['package_name'] == THERAPY_PACKAGE:
+            from trust_voice_signaling import _native_resume_sockets
+            owner = uuid.uuid4().hex
+            _native_resume_sockets[owner] = (identity_id, call_id, websocket)
         attempted_claim = True
-        await apply_call_action(call_id, identity_id, 'call_answer', android_socket=websocket)
+        await apply_call_action(call_id, identity_id, 'call_answer', android_socket=websocket, android_owner=owner)
 
         # Recheck revocation on a monotonic schedule even on a busy connection.
         next_auth = time.monotonic() + 20
@@ -714,7 +722,7 @@ async def android_call_media(websocket: WebSocket, call_id: str):
             if kind == 'ping':
                 await websocket.send_json({'type': 'pong'})
             elif kind in ('webrtc_answer', 'webrtc_ice'):
-                await relay_call_media(call_id, identity_id, message, android_socket=websocket)
+                await relay_call_media(call_id, identity_id, message, android_socket=websocket, android_owner=owner)
             else:
                 await websocket.close(code=4400)
                 return
@@ -728,9 +736,11 @@ async def android_call_media(websocket: WebSocket, call_id: str):
     finally:
         if attempted_claim:
             try:
-                await apply_call_action(call_id, identity_id, 'call_end', android_socket=websocket)
+                await apply_call_action(call_id, identity_id, 'call_end', android_socket=websocket, android_owner=owner)
             except HTTPException:
                 pass
+        if owner:
+            _native_resume_sockets.pop(owner, None)
 
 
 @router.websocket('/android-calls/{call_id}/resume-media')

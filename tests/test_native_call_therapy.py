@@ -198,3 +198,30 @@ class TherapyCallRoutingTests(unittest.TestCase):
         with patch("trust_voice_circle_turn.get_ice_servers") as mint:
             self.assertEqual(self.client.post(path,headers=headers).status_code,403)
             mint.assert_not_called()
+
+    def test_ringing_and_answered_caller_uses_only_authorized_public_profile(self):
+        cid="tvcall_"+"e"*32
+        path=f"/trust-voice/android-calls/{cid}"
+        for scope,package in [("circle", android.PACKAGE),("therapy", android.THERAPY_PACKAGE)]:
+            for state in ["ringing","answered"]:
+                call=dict(call_id=cid,app_scope=scope,caller_id="sender",callee_id="receiver",state=state,
+                          created_at=time.time(),call_type="video")
+                voice._active_calls[cid]=call
+                with self.subTest(scope=scope,state=state), \
+                     patch.object(android,"_authorized_device",return_value={"package_name":package,"identity_id":"receiver"}), \
+                     patch.object(voice,"_identity_by_id",side_effect=lambda i: {
+                         "id":i,"handle":"PublicHandle","display_name":"Renée Example",
+                         "email_lower":"private@example.invalid","legal_name":"Private name"
+                     }):
+                    result=self.client.get(path)
+                    self.assertEqual(result.status_code,200)
+                    self.assertEqual(result.headers["cache-control"],"no-store")
+                    self.assertEqual(result.json()["caller_display_name"],"Renée Example")
+                    self.assertEqual(result.json()["caller_handle"],"PublicHandle")
+                    self.assertNotIn("private",result.text.lower())
+                    with patch.object(voice,"call_permission_decision",return_value=(False,"privacy")):
+                        self.assertEqual(self.client.get(path).status_code,403)
+                    with patch.object(voice,"_identity_by_id",side_effect=lambda i:{
+                        "id":i,"handle":"PublicHandle","display_name":"private@example.invalid"
+                    }):
+                        self.assertIsNone(self.client.get(path).json()["caller_display_name"])
