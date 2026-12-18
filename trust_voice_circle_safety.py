@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from database import get_db
 from trust_voice_blocking import identities_blocked
@@ -100,6 +100,11 @@ def _schema():
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
             """)
+            # Existing PIN holders keep sending enabled until they opt out.
+            cur.execute("""
+                ALTER TABLE verifyd_circle_safety_settings
+                ADD COLUMN IF NOT EXISTS distress_enabled BOOLEAN NOT NULL DEFAULT TRUE
+            """)
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS verifyd_circle_safety_zones (
                     zone_id TEXT PRIMARY KEY,
@@ -162,7 +167,7 @@ def _schema():
 def _settings(identity_id):
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("SELECT allow_range_alerts,pin_salt,pin_digest FROM verifyd_circle_safety_settings WHERE identity_id=%s", (identity_id,))
+        cur.execute("SELECT allow_range_alerts,distress_enabled,pin_salt,pin_digest FROM verifyd_circle_safety_settings WHERE identity_id=%s", (identity_id,))
         return cur.fetchone() or {}
 
 
@@ -305,6 +310,11 @@ class PinChange(BaseModel):
     current_pin: Optional[str] = Field(default=None, max_length=8)
 
 
+class DistressPreference(BaseModel):
+    enabled: StrictBool
+    current_pin: str = Field(min_length=4, max_length=8, pattern=r"^[0-9]{4,8}$")
+
+
 class ZoneUpdate(BaseModel):
     center_lat: float = Field(ge=-90, le=90)
     center_lon: float = Field(ge=-180, le=180)
@@ -327,6 +337,7 @@ def safety_settings(authorization: Optional[str] = Header(default=None)):
     _schema()
     row = _settings(str(owner["id"]))
     return {"enabled": True, "allow_range_alerts": bool(row.get("allow_range_alerts")),
+            "distress_enabled": bool(row.get("pin_digest") and row.get("distress_enabled")),
             "pin_configured": bool(row.get("pin_digest")), "max_distress_minutes": 60}
 
 
@@ -345,6 +356,37 @@ def update_range_consent(data: RangeConsent, authorization: Optional[str] = Head
             cur.execute("UPDATE verifyd_circle_safety_zones SET last_state='unknown' WHERE target_id=%s", (str(owner["id"]),))
             cur.execute("DELETE FROM verifyd_circle_safety_alerts WHERE actor_id=%s AND kind='range_exit'", (str(owner["id"]),))
     return {"allow_range_alerts": data.enabled}
+
+
+@router.put("/settings/distress")
+def update_distress_preference(data: DistressPreference, authorization: Optional[str] = Header(default=None)):
+    owner_id = str(_owner(authorization)["id"])
+    _schema()
+    denied = False
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT pin_salt,pin_digest,pin_change_fail_count,pin_change_locked_until
+                       FROM verifyd_circle_safety_settings WHERE identity_id=%s FOR UPDATE""", (owner_id,))
+        old = cur.fetchone() or {}
+        if not old.get("pin_digest"):
+            raise HTTPException(409, detail={"error": "configure_distress_pin_first"})
+        if old.get("pin_change_locked_until") and old["pin_change_locked_until"] > _now():
+            raise HTTPException(429, detail={"error": "pin_temporarily_locked"})
+        if old.get("pin_digest") and not _check_pin(str(data.current_pin or ""), old):
+            count = int(old.get("pin_change_fail_count") or 0) + 1
+            until = _now() + timedelta(seconds=60) if count % 5 == 0 else None
+            cur.execute("UPDATE verifyd_circle_safety_settings SET pin_change_fail_count=%s,pin_change_locked_until=%s WHERE identity_id=%s", (count, until, owner_id))
+            denied = True
+        else:
+            if not data.enabled and _active_incident_for(cur, owner_id):
+                raise HTTPException(409, detail={"error": "stop_active_distress_first"})
+            cur.execute("""UPDATE verifyd_circle_safety_settings SET distress_enabled=%s,
+                           pin_change_fail_count=0,pin_change_locked_until=NULL,updated_at=NOW()
+                           WHERE identity_id=%s""", (data.enabled, owner_id))
+    # Raise after committing the failed attempt, sharing the PIN change throttle.
+    if denied:
+        raise HTTPException(403, detail={"error": "current_pin_required"})
+    return {"distress_enabled": data.enabled}
 
 
 @router.put("/settings/pin")
@@ -578,7 +620,10 @@ def current_distress(authorization: Optional[str] = Header(default=None)):
     with get_db() as conn:
         cur = conn.cursor()
         incident = _active_incident_for(cur, str(owner["id"]))
-    return {"incident": _sender_incident(incident) if incident else None}
+        cur.execute("SELECT distress_enabled FROM verifyd_circle_safety_settings WHERE identity_id=%s", (str(owner["id"]),))
+        pref = cur.fetchone() or {}
+    return {"incident": _sender_incident(incident) if incident else None,
+            "distress_enabled": pref.get("distress_enabled", True)}
 
 
 def _sender_incident(row):
@@ -597,11 +642,17 @@ def start_distress(data: DistressStart, authorization: Optional[str] = Header(de
     _geo(data.latitude, data.longitude)
     if data.accuracy_m is not None and not math.isfinite(data.accuracy_m):
         raise HTTPException(422, detail={"error": "invalid_accuracy"})
-    if not _settings(sender_id).get("pin_digest"):
-        raise HTTPException(409, detail={"error": "configure_distress_pin_first"})
     incident_id = str(uuid.uuid4())
     with get_db() as conn:
         cur = conn.cursor()
+        # Serialize activation with preference changes across workers.
+        cur.execute("""SELECT pin_digest,distress_enabled FROM verifyd_circle_safety_settings
+                       WHERE identity_id=%s FOR UPDATE""", (sender_id,))
+        pref = cur.fetchone() or {}
+        if not pref.get("pin_digest"):
+            raise HTTPException(409, detail={"error": "configure_distress_pin_first"})
+        if not pref.get("distress_enabled"):
+            raise HTTPException(409, detail={"error": "distress_disabled"})
         incident = _active_incident_for(cur, sender_id)
         if incident:
             return {"ok": True, "already_active": True, "incident": _sender_incident(incident)}
