@@ -18,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 import os, uuid, requests, tempfile, logging, hashlib, hmac, asyncio
 from contextlib import asynccontextmanager
+from upload_isolation import safe_upload_name, upload_staging_path, open_upload_exclusive
 
 from detection import run_detection   # returns (authenticity, label, detail)
 from queue_helper import (enqueue_upload, enqueue_link,
@@ -895,11 +896,12 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
 
     # ── Save file to disk then enqueue ────────────────────────
     job_id   = str(uuid.uuid4())
-    raw_path = f"{UPLOAD_DIR}/{job_id}_{file.filename}"
+    safe_name = safe_upload_name(file.filename)
+    raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
 
     # Stream to disk while enforcing size limit
     bytes_written = 0
-    with open(raw_path, "wb") as f:
+    with open_upload_exclusive(raw_path) as f:
         while chunk := await file.read(1024 * 1024):
             bytes_written += len(chunk)
             if bytes_written > max_bytes:
@@ -919,8 +921,8 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
              bytes_written // (1024*1024), email, user_plan, max_mb)
 
     try:
-        enqueue_upload(job_id, raw_path, file.filename, email)
-        log.info("upload: queued job %s for %s file=%s", job_id, email, file.filename)
+        enqueue_upload(job_id, raw_path, safe_name, email)
+        log.info("upload: queued job %s for %s file=%s", job_id, email, safe_name)
     except Exception as e:
         # Redis unavailable — fall back to synchronous processing
         log.warning("Queue unavailable (%s) — falling back to sync processing", e)
@@ -930,7 +932,7 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
             increment_user_uses(email)
             cid = job_id
             insert_certificate(
-                cert_id=cid, email=email, original_file=file.filename,
+                cert_id=cid, email=email, original_file=safe_name,
                 label=label, authenticity=authenticity,
                 ai_score=detail["ai_score"], sha256=sha256,
             )
@@ -942,7 +944,7 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
                     target=_stamp_video_background,
                     kwargs=dict(raw_path=clip_path, certified_path=certified_path,
                                 cid=cid, email=email, authenticity=authenticity,
-                                original_filename=file.filename, download_url=download_url),
+                                original_filename=safe_name, download_url=download_url),
                     daemon=True
                 ).start()
                 return {"status": ui_text, "authenticity_score": authenticity,
@@ -1074,10 +1076,11 @@ async def upload_photo(file: UploadFile = File(...), email: str = Form(...)):
 
     # ── Save to disk ──────────────────────────────────────────
     job_id   = str(uuid.uuid4())
-    raw_path = f"{UPLOAD_DIR}/{job_id}_{file.filename}"
+    safe_name = safe_upload_name(file.filename)
+    raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
 
     bytes_written = 0
-    with open(raw_path, "wb") as f_out:
+    with open_upload_exclusive(raw_path) as f_out:
         while chunk := await file.read(1024 * 1024):
             bytes_written += len(chunk)
             if bytes_written > max_bytes:
@@ -1098,8 +1101,8 @@ async def upload_photo(file: UploadFile = File(...), email: str = Form(...)):
 
     # ── Enqueue ───────────────────────────────────────────────
     try:
-        enqueue_photo_upload(job_id, raw_path, file.filename, email)
-        log.info("photo_upload: queued job %s for %s file=%s", job_id, email, file.filename)
+        enqueue_photo_upload(job_id, raw_path, safe_name, email)
+        log.info("photo_upload: queued job %s for %s file=%s", job_id, email, safe_name)
     except Exception as e:
         log.warning("Queue unavailable (%s) — falling back to sync", e)
         from photo_detection import run_photo_detection
@@ -1326,11 +1329,11 @@ async def upload_audio(file: UploadFile = File(...), email: str = Form(...)):
         }, status_code=413)
 
     job_id = str(uuid.uuid4())
-    safe_name = os.path.basename(file.filename or f"audio{ext}")
-    raw_path = f"{UPLOAD_DIR}/{job_id}_{safe_name}"
+    safe_name = safe_upload_name(file.filename, f"audio{ext}")
+    raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
 
     bytes_written = 0
-    with open(raw_path, "wb") as f_out:
+    with open_upload_exclusive(raw_path) as f_out:
         while chunk := await file.read(1024 * 1024):
             bytes_written += len(chunk)
             if bytes_written > max_bytes:
@@ -1749,11 +1752,11 @@ async def _upload_trust_desk_zip(file, email, organization, organization_name,
 
     job_id = ("docs-" if fresh_email_proof else "") + str(uuid.uuid4())
     access_token = None
-    safe_name = os.path.basename(file.filename or "trust-desk-package.zip")
-    raw_path = f"{UPLOAD_DIR}/{job_id}_{safe_name}"
+    safe_name = safe_upload_name(file.filename, "trust-desk-package.zip")
+    raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
 
     bytes_written = 0
-    with open(raw_path, "wb") as fh:
+    with open_upload_exclusive(raw_path) as fh:
         while chunk := await file.read(1024 * 1024):
             bytes_written += len(chunk)
             if bytes_written > max_bytes:
@@ -1837,10 +1840,10 @@ async def upload_trust_mail(file: UploadFile = File(...), email: str = Form(...)
     plan_label = {"free": "Free", "creator": "Creator", "pro": "Pro", "enterprise": "Enterprise"}.get(user_plan, user_plan.title())
     if file.size and file.size > max_bytes: return JSONResponse({"error": "file_too_large", "message": f"Trust Mail file exceeds the {max_mb}MB limit for your {plan_label} plan.", "max_mb": max_mb, "plan": user_plan}, status_code=413)
     job_id = str(uuid.uuid4())
-    safe_name = os.path.basename(file.filename or f"trust-mail{ext}")
-    raw_path = f"{UPLOAD_DIR}/{job_id}_{safe_name}"
+    safe_name = safe_upload_name(file.filename, f"trust-mail{ext}")
+    raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
     bytes_written = 0
-    with open(raw_path, "wb") as fh:
+    with open_upload_exclusive(raw_path) as fh:
         while chunk := await file.read(1024 * 1024):
             bytes_written += len(chunk)
             if bytes_written > max_bytes:
@@ -1928,11 +1931,11 @@ async def upload_document(file: UploadFile = File(...), email: str = Form(...)):
         }, status_code=413)
 
     job_id = str(uuid.uuid4())
-    safe_name = os.path.basename(file.filename or f"document{ext}")
-    raw_path = f"{UPLOAD_DIR}/{job_id}_{safe_name}"
+    safe_name = safe_upload_name(file.filename, f"document{ext}")
+    raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
 
     bytes_written = 0
-    with open(raw_path, "wb") as f_out:
+    with open_upload_exclusive(raw_path) as f_out:
         while chunk := await file.read(1024 * 1024):
             bytes_written += len(chunk)
             if bytes_written > max_bytes:
@@ -6588,11 +6591,12 @@ async def widget_upload(
 
     # ── Save file to disk then enqueue ────────────────────────
     job_id   = str(uuid.uuid4())
-    raw_path = f"{UPLOAD_DIR}/{job_id}_{file.filename}"
+    safe_name = safe_upload_name(file.filename)
+    raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
 
     # Stream to disk
     bytes_written = 0
-    with open(raw_path, "wb") as f:
+    with open_upload_exclusive(raw_path) as f:
         while chunk := await file.read(1024 * 1024):
             bytes_written += len(chunk)
             if bytes_written > max_bytes:
@@ -6614,7 +6618,7 @@ async def widget_upload(
     tracking_email = f"widget_{key[-12:]}@verifyd-enterprise.com"
 
     try:
-        enqueue_upload(job_id, raw_path, file.filename, tracking_email)
+        enqueue_upload(job_id, raw_path, safe_name, tracking_email)
         log.info("widget-upload: queued job %s for key %s...", job_id, key[:20])
     except Exception as e:
         log.warning("Queue unavailable for widget upload (%s) — sync fallback", e)
@@ -6624,7 +6628,7 @@ async def widget_upload(
             increment_api_key_uses(key)
             cid = job_id
             insert_certificate(
-                cert_id=cid, email=tracking_email, original_file=file.filename,
+                cert_id=cid, email=tracking_email, original_file=safe_name,
                 label=label, authenticity=authenticity,
                 ai_score=detail["ai_score"], sha256=sha256,
             )

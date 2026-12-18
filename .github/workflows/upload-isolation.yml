@@ -1,0 +1,26 @@
+name: Upload isolation contracts
+on:
+  pull_request:
+    paths:
+      - 'main.py'
+      - 'upload_isolation.py'
+      - 'upload_scanner/**'
+      - 'tests/test_upload_isolation.py'
+      - 'tests/test_upload_scanner.py'
+      - '.github/workflows/upload-isolation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install "fastapi==0.165.1" "httpx==0.28.1"
+      - run: python -m py_compile main.py upload_isolation.py upload_scanner/*.py
+      - run: python -m unittest discover -s tests -p 'test_upload_isolation.py' -v
+      - run: python -m unittest discover -s tests -p 'test_upload_scanner.py' -v
