@@ -44,6 +44,14 @@ def _has_mail_content(subject:str, body:str, file_ids:list[str]) -> bool:
     """A subject, message body or one attached file makes a valid email."""
     return bool(str(subject or '').strip() or str(body or '').strip() or file_ids)
 
+def _publish_circle_address(handle: str) -> bool:
+    """Optional phased rollout for outgoing addresses only. Never gate receipt."""
+    pilot = os.getenv('VERIFYD_CIRCLE_EMAIL_PUBLISH_HANDLES', '').strip()
+    return not pilot or handle.strip().lower().lstrip('@') in {
+        item.strip().lower().lstrip('@') for item in pilot.split(',') if item.strip()
+    }
+
+
 def _personal_from_header(actor:dict, inbound_reply_active:bool) -> str:
     """Show the verified Circle handle, not the generic application name.
 
@@ -53,7 +61,7 @@ def _personal_from_header(actor:dict, inbound_reply_active:bool) -> str:
     handle = str(actor.get('handle') or actor.get('handle_lower') or '').strip().lstrip('@')
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{2,23}', handle):
         fail('invalid_sender_handle','The sender handle is not valid.',503)
-    if inbound_reply_active and actor.get('email_verified') and actor.get('status') == 'active':
+    if inbound_reply_active and _publish_circle_address(handle) and actor.get('email_verified') and actor.get('status') == 'active':
         from trust_voice_circle_email_public import public_apex_address_for_handle
         address = public_apex_address_for_handle(handle)
         if address and address == str(actor.get('handle_lower') or handle).lower() + '@vfvid.com':
@@ -225,7 +233,7 @@ def my_address(authorization:Optional[str]=Header(default=None)):
     available=((public_apex_address_for_handle(handle)
                 or public_address_for_handle(handle,reply_domain()))
                if enabled('VERIFYD_CIRCLE_EMAIL_INBOUND_ENABLED')
-               and actor.get('email_verified') and actor.get('status')=='active'
+               and _publish_circle_address(handle) and actor.get('email_verified') and actor.get('status')=='active'
                else None)
     return {'internal_handle':'@'+handle,'public_email_address':available,
             'public_email_enabled':bool(available)}
@@ -738,7 +746,7 @@ async def send(payload:MailSend,tasks:BackgroundTasks,authorization:Optional[str
             sender_handle=str(actor.get('handle_lower') or actor.get('handle') or '')
             public_reply=(public_apex_address_for_handle(sender_handle)
                 or public_address_for_handle(sender_handle,reply_domain()))
-            reply_to=public_reply or reply_address
+            reply_to=(public_reply if _publish_circle_address(sender_handle) else None) or reply_address
         else:
             reply_to=sender_email
         reply_note=('Reply to this message to reach the sender in VeriFYD Circle.'
