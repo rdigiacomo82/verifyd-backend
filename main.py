@@ -53,6 +53,8 @@ from trust_voice_trust_circle import router as trust_voice_trust_circle_router
 from trust_voice_messages import router as trust_voice_messages_router
 from trust_voice_circle_apple_iap import router as trust_voice_circle_apple_iap_router
 from trust_voice_circle_google_iap import router as trust_voice_circle_google_iap_router
+from trust_voice_therapy_apple_iap import router as trust_voice_therapy_apple_iap_router
+from trust_voice_therapy_google_iap import router as trust_voice_therapy_google_iap_router
 from trust_voice_groups import router as trust_voice_groups_router
 from trust_voice_group_video import router as trust_voice_group_video_router
 from trust_voice_native_screen_share import router as trust_voice_native_screen_share_router
@@ -452,6 +454,8 @@ app.include_router(trust_voice_messages_router)
 # Apple IAP routes: disabled until signed verifier, sandbox tests and notifications are configured.
 app.include_router(trust_voice_circle_apple_iap_router)
 app.include_router(trust_voice_circle_google_iap_router)
+app.include_router(trust_voice_therapy_apple_iap_router)
+app.include_router(trust_voice_therapy_google_iap_router)
 
 # VERIFYD_TRUST_VOICE_GROUPS_V1
 app.include_router(trust_voice_groups_router)
