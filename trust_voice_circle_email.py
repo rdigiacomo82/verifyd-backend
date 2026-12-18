@@ -61,7 +61,7 @@ def _personal_from_header(actor:dict, inbound_reply_active:bool) -> str:
     handle = str(actor.get('handle') or actor.get('handle_lower') or '').strip().lstrip('@')
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{2,23}', handle):
         fail('invalid_sender_handle','The sender handle is not valid.',503)
-    if inbound_reply_active and _publish_circle_address(handle) and actor.get('email_verified') and actor.get('status') == 'active':
+    if inbound_reply_active and actor.get('email_verified') and actor.get('status') == 'active' and _publish_circle_address(handle):
         from trust_voice_circle_email_public import public_apex_address_for_handle
         address = public_apex_address_for_handle(handle)
         if address and address == str(actor.get('handle_lower') or handle).lower() + '@vfvid.com':
@@ -746,7 +746,9 @@ async def send(payload:MailSend,tasks:BackgroundTasks,authorization:Optional[str
             sender_handle=str(actor.get('handle_lower') or actor.get('handle') or '')
             public_reply=(public_apex_address_for_handle(sender_handle)
                 or public_address_for_handle(sender_handle,reply_domain()))
-            reply_to=(public_reply if _publish_circle_address(sender_handle) else None) or reply_address
+            if not _publish_circle_address(sender_handle):
+                public_reply = None
+            reply_to=public_reply or reply_address
         else:
             reply_to=sender_email
         reply_note=('Reply to this message to reach the sender in VeriFYD Circle.'
