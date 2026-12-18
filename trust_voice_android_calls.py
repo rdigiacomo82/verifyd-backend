@@ -690,12 +690,14 @@ async def android_call_media(websocket: WebSocket, call_id: str):
         if await asyncio.to_thread(_paired_identity, authorization) != identity_id:
             await websocket.close(code=4403)
             return
-        # Bind standard Therapy media to an exact socket even when the web and native
-        # legs connect to separate backend workers. Only the atomic answer winner owns it.
-        if device['package_name'] == THERAPY_PACKAGE:
-            from trust_voice_signaling import _native_resume_sockets
-            owner = uuid.uuid4().hex
-            _native_resume_sockets[owner] = (identity_id, call_id, websocket)
+        # Bind Circle and Therapy native media to an exact owner on this worker.
+        # The owner ID is shared with Redis call state so a browser offer handled
+        # on another worker can fan out to the native socket without depending
+        # on ordinary browser WebSocket presence. Authorization and answer
+        # ownership are still enforced atomically by apply_call_action.
+        from trust_voice_signaling import _native_resume_sockets
+        owner = uuid.uuid4().hex
+        _native_resume_sockets[owner] = (identity_id, call_id, websocket)
         attempted_claim = True
         await apply_call_action(call_id, identity_id, 'call_answer', android_socket=websocket, android_owner=owner)
 
