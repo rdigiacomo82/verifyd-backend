@@ -47,12 +47,17 @@ def _has_mail_content(subject:str, body:str, file_ids:list[str]) -> bool:
 def _personal_from_header(actor:dict, inbound_reply_active:bool) -> str:
     """Show the verified Circle handle, not the generic application name.
 
-    Keep the verified mailbox address from existing Render configuration; the
+    Fall back to the configured mailbox until apex routing is enabled. The
     display name is from an authenticated identity, never untrusted compose text.
     """
     handle = str(actor.get('handle') or actor.get('handle_lower') or '').strip().lstrip('@')
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{2,23}', handle):
         fail('invalid_sender_handle','The sender handle is not valid.',503)
+    if inbound_reply_active and actor.get('email_verified') and actor.get('status') == 'active':
+        from trust_voice_circle_email_public import public_apex_address_for_handle
+        address = public_apex_address_for_handle(handle)
+        if address and address == str(actor.get('handle_lower') or handle).lower() + '@vfvid.com':
+            return f'"@{handle}" <{address}>'
     configured = os.getenv('VERIFYD_CIRCLE_EMAIL_FROM','').strip()
     from_address = (parseaddr(configured)[1].strip() if configured else
                     ('mail@vfvid.com' if inbound_reply_active else 'noreply@vfvid.com'))
