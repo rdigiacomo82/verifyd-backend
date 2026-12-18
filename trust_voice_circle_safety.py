@@ -106,6 +106,13 @@ def _schema():
                 ADD COLUMN IF NOT EXISTS distress_enabled BOOLEAN NOT NULL DEFAULT TRUE
             """)
             cur.execute("""
+                CREATE TABLE IF NOT EXISTS verifyd_circle_pin_recovery (
+                    identity_id TEXT PRIMARY KEY REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                    mac TEXT, requested_at TIMESTAMPTZ NOT NULL, window_start TIMESTAMPTZ NOT NULL,
+                    requests INTEGER NOT NULL, attempts INTEGER NOT NULL
+                )
+            """)
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS verifyd_circle_safety_zones (
                     zone_id TEXT PRIMARY KEY,
                     watcher_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
@@ -387,6 +394,90 @@ def update_distress_preference(data: DistressPreference, authorization: Optional
     if denied:
         raise HTTPException(403, detail={"error": "current_pin_required"})
     return {"distress_enabled": data.enabled}
+
+
+class ResetCirclePin(BaseModel):
+    code: str = Field(min_length=8, max_length=8, pattern=r"^[0-9]{8}$")
+    pin: str = Field(min_length=4, max_length=8, pattern=r"^[0-9]{4,8}$")
+
+
+def _recovery_owner(cur, uid):
+    cur.execute("""SELECT pin_digest FROM verifyd_circle_safety_settings
+                   WHERE identity_id=%s FOR UPDATE""", (uid,))
+    digest = (cur.fetchone() or {}).get("pin_digest")
+    if not digest:
+        raise HTTPException(409, detail={"error": "configure_distress_pin_first"})
+    if _active_incident_for(cur, uid):
+        raise HTTPException(409, detail={"error": "reset_during_alert"})
+    cur.execute("""SELECT email_lower FROM verifyd_identities
+                   WHERE id=%s AND email_verified IS TRUE FOR SHARE""", (uid,))
+    email = (cur.fetchone() or {}).get("email_lower")
+    if not email or email == "appreview@vfvid.com":
+        raise HTTPException(403, detail={"error": "verified_email_required"})
+    return digest, email
+
+
+def _reset_mac(uid, email, digest, auth, code):
+    from trust_voice_signaling import _secret
+    data = "\0".join(("circle-pin-recovery-v1", uid, email, digest, auth, code))
+    return hmac.new(_secret(), data.encode(), hashlib.sha256).hexdigest()
+
+
+@router.post("/settings/pin/reset/request")
+def request_circle_pin_reset(authorization: Optional[str] = Header(default=None)):
+    from emailer import _send, FROM_NAME, FROM_ADDRESS
+    uid = str(_owner(authorization)["id"])
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        digest, email = _recovery_owner(cur, uid)
+        cur.execute("SELECT * FROM verifyd_circle_pin_recovery WHERE identity_id=%s FOR UPDATE", (uid,))
+        old = cur.fetchone()
+        now = _now()
+        if old and old["requested_at"] + timedelta(seconds=60) > now:
+            raise HTTPException(429, detail={"error": "reset_wait"})
+        fresh = not old or old["window_start"] + timedelta(hours=1) <= now
+        if not fresh and old["requests"] >= 5:
+            raise HTTPException(429, detail={"error": "reset_limit"})
+        code = f"{secrets.randbelow(100000000):08d}"
+        mac = _reset_mac(uid, email, digest, authorization, code)
+        cur.execute("""INSERT INTO verifyd_circle_pin_recovery
+            (identity_id,mac,requested_at,window_start,requests,attempts)
+            VALUES (%s,%s,%s,%s,%s,0) ON CONFLICT(identity_id) DO UPDATE SET
+            mac=EXCLUDED.mac,requested_at=EXCLUDED.requested_at,window_start=EXCLUDED.window_start,
+            requests=EXCLUDED.requests,attempts=0""",
+            (uid, mac, now, now if fresh else old["window_start"], 1 if fresh else old["requests"]+1))
+    if not _send({"from": f"{FROM_NAME} <{FROM_ADDRESS}>", "to": [email],
+                  "subject": "VeriFYD Circle PIN reset",
+                  "html": f"<p>Your Circle PIN reset code is <strong>{code}</strong>.</p>"
+                          "<p>Enter it only in Circle on the device where you requested it. "
+                          "It expires in 10 minutes. Never share it. If you did not request this, "
+                          "ignore this email. Your PIN has not changed.</p>"}):
+        raise HTTPException(503, detail={"error": "reset_mail_failed"})
+    return {"requested": True}
+
+
+@router.post("/settings/pin/reset/confirm")
+def confirm_circle_pin_reset(data: ResetCirclePin, authorization: Optional[str] = Header(default=None)):
+    uid = str(_owner(authorization)["id"])
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        digest, email = _recovery_owner(cur, uid)
+        cur.execute("SELECT * FROM verifyd_circle_pin_recovery WHERE identity_id=%s FOR UPDATE", (uid,))
+        row = cur.fetchone()
+        valid = bool(row and row["mac"] and row["attempts"] < 5 and
+                     row["requested_at"] + timedelta(minutes=10) > _now())
+        if valid and hmac.compare_digest(row["mac"], _reset_mac(uid, email, digest, authorization, data.code)):
+            salt = secrets.token_hex(16)
+            cur.execute("""UPDATE verifyd_circle_safety_settings SET pin_salt=%s,pin_digest=%s,
+                pin_change_fail_count=0,pin_change_locked_until=NULL,updated_at=NOW()
+                WHERE identity_id=%s""", (salt, _hash_pin(data.pin, salt), uid))
+            cur.execute("UPDATE verifyd_circle_pin_recovery SET mac=NULL WHERE identity_id=%s", (uid,))
+            return {"pin_reset": True}
+        if valid:
+            cur.execute("UPDATE verifyd_circle_pin_recovery SET attempts=attempts+1 WHERE identity_id=%s", (uid,))
+    raise HTTPException(403, detail={"error": "reset_code_invalid"})
 
 
 @router.put("/settings/pin")
