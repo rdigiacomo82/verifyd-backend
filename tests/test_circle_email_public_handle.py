@@ -38,6 +38,24 @@ def helpers():
     return env
 
 
+class PublicationTests(TestCase):
+    def test_selected_outbound_handles(self):
+        source = (ROOT / "trust_voice_circle_email.py").read_text()
+        helper = next(n for n in ast.parse(source).body
+                      if getattr(n, "name", "") == "_publish_circle_address")
+        namespace = {"os": os}
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), "publish", "exec"), namespace)
+        publish = namespace["_publish_circle_address"]
+        key = "VERIFYD_CIRCLE_EMAIL_PUBLISH_HANDLES"
+        with patch.dict(os.environ, {key: " Alice, @Bob "}):
+            self.assertTrue(publish("@alice"))
+            self.assertTrue(publish("bob"))
+            self.assertFalse(publish("alice2"))
+            self.assertFalse(publish("other"))
+        with patch.dict(os.environ, {key: ""}):
+            self.assertTrue(publish("other"))
+
+
 class PublicHandleTests(TestCase):
     def config(self, reserved=""):
         return patch.dict(os.environ, {
