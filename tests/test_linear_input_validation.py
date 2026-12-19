@@ -4,6 +4,7 @@ import base64
 import itertools
 import pathlib
 import re
+import random
 import sys
 import types
 import unittest
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from linear_input_validation import legacy_dotted_email, decode_fixed_base64url
+from linear_input_validation import legacy_dotted_email, decode_fixed_base64url, contains_legacy_private_email
 
 
 def previous_decode(value, size):
@@ -38,6 +39,18 @@ class FixedInputTests(unittest.TestCase):
             for forbid in (False, True):
                 pat = r"[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+" if forbid else r"[^\s@]+@[^\s@]+\.[^\s@]+"
                 self.assertEqual(legacy_dotted_email(value, forbid_angle=forbid), bool(re.fullmatch(pat, value)), repr(value))
+
+    def test_classroom_private_email_exact_equivalence(self):
+        original = re.compile(r"[\w.+-]+@[\w.-]+\.[a-z]{2,}", re.IGNORECASE)
+        samples = ["".join(s) for n in range(6) for s in itertools.product("a@.- +", repeat=n)]
+        rng = random.Random(99206)
+        alphabet = "ab12@.-_+ !\nÉ名İıſK"
+        samples += ["".join(rng.choice(alphabet) for _ in range(rng.randrange(50))) for _ in range(10000)]
+        samples += ["name@site.test!", "X@a.İı", "x@a..ab.1", "@x.test", "x@.test", "x@a.x", "foo+bar@a-b.test"]
+        for value in samples:
+            self.assertEqual(contains_legacy_private_email(value), bool(original.search(value)), repr(value))
+        for value in ("a" * 16160, "a@" + "." * 16158, "a@" * 8080):
+            self.assertFalse(contains_legacy_private_email(value))
 
     def test_webpush_exact_equivalence(self):
         samples = ["".join(s) for n in range(6) for s in itertools.product("Aa0_-=/", repeat=n)]
