@@ -682,7 +682,8 @@ async def send(payload:MailSend,tasks:BackgroundTasks,authorization:Optional[str
             if not inbound_configured():
                 fail('inbound_not_configured','The VeriFYD reply mailbox is still being configured.',503)
             ensure_inbound_schema()
-        if not re.fullmatch(r'[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+',to):fail('recipient_invalid','Enter a valid email address.')
+        from linear_input_validation import legacy_dotted_email
+        if not legacy_dotted_email(to, forbid_angle=True):fail('recipient_invalid','Enter a valid email address.')
         recipient=to.lower();tid=None
     if len(set(payload.file_ids))!=len(payload.file_ids):fail('duplicate_file','An attachment was selected more than once.')
     if len(payload.file_ids)>3:fail('too_many_files','Attach no more than three files.')

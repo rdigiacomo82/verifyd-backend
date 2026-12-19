@@ -11,6 +11,9 @@ on:
       - 'test_safety_media_migration_sdk.py'
       - 'test_safety_livekit_local.py'
       - '.github/workflows/safety-test-live-media.yml'
+permissions:
+  contents: read
+
 jobs:
   isolated-policy:
     runs-on: ubuntu-latest

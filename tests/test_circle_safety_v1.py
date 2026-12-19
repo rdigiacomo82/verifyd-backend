@@ -151,11 +151,24 @@ class CircleSafetyUnitTests(unittest.TestCase):
             self.assertEqual(c.exception.status_code, 403)
 
     def test_distress_cannot_be_started_without_pin(self):
+        # The current route checks PIN configuration inside its row-locking
+        # transaction, not through _settings. No live database or push delivery.
+        cursor = Mock()
+        cursor.fetchone.return_value = {'pin_digest': None, 'distress_enabled': True}
+        connection = FakeConnection(cursor)
         with patch.object(safety, '_owner', return_value={'id': 'sender'}), \
-             patch.object(safety, '_schema'), patch.object(safety, '_settings', return_value={}):
+             patch.object(safety, '_schema'), \
+             patch.object(safety, 'get_db', return_value=connection):
             with self.assertRaises(HTTPException) as c:
                 safety.start_distress(safety.DistressStart(latitude=None,longitude=None), None)
             self.assertEqual(c.exception.status_code, 409)
+            self.assertEqual(c.exception.detail, {'error': 'configure_distress_pin_first'})
+        cursor.execute.assert_called_once()
+        query, params = cursor.execute.call_args.args
+        self.assertIn('SELECT pin_digest,distress_enabled', query)
+        self.assertIn('FOR UPDATE', query)
+        self.assertEqual(params, ('sender',))
+        self.assertFalse(connection.committed)
 
     def test_failed_stop_pin_attempt_commits_lockout_counter(self):
         cursor = StopCursor(); connection = FakeConnection(cursor)

@@ -4185,6 +4185,29 @@ def user_status(email: str = ""):
     return status
 
 
+def _public_analyze_link_error(error: Exception) -> str:
+    """Return only static user guidance for known downloader failures."""
+    # The source exception text is used only as a lookup key. Values
+    # come exclusively from this fixed table, not the exception or URL.
+    known = {
+        "Enter a valid public HTTP or HTTPS video URL.": "Enter a valid public HTTP or HTTPS video URL.",
+        "The video server's HTTPS certificate could not be verified.": "The video server's HTTPS certificate could not be verified.",
+        "Could not connect to the public video server.": "Could not connect to the public video server.",
+        "The video URL redirected too many times.": "The video URL redirected too many times.",
+        "The video server redirected to an unencrypted connection.": "The video server redirected to an unencrypted connection.",
+        "The URL returned a webpage, not a video file. Paste a direct video link or use a supported social platform.": "The URL returned a webpage, not a video file. Paste a direct video link or use a supported social platform.",
+        "The video server returned unsupported content encoding.": "The video server returned unsupported content encoding.",
+        "The video exceeds your file size limit.": "The video exceeds your file size limit.",
+        "The public video download was interrupted. Please try again.": "The public video download was interrupted. Please try again.",
+        "This video is private and cannot be analyzed.": "This video is private and cannot be analyzed.",
+        "This video requires a login and cannot be accessed.": "This video requires a login and cannot be accessed.",
+        "This video is unavailable or has been removed.": "This video is unavailable or has been removed.",
+        "This URL is not supported. Please try a direct video file link or a URL from YouTube, TikTok, Instagram, Twitter/X, or Reddit.": "This URL is not supported. Please try a direct video file link or a URL from YouTube, TikTok, Instagram, Twitter/X, or Reddit.",
+        "File does not appear to be a valid video. Please try a direct supported video file link or a URL from a supported platform.": "File does not appear to be a valid video. Please try a direct supported video file link or a URL from a supported platform.",
+    }
+    return known.get(str(error), "Could not process this video. Check that the link is public and try again.")
+
+
 @app.get("/analyze-link/", response_class=HTMLResponse)
 def analyze_link(request: Request, video_url: str, email: str = ""):
     from public_media_download import resolve_public_target, matches_platform, download_public_media
@@ -4284,17 +4307,16 @@ def analyze_link(request: Request, video_url: str, email: str = ""):
         """
         return HTMLResponse(html)
 
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
+        # Downloader and parser exceptions may contain URLs, credentials,
+        # local paths or upstream diagnostics. Only fixed, known public
+        # messages may be returned; never return the exception itself.
+        message = _public_analyze_link_error(e)
+        log.warning("analyze-link rejected (%s)", type(e).__name__)
         accept = request.headers.get("accept", "")
         if "application/json" in accept or "text/html" not in accept:
-            return JSONResponse({"error": str(e)}, status_code=400)
-        return HTMLResponse(_error_html(str(e)), status_code=400)
-
-    except ValueError as e:
-        accept = request.headers.get("accept", "")
-        if "application/json" in accept or "text/html" not in accept:
-            return JSONResponse({"error": str(e)}, status_code=400)
-        return HTMLResponse(_error_html(str(e)), status_code=400)
+            return JSONResponse({"error": message}, status_code=400)
+        return HTMLResponse(_error_html(message), status_code=400)
 
     except Exception as e:
         log.error("analyze-link failed (%s)", type(e).__name__)
@@ -5988,10 +6010,25 @@ def widget_embed(key: str = ""):
             status_code=401
         )
 
-    company_name = record.get("company_name") or "VeriFYD"
+    import html as html_escape
+    import json as json_escape
+    import re as re_color
+
+    company_name = html_escape.escape(str(record.get("company_name") or "VeriFYD"), quote=True)
     logo_url     = record.get("logo_url") or ""
-    brand_color  = record.get("brand_color") or "#f59e0b"
-    backend_url  = BASE_URL
+    brand_color  = str(record.get("brand_color") or "#f59e0b")
+    # Branding accepts hexadecimal CSS colors, not arbitrary CSS or markup.
+    if not re_color.fullmatch(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]|[0-9a-fA-F]{3}|[0-9a-fA-F]{5})?", brand_color):
+        brand_color = "#f59e0b"
+
+    def script_string(value):
+        # JSON handles quotes/backslashes; escaping HTML-sensitive characters
+        # prevents user-controlled strings from ending the enclosing script.
+        return (json_escape.dumps(str(value))
+                .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+    backend_url_js = script_string(BASE_URL)
+    key_js = script_string(key)
 
     # Customer name badge + VeriFYD badge
     if company_name and company_name != "VeriFYD":
@@ -6271,8 +6308,8 @@ def widget_embed(key: str = ""):
 </div>
 
 <script>
-var BACKEND      = '{backend_url}';
-var API_KEY      = '{key}';
+var BACKEND      = {backend_url_js};
+var API_KEY      = {key_js};
 var WIDGET_EMAIL = 'widget_' + API_KEY.slice(-12) + '@verifyd-enterprise.com';
 var selectedFile = null;
 var currentTab   = 'upload';
