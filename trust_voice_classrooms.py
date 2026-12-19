@@ -189,6 +189,8 @@ def _display(row):
 
 
 # Advisory only. These records never authorize enrollment or change grade bands.
+# Legacy Classroom identity schemas can lack email_verified. Require a
+# literal boolean true, and keep existing class access independent of reviews.
 def _reviewers():
     return set(os.getenv("VERIFYD_CLASSROOM_CREDENTIAL_REVIEWER_IDS", "").replace(",", " ").split())
 
@@ -196,7 +198,7 @@ def _reviewers():
 def _reviewer(cur, user):
     if user not in _reviewers():
         return False
-    cur.execute("SELECT email_verified FROM verifyd_identities WHERE id=%s AND status='active'", (user,))
+    cur.execute("SELECT (to_jsonb(i)->'email_verified' = 'true'::jsonb) AS email_verified FROM verifyd_identities i WHERE id=%s AND status='active'", (user,))
     return bool((cur.fetchone() or {}).get("email_verified"))
 
 
@@ -224,7 +226,7 @@ def request_review(payload: ReviewRequest, authorization: Optional[str] = Header
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT p.status,i.email_verified FROM verifyd_circle_teacher_profiles p
+        cur.execute("""SELECT p.status,(to_jsonb(i)->'email_verified' = 'true'::jsonb) AS email_verified FROM verifyd_circle_teacher_profiles p
             JOIN verifyd_identities i ON i.id=p.identity_id WHERE p.identity_id=%s FOR UPDATE OF p""", (user,))
         row = cur.fetchone()
         if not payload.consent:
@@ -261,7 +263,7 @@ def list_checks(authorization: Optional[str] = Header(default=None)):
             FROM verifyd_classroom_checks v JOIN verifyd_identities i ON i.id=v.identity_id
             JOIN verifyd_circle_teacher_profiles p ON p.identity_id=v.identity_id
             WHERE v.identity_id<>%s AND v.state IN ('pending','confirmed') AND v.expires_at>NOW()
-            AND p.status='active' AND i.status='active' AND i.email_verified
+            AND p.status='active' AND i.status='active' AND (to_jsonb(i)->'email_verified' = 'true'::jsonb)
             ORDER BY v.state DESC,v.expires_at LIMIT 200""",(user,))
         items=[dict(r,expires_at=r["expires_at"].isoformat()) for r in cur.fetchall()]
     return JSONResponse({"items":items},headers={"Cache-Control":"no-store"})
@@ -278,7 +280,7 @@ def decide_check(payload: TeacherDecision, authorization: Optional[str] = Header
         cur.execute("""SELECT v.identity_id,v.state,v.code_hash FROM verifyd_classroom_checks v
             JOIN verifyd_identities i ON i.id=v.identity_id
             JOIN verifyd_circle_teacher_profiles p ON p.identity_id=v.identity_id
-            WHERE v.request_id=%s AND v.expires_at>NOW() AND i.status='active' AND i.email_verified
+            WHERE v.request_id=%s AND v.expires_at>NOW() AND i.status='active' AND (to_jsonb(i)->'email_verified' = 'true'::jsonb)
             AND p.status='active' FOR UPDATE OF v""",(payload.request_id,))
         row = cur.fetchone()
         if not row or row["identity_id"]==user or row["state"]!=("confirmed" if payload.action=="revoke" else "pending"):
@@ -320,7 +322,7 @@ def my_teacher_profile(authorization: Optional[str] = Header(default=None)):
             FROM verifyd_circle_teacher_profiles WHERE identity_id=%s""", (identity_id,))
         profile = cur.fetchone()
         reviewer = _reviewer(cur,identity_id)
-        cur.execute("""SELECT v.state,v.expires_at,i.email_verified FROM verifyd_classroom_checks v
+        cur.execute("""SELECT v.state,v.expires_at,(to_jsonb(i)->'email_verified' = 'true'::jsonb) AS email_verified FROM verifyd_classroom_checks v
             JOIN verifyd_identities i ON i.id=v.identity_id WHERE v.identity_id=%s""",(identity_id,))
         check=cur.fetchone()
         status=check["state"] if check else "none"
@@ -506,7 +508,7 @@ def my_classes(authorization: Optional[str] = Header(default=None)):
                 JOIN verifyd_circle_teacher_profiles p ON p.identity_id=v.identity_id
                 JOIN verifyd_identities i ON i.id=v.identity_id
                 WHERE v.identity_id=c.teacher_id AND v.state='confirmed' AND v.expires_at>NOW()
-                AND p.status='active' AND i.status='active' AND i.email_verified) AS educator_checked,
+                AND p.status='active' AND i.status='active' AND (to_jsonb(i)->'email_verified' = 'true'::jsonb)) AS educator_checked,
             CASE WHEN c.teacher_id=%s THEN 'teacher' ELSE 'student' END AS my_role
             FROM verifyd_circle_classes c LEFT JOIN verifyd_circle_class_members m
             ON m.class_id=c.class_id AND m.student_id=%s
