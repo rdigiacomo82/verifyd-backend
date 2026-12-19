@@ -61,3 +61,22 @@ jobs:
         if: always()
         run: docker rm -f verifyd-scanner-ci || true
 
+
+  staging-image-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build patched synthetic staging image
+        run: docker build -f upload_scanner/Dockerfile.staging -t verifyd-scanner-staging-ci .
+      - name: Verify hosted service startup and synthetic HTTP contract
+        shell: bash
+        run: |
+          export UPLOAD_SCANNER_TOKEN="$(openssl rand -hex 32)"
+          docker run -d --name verifyd-staging-ci --cap-drop=ALL --security-opt no-new-privileges:true --memory=4g --cpus=2 --pids-limit=128 -e UPLOAD_SCANNER_TOKEN verifyd-scanner-staging-ci
+          docker exec verifyd-staging-ci python -m upload_scanner.staging_live_smoke
+      - name: Remove disposable staging test container
+        if: always()
+        run: docker rm -f verifyd-staging-ci || true
