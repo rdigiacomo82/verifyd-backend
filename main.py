@@ -631,16 +631,14 @@ def health():
 
 @app.get("/debug-proxy")
 def debug_proxy():
-    import re
     raw = os.environ.get("RESIDENTIAL_PROXY_URL", "NOT SET")
-    masked = re.sub(r':(.*?)@', ':***@', raw)
     rapidapi_key = os.environ.get("RAPIDAPI_KEY", "")
     return {
         "proxy_raw_length":   len(raw),
-        "proxy_masked":       masked,
+        "proxy_masked":       "CONFIGURED" if raw != "NOT SET" else "NOT SET",
         "rapidapi_key_set":   bool(rapidapi_key),
         "rapidapi_key_length": len(rapidapi_key),
-        "rapidapi_key_preview": rapidapi_key[:8] + "..." if rapidapi_key else "NOT SET",
+        "rapidapi_key_preview": "SET" if rapidapi_key else "NOT SET",
     }
 
 # ─────────────────────────────────────────────
@@ -3973,7 +3971,13 @@ def pro_download(cid: str, email: str = ""):
 
 
 def _proxy_coming_soon_html(video_url: str) -> str:
-    platform = "TikTok" if "tiktok.com" in video_url else "Instagram"
+    from urllib.parse import urlsplit
+    from public_media_download import matches_platform
+    try:
+        host = (urlsplit(video_url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        host = ""
+    platform = "TikTok" if matches_platform(host, ("tiktok.com",)) else "Instagram"
     return f"""
     <html>
     <body style="background:black;color:white;text-align:center;
@@ -3995,6 +3999,9 @@ def _proxy_coming_soon_html(video_url: str) -> str:
 
 
 def _error_html(message: str, color: str = "orange") -> str:
+    from html import escape
+    message = escape(str(message))
+    color = escape(str(color), quote=True)
     return f"""
     <html>
     <body style="background:black;color:white;text-align:center;
@@ -4008,6 +4015,9 @@ def _error_html(message: str, color: str = "orange") -> str:
 
 
 def _payment_required_html(email: str, plan: str) -> str:
+    from html import escape
+    email = escape(str(email))
+    plan = str(plan)
     return f"""
     <html>
     <head>
@@ -4035,7 +4045,7 @@ def _payment_required_html(email: str, plan: str) -> str:
         <p>You have used all <strong>{FREE_USES} free analyses</strong> on your account.</p>
         <div class="uses">
           Signed in as: <strong>{email}</strong><br>
-          Current plan: <strong>{plan.title()}</strong>
+          Current plan: <strong>{escape(plan.title())}</strong>
         </div>
         <p>Upgrade to continue analyzing videos:</p>
         <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:20px 0">
@@ -4146,7 +4156,7 @@ async def register_email(request: Request):
     _clean_sessions()
 
     get_or_create_user(email)
-    log.info("register-email: %s → token %s", email, token[:8])
+    log.info("register-email: session issued")
 
     response = JSONResponse({"status": "ok", "token": token})
     response.set_cookie(
@@ -4177,7 +4187,8 @@ def user_status(email: str = ""):
 
 @app.get("/analyze-link/", response_class=HTMLResponse)
 def analyze_link(request: Request, video_url: str, email: str = ""):
-    if not video_url.startswith("http"):
+    from public_media_download import resolve_public_target, matches_platform, download_public_media
+    if not video_url.startswith(("http://", "https://")):
         return HTMLResponse(_error_html("Invalid URL — must start with http."), status_code=400)
 
     # ── Email resolution ──────────────────────────────────────
@@ -4192,8 +4203,10 @@ def analyze_link(request: Request, video_url: str, email: str = ""):
             log.info("analyze-link: no session found, using anonymous")
 
     # ── Usage limit check (skip for anonymous) ────────────────
+    user_plan = "free"
     if email != "anonymous@verifyd.com":
         status = get_user_status(email)
+        user_plan = status.get("plan", "free")
         if not status["allowed"]:
             return HTMLResponse(
                 _payment_required_html(email, status["plan"]),
@@ -4205,32 +4218,18 @@ def analyze_link(request: Request, video_url: str, email: str = ""):
     tmp_file.close()
 
     try:
-        use_ytdlp = any(d in video_url for d in YTDLP_DOMAINS)
+        target = resolve_public_target(video_url)
+        use_ytdlp = matches_platform(target.host, YTDLP_DOMAINS)
 
         if use_ytdlp:
-            log.info("Using yt-dlp for: %s", video_url)
+            log.info("Using social-platform video downloader")
             download_video_ytdlp(video_url, tmp_path)
         else:
-            # ── Direct .mp4 / CDN URL → requests ─────────────────────────────
-            log.info("Using direct download for: %s", video_url)
-            r = requests.get(video_url, stream=True, timeout=30, headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            })
-            if r.status_code != 200:
-                return HTMLResponse(_error_html(
-                    f"Could not download video (HTTP {r.status_code}). "
-                    "Make sure the URL points directly to a video file."
-                ))
-            content_type = r.headers.get("content-type", "")
-            if "text/html" in content_type:
-                return HTMLResponse(_error_html(
-                    "The URL returned a webpage, not a video file. "
-                    "Paste a direct .mp4 link, or a URL from YouTube, Vimeo, "
-                    "Reddit, Twitter/X, Facebook, Twitch, or Dailymotion."
-                ), status_code=400)
-            with open(tmp_path, "wb") as f:
-                for chunk in r.iter_content(8192):
-                    f.write(chunk)
+            # Apply the same plan limits as the existing upload endpoint.
+            plan_limits_mb = {"free": 50, "creator": 150, "pro": 500, "enterprise": 2048}
+            max_bytes = plan_limits_mb.get(user_plan, 50) * 1024 * 1024
+            log.info("Using public direct media downloader")
+            download_public_media(target, tmp_path, max_bytes=max_bytes)
 
         if os.path.getsize(tmp_path) < 1024:
             return HTMLResponse(_error_html(
@@ -4298,7 +4297,7 @@ def analyze_link(request: Request, video_url: str, email: str = ""):
         return HTMLResponse(_error_html(str(e)), status_code=400)
 
     except Exception as e:
-        log.exception("analyze-link failed for %s", video_url)
+        log.error("analyze-link failed (%s)", type(e).__name__)
         accept = request.headers.get("accept", "")
         if "application/json" in accept or "text/html" not in accept:
             return JSONResponse({"error": "Could not process this video. Please try again."}, status_code=500)
@@ -5090,8 +5089,7 @@ async def paypal_webhook(request: Request):
                             owner_email=email,
                             company_name=company_name,
                         )
-                        log.info("Enterprise API key provisioned for %s: %s...",
-                                 email, key_record["api_key"][:20])
+                        log.info("Enterprise API key provisioned")
 
                     # Send welcome email with embed code
                     send_enterprise_welcome_email(
