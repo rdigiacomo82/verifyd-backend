@@ -346,7 +346,8 @@ def register_teacher(payload: TeacherRegistration, authorization: Optional[str] 
     identity_id = _identity(authorization)
     if os.getenv("VERIFYD_CIRCLE_CLASSROOM_SELF_REGISTER_ENABLED", "0").strip().lower() not in ("1", "true", "yes", "on"):
         raise HTTPException(403, detail={"error": "teacher_self_registration_disabled"})
-    if payload.credentials.strip() or len(payload.display_name.strip()) < 2:
+    # Accept legacy credential text for wire compatibility, never persist or return it.
+    if len(payload.display_name.strip()) < 2:
         raise HTTPException(422,detail={"error":"minimal_profile_required"})
     if not payload.adult_attestation or not payload.accept_terms:
         raise HTTPException(422, detail={"error": "adult_attestation_and_terms_required"})
