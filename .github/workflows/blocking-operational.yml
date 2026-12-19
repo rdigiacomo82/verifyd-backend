@@ -36,7 +36,7 @@ jobs:
     env:
       VERIFYD_BLOCKING_TEST_PG_URL: postgresql://block_test:isolated_block_ci@localhost:5432/verifyd_blocking_ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

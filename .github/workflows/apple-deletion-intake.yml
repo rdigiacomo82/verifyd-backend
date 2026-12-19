@@ -35,7 +35,7 @@ jobs:
     env:
       VERIFYD_ACCOUNT_ERASURE_TEST_PG_URL: postgresql://erasure_test:disposable_ci_only@localhost:5432/erasure_test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
