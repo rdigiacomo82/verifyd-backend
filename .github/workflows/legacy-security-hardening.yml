@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -47,7 +47,7 @@ jobs:
       DATABASE_URL: postgresql://verifyd_ci:synthetic_test_only@127.0.0.1:5432/verifyd_legacy_ci
       VERIFYD_DB_POOL_MAX: "4"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
