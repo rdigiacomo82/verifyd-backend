@@ -172,7 +172,7 @@ def _eligible_educator(cur, user):
 
 def _authorized_group(cur, record):
     owner = record['professional_id']
-    if record['organizer_role'] is None:
+    if record.get('organizer_role') is None:
         return _is_professional(owner)
     return not record['suspended'] and _eligible_educator(cur, owner)
 
@@ -262,13 +262,13 @@ def health(authorization: Optional[str]=Header(default=None)):
 @router.get('/contacts')
 def professional_contacts(authorization:Optional[str]=Header(default=None), program_id:Optional[str]=None):
     user=_identity(authorization)
+    if not program_id:
+        _professional(user)
     _schema()
     with get_db() as conn:
         cur=conn.cursor()
         if program_id:
             _owner(cur,program_id,user)
-        else:
-            _professional(user)
         cur.execute("""SELECT t.member_identity_id AS identity_id,i.handle,t.display_label
             FROM verifyd_trust_circle_members t
             JOIN verifyd_identities i ON i.id=t.member_identity_id AND i.status='active'
@@ -621,10 +621,23 @@ def submissions(program_id:str,task_id:str,authorization:Optional[str]=Header(de
 def review(program_id:str,task_id:str,client_id:str,payload:PracticeReview,
            authorization:Optional[str]=Header(default=None)):
     user=_identity(authorization)
+    _professional(user)
+    return _return_feedback(program_id,task_id,client_id,payload,user,False)
+
+
+@router.post('/programs/{program_id}/tasks/{task_id}/responses/{client_id}/feedback')
+def educational_feedback(program_id:str,task_id:str,client_id:str,payload:PracticeReview,
+                         authorization:Optional[str]=Header(default=None)):
+    return _return_feedback(program_id,task_id,client_id,payload,_identity(authorization),True)
+
+
+def _return_feedback(program_id,task_id,client_id,payload,user,educational):
     _schema()
     with get_db() as conn:
         cur=conn.cursor()
-        _owner(cur,program_id,user)
+        group = _owner(cur,program_id,user)
+        if (group['organizer_role'] is not None) != educational:
+            raise HTTPException(403,detail={"error":"group_type_mismatch"})
         if identities_blocked(user,client_id):
             raise HTTPException(403,detail={"error":"recipient_blocked"})
         cur.execute("""UPDATE verifyd_therapy_responses SET status='returned',feedback=%s,
