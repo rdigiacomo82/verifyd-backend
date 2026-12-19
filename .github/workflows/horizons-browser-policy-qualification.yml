@@ -1,0 +1,28 @@
+name: Horizons browser protection qualification
+on:
+  pull_request:
+    paths:
+      - 'security-review/horizons-browser-policy/**'
+      - '.github/workflows/horizons-browser-policy-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install browser test tooling in runner temporary directory
+        run: |
+          npm install --prefix "$RUNNER_TEMP/horizons-policy" --no-save --ignore-scripts playwright@1.56.1
+          node "$RUNNER_TEMP/horizons-policy/node_modules/playwright/cli.js" install --with-deps chromium
+      - name: Qualify HTML policy using offline synthetic route fixtures
+        env:
+          NODE_PATH: ${{ runner.temp }}/horizons-policy/node_modules
+        run: node security-review/horizons-browser-policy/verify-browser.cjs
