@@ -1,0 +1,25 @@
+name: Linear input validation compatibility
+on:
+  pull_request:
+    paths:
+      - 'vera_assistant.py'
+      - 'trust_voice_push.py'
+      - 'trust_voice_circle_email.py'
+      - 'linear_input_validation.py'
+      - 'tests/test_linear_input_validation.py'
+      - '.github/workflows/linear-input-validation.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m py_compile linear_input_validation.py vera_assistant.py trust_voice_push.py trust_voice_circle_email.py
+      - run: python -m unittest discover -s tests -p test_linear_input_validation.py -v
