@@ -1,4 +1,4 @@
-"""VeriFYD Circle Therapy & Adaptive Practice — restricted professional/client pilot.
+"""VeriFYD Circle Therapy & Adaptive Practice — professional and adult educational groups.
 
 Isolated schema; no alterations to Classroom, messaging, Trust Circle, or local Studio.
 Disabled by default.  This is not an EHR, medical record, clinical assessment,
@@ -7,7 +7,7 @@ retention, auditing, and health privacy controls have been separately reviewed.
 
 VERIFYD_CIRCLE_THERAPY_PRACTICE_ENABLED=1
 VERIFYD_CIRCLE_THERAPY_PROFESSIONAL_IDS=<manually vetted identity ids>
-Only adult test accounts may accept pilot invitations.
+Educational organizers attest separately. Their role never grants professional access.
 """
 from __future__ import annotations
 
@@ -88,6 +88,12 @@ def _schema():
                 title TEXT NOT NULL, focus TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_therapy_educational_groups (
+                program_id TEXT PRIMARY KEY REFERENCES verifyd_therapy_programs(program_id) ON DELETE CASCADE,
+                organizer_role TEXT NOT NULL, terms_version TEXT NOT NULL,
+                accepted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                suspended BOOLEAN NOT NULL DEFAULT FALSE
+            )""")
             cur.execute("""CREATE INDEX IF NOT EXISTS idx_therapy_program_owner
                 ON verifyd_therapy_programs(professional_id,created_at DESC)""")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_therapy_invitations (
@@ -154,28 +160,43 @@ def _row(record):
     return result
 
 
+def _eligible_educator(cur, user):
+    cur.execute("""SELECT email_verified FROM verifyd_identities
+                   WHERE id=%s AND status='active'""", (user,))
+    row = cur.fetchone()
+    if not row or not row['email_verified']:
+        return False
+    from trust_voice_therapy_professionals import professional_status
+    return professional_status(user) not in ('revoked', 'rejected')
+
+
+def _authorized_group(cur, record):
+    owner = record['professional_id']
+    if record.get('organizer_role') is None:
+        return _is_professional(owner)
+    return not record['suspended'] and _eligible_educator(cur, owner)
+
+
 def _owner(cur, program_id, user):
-    _professional(user)
-    cur.execute("SELECT program_id,professional_id,title,focus FROM verifyd_therapy_programs WHERE program_id=%s AND professional_id=%s",(program_id,user))
+    cur.execute("""SELECT p.program_id,p.professional_id,p.title,p.focus,e.organizer_role,e.suspended
+        FROM verifyd_therapy_programs p LEFT JOIN verifyd_therapy_educational_groups e USING(program_id)
+        WHERE p.program_id=%s AND p.professional_id=%s""",(program_id,user))
     record=cur.fetchone()
-    if not record:
+    if not record or not _authorized_group(cur, record):
         raise HTTPException(404,detail={"error":"practice_group_unavailable"})
     return record
 
 
 def _membership(cur, program_id, user):
-    cur.execute("""SELECT p.program_id,p.professional_id,m.status
-        FROM verifyd_therapy_programs p
+    cur.execute("""SELECT p.program_id,p.professional_id,m.status,e.organizer_role,e.suspended
+        FROM verifyd_therapy_programs p LEFT JOIN verifyd_therapy_educational_groups e USING(program_id)
         LEFT JOIN verifyd_therapy_members m ON m.program_id=p.program_id AND m.client_id=%s
         WHERE p.program_id=%s""", (user,program_id))
     rec=cur.fetchone()
-    if not rec or (rec["professional_id"] != user and rec["status"] != 'active'):
+    if (not rec or (rec["professional_id"] != user and
+            (rec["status"] != 'active' or identities_blocked(rec['professional_id'],user)))
+            or not _authorized_group(cur,rec)):
         raise HTTPException(404,detail={"error":"practice_group_unavailable"})
-    # A deauthorized professional must not leave an accessible client portal.
-    if not _is_professional(rec["professional_id"]):
-        raise HTTPException(404,detail={"error":"practice_group_unavailable"})
-    if rec["professional_id"] == user:
-        _professional(user)
     return rec
 
 
@@ -196,6 +217,14 @@ def _visible_task(cur, program_id, task_id, user):
 class ProgramCreate(BaseModel):
     title: str = Field(min_length=3,max_length=120)
     focus: str = Field(default="Communication & adaptive practice",min_length=3,max_length=120)
+
+class EducationalProgram(ProgramCreate):
+    organizer_role: Literal['Caregiver','Parent or guardian','Educator','Tutor','Coach',
+                            'Therapy practitioner','Community volunteer','Other adult organizer']
+    adult_attestation: Literal[True]
+    terms_version: Literal['education-v1']
+    disclaimer_accepted: Literal[True]
+
 
 class InviteClients(BaseModel):
     client_ids: list[str] = Field(min_length=1,max_length=30)
@@ -222,19 +251,24 @@ class PracticeReview(BaseModel):
 @router.get('/health')
 def health(authorization: Optional[str]=Header(default=None)):
     user=_identity(authorization)
-    return {"enabled":True,"service":"therapy_adaptive_practice_pilot",
+    with get_db() as conn:
+        eligible = _eligible_educator(conn.cursor(),user)
+    return {"educational_can_create":eligible, "enabled":True,"service":"therapy_adaptive_practice_pilot",
             "professional_can_manage":_is_professional(user),
             "adult_only":True,"clinical_record_system":False,
             "recordings_uploaded":False,"medical_assessment":False}
 
 
 @router.get('/contacts')
-def professional_contacts(authorization:Optional[str]=Header(default=None)):
+def professional_contacts(authorization:Optional[str]=Header(default=None), program_id:Optional[str]=None):
     user=_identity(authorization)
-    _professional(user)
+    if not program_id:
+        _professional(user)
     _schema()
     with get_db() as conn:
         cur=conn.cursor()
+        if program_id:
+            _owner(cur,program_id,user)
         cur.execute("""SELECT t.member_identity_id AS identity_id,i.handle,t.display_label
             FROM verifyd_trust_circle_members t
             JOIN verifyd_identities i ON i.id=t.member_identity_id AND i.status='active'
@@ -244,42 +278,78 @@ def professional_contacts(authorization:Optional[str]=Header(default=None)):
     return {"contacts":[x for x in rows if not identities_blocked(user,x['identity_id'])]}
 
 
+def _visible_groups(cur, rows, user):
+    visible = []
+    permissions = {}
+    for raw in rows:
+        item = _row(raw)
+        owner = item['professional_id']
+        educational = item['organizer_role'] is not None
+        key = (owner, educational)
+        if item.pop('suspended'):
+            continue
+        if key not in permissions:
+            permissions[key] = ((_eligible_educator(cur,owner) if educational else _is_professional(owner))
+                                and (owner == user or not identities_blocked(owner,user)))
+        if permissions[key]:
+            item.pop('professional_id')
+            item['group_kind'] = 'educational' if educational else 'professional'
+            if educational and item.get('my_role') == 'professional':
+                item['my_role'] = 'organizer'
+            visible.append(item)
+    return visible
+
+
 @router.get('/programs')
-def programs(authorization:Optional[str]=Header(default=None)):
+def programs(authorization:Optional[str]=Header(default=None),include_education:bool=False):
     user=_identity(authorization)
     _schema()
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT p.program_id,p.title,p.focus,p.created_at,
             CASE WHEN p.professional_id=%s THEN 'professional' ELSE 'client' END AS my_role,
-            p.professional_id
-            FROM verifyd_therapy_programs p LEFT JOIN verifyd_therapy_members m
+            p.professional_id,e.organizer_role,e.suspended,i.handle AS organizer_handle
+            FROM verifyd_therapy_programs p LEFT JOIN verifyd_therapy_educational_groups e USING(program_id)
+            JOIN verifyd_identities i ON i.id=p.professional_id AND i.status='active'
+            LEFT JOIN verifyd_therapy_members m
             ON m.program_id=p.program_id AND m.client_id=%s AND m.status='active'
-            WHERE (p.professional_id=%s AND %s) OR m.client_id=%s
-            ORDER BY p.created_at DESC LIMIT 100""",
-            (user,user,user,_is_professional(user),user))
-        rows=[_row(r) for r in cur.fetchall()]
-    visible=[]
-    for item in rows:
-        if _is_professional(item.pop('professional_id', '')):
-            visible.append(item)
-    return {"programs":visible}
+            WHERE (p.professional_id=%s OR m.client_id=%s) AND (%s OR e.program_id IS NULL)
+            ORDER BY p.created_at DESC LIMIT 100""",(user,user,user,user,include_education))
+        return {"programs":_visible_groups(cur,cur.fetchall(),user)}
 
 
 @router.post('/programs')
 def create_program(payload:ProgramCreate,authorization:Optional[str]=Header(default=None)):
     user=_identity(authorization)
     _professional(user)
+    return _create_group(user,payload)
+
+
+@router.post('/educational-programs')
+def create_educational_group(payload:EducationalProgram,authorization:Optional[str]=Header(default=None)):
+    return _create_group(_identity(authorization),payload,educational=True)
+
+
+def _create_group(user, payload, educational=False):
     _schema()
+    title,focus=payload.title.strip(),payload.focus.strip()
+    if min(len(title),len(focus))<3:
+        raise HTTPException(422,detail={"error":"invalid_group_details"})
     program_id=str(uuid.uuid4())
     with get_db() as conn:
         cur=conn.cursor()
+        cur.execute("SELECT id FROM verifyd_identities WHERE id=%s FOR UPDATE",(user,))
+        if educational and not _eligible_educator(cur,user):
+            raise HTTPException(403,detail={"error":"educational_access_required"})
         cur.execute("SELECT count(*) AS n FROM verifyd_therapy_programs WHERE professional_id=%s",(user,))
         if cur.fetchone()['n'] >= 25:
             raise HTTPException(429,detail={"error":"practice_group_limit"})
         cur.execute("""INSERT INTO verifyd_therapy_programs(program_id,professional_id,title,focus)
-            VALUES (%s,%s,%s,%s)""",(program_id,user,payload.title.strip(),payload.focus.strip()))
-    return {"program_id":program_id,"title":payload.title,"focus":payload.focus}
+            VALUES (%s,%s,%s,%s)""",(program_id,user,title,focus))
+        if educational:
+            cur.execute("""INSERT INTO verifyd_therapy_educational_groups(program_id,organizer_role,terms_version)
+                VALUES (%s,%s,%s)""",(program_id,payload.organizer_role,payload.terms_version))
+    return {"program_id":program_id,"title":title,"focus":focus}
 
 
 @router.get('/programs/{program_id}/members')
@@ -299,7 +369,6 @@ def members(program_id:str,authorization:Optional[str]=Header(default=None)):
 @router.post('/programs/{program_id}/invitations')
 def invite(program_id:str,payload:InviteClients,authorization:Optional[str]=Header(default=None)):
     user=_identity(authorization)
-    _professional(user)
     _schema()
     if len(set(payload.client_ids)) != len(payload.client_ids) or any(not isinstance(x,str) or not (1<=len(x)<=128) for x in payload.client_ids):
         raise HTTPException(422,detail={"error":"invalid_invite_recipients"})
@@ -338,26 +407,21 @@ def invite(program_id:str,payload:InviteClients,authorization:Optional[str]=Head
 
 
 @router.get('/invitations/mine')
-def inbox(authorization:Optional[str]=Header(default=None)):
+def inbox(authorization:Optional[str]=Header(default=None),include_education:bool=False):
     user=_identity(authorization)
     _schema()
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT v.invitation_id,v.program_id,p.title AS program_title,p.focus,
-                       v.professional_id,i.handle AS professional_handle,v.expires_at
+                       v.professional_id,i.handle AS professional_handle,v.expires_at,e.organizer_role,e.suspended
             FROM verifyd_therapy_invitations v
             JOIN verifyd_therapy_programs p ON p.program_id=v.program_id
+            LEFT JOIN verifyd_therapy_educational_groups e ON e.program_id=p.program_id
             JOIN verifyd_identities i ON i.id=v.professional_id AND i.status='active'
             WHERE v.client_id=%s AND v.status='pending' AND v.expires_at>NOW()
-            ORDER BY v.created_at DESC LIMIT 50""",(user,))
-        rows=[_row(r) for r in cur.fetchall()]
-    # A pending invitation from a professional whose pilot permission was
-    # revoked is not actionable and must not remain in a client's inbox.
-    visible=[]
-    for item in rows:
-        if _is_professional(item.pop('professional_id','')):
-            visible.append(item)
-    return {"invitations":visible}
+            AND (%s OR e.program_id IS NULL)
+            ORDER BY v.created_at DESC LIMIT 50""",(user,include_education))
+        return {"invitations":_visible_groups(cur,cur.fetchall(),user)}
 
 
 @router.post('/invitations/{invitation_id}/accept')
@@ -375,7 +439,8 @@ def accept(invitation_id:str,payload:AcceptInvite,authorization:Optional[str]=He
             raise HTTPException(404,detail={"error":"invitation_unavailable"})
         if item['status'] != 'pending' or item['expires_at'] <= datetime.now(timezone.utc):
             raise HTTPException(409,detail={"error":"invitation_expired"})
-        if not _is_professional(item['professional_id']) or identities_blocked(item['professional_id'],user):
+        _owner(cur,item['program_id'],item['professional_id'])
+        if identities_blocked(item['professional_id'],user):
             raise HTTPException(403,detail={"error":"professional_not_approved"})
         cur.execute("""INSERT INTO verifyd_therapy_members(program_id,client_id,status)
             VALUES (%s,%s,'active') ON CONFLICT(program_id,client_id)
@@ -424,7 +489,6 @@ def remove_member(program_id:str,client_id:str,authorization:Optional[str]=Heade
 @router.post('/programs/{program_id}/tasks')
 def create_task(program_id:str,payload:PracticeTaskCreate,authorization:Optional[str]=Header(default=None)):
     user=_identity(authorization)
-    _professional(user)
     _schema()
     if len(set(payload.recipient_ids))!=len(payload.recipient_ids):
         raise HTTPException(422,detail={"error":"duplicate_recipients"})
@@ -436,6 +500,8 @@ def create_task(program_id:str,payload:PracticeTaskCreate,authorization:Optional
     with get_db() as conn:
         cur=conn.cursor()
         _owner(cur,program_id,user)
+        if any(identities_blocked(user,recipient) for recipient in payload.recipient_ids):
+            raise HTTPException(403,detail={"error":"recipient_blocked"})
         cur.execute("""SELECT client_id FROM verifyd_therapy_members WHERE program_id=%s
             AND client_id=ANY(%s) AND status='active'""",(program_id,payload.recipient_ids))
         active={r['client_id'] for r in cur.fetchall()}
@@ -548,17 +614,32 @@ def submissions(program_id:str,task_id:str,authorization:Optional[str]=Header(de
             WHERE s.task_id=%s AND s.status IN ('submitted','returned')
             ORDER BY s.submitted_at DESC LIMIT 300""",(task_id,))
         rows=[_row(r) for r in cur.fetchall()]
-    return {"submissions":rows}
+    return {"submissions":[r for r in rows if not identities_blocked(user,r["client_id"])]}
 
 
 @router.post('/programs/{program_id}/tasks/{task_id}/responses/{client_id}/review')
 def review(program_id:str,task_id:str,client_id:str,payload:PracticeReview,
            authorization:Optional[str]=Header(default=None)):
     user=_identity(authorization)
+    _professional(user)
+    return _return_feedback(program_id,task_id,client_id,payload,user,False)
+
+
+@router.post('/programs/{program_id}/tasks/{task_id}/responses/{client_id}/feedback')
+def educational_feedback(program_id:str,task_id:str,client_id:str,payload:PracticeReview,
+                         authorization:Optional[str]=Header(default=None)):
+    return _return_feedback(program_id,task_id,client_id,payload,_identity(authorization),True)
+
+
+def _return_feedback(program_id,task_id,client_id,payload,user,educational):
     _schema()
     with get_db() as conn:
         cur=conn.cursor()
-        _owner(cur,program_id,user)
+        group = _owner(cur,program_id,user)
+        if (group['organizer_role'] is not None) != educational:
+            raise HTTPException(403,detail={"error":"group_type_mismatch"})
+        if identities_blocked(user,client_id):
+            raise HTTPException(403,detail={"error":"recipient_blocked"})
         cur.execute("""UPDATE verifyd_therapy_responses SET status='returned',feedback=%s,
             reviewed_at=NOW(),updated_at=NOW()
             WHERE task_id=%s AND client_id=%s AND status='submitted'

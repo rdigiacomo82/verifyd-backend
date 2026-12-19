@@ -60,6 +60,8 @@ class TherapyPostgresIntegration(unittest.TestCase):
         with db() as conn:
             conn.cursor().execute('''CREATE TABLE IF NOT EXISTS verifyd_identities(
                 id TEXT PRIMARY KEY,handle TEXT,status TEXT NOT NULL DEFAULT 'active')''')
+        with db() as conn:
+            conn.cursor().execute('ALTER TABLE verifyd_identities ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE')
         ids=['edu-'+uuid.uuid4().hex for _ in range(4)]
         cls.pro,cls.client,cls.other,cls.stranger=ids
         with db() as conn:
@@ -97,6 +99,33 @@ class TherapyPostgresIntegration(unittest.TestCase):
             cls.env_patch.stop();cls.import_patch.stop();sys.modules.pop(cls.import_name,None)
 
     def bearer(self,user): return 'Bearer '+user
+
+    def test_educational_groups_do_not_grant_professional_access(self):
+        m=self.module
+        owner=self.bearer(self.stranger)
+        payload=m.EducationalProgram(title='Reading group', organizer_role='Caregiver',
+            adult_attestation=True,disclaimer_accepted=True,terms_version='education-v1')
+        with db() as conn:
+            conn.cursor().execute('UPDATE verifyd_identities SET email_verified=FALSE WHERE id=%s',(self.stranger,))
+        with self.assertRaises(HTTPException) as denied:
+            m.create_educational_group(payload,owner)
+        self.assertEqual(denied.exception.status_code,403)
+        with db() as conn:
+            conn.cursor().execute('UPDATE verifyd_identities SET email_verified=TRUE WHERE id=%s',(self.stranger,))
+        group=m.create_educational_group(payload,owner)['program_id']
+        self.assertFalse(m.health(owner)['professional_can_manage'])
+        self.assertEqual(m.programs(owner)['programs'],[])
+        self.assertEqual(m.programs(owner,True)['programs'][0]['my_role'],'organizer')
+        with self.assertRaises(HTTPException):
+            m.create_program(m.ProgramCreate(title='Professional group'),owner)
+        with self.assertRaises(HTTPException):
+            m.members(group,self.bearer(self.pro))
+        with self.assertRaises(HTTPException):
+            m.invite(group,m.InviteClients(client_ids=[self.pro]),owner)
+        with db() as conn:
+            conn.cursor().execute('UPDATE verifyd_therapy_educational_groups SET suspended=TRUE WHERE program_id=%s',(group,))
+        with self.assertRaises(HTTPException):
+            m.members(group,owner)
 
     def test_full_invitation_selection_submission_and_review(self):
         m=self.module
