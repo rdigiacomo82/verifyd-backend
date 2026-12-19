@@ -1,5 +1,8 @@
 """Staging-only bootstrap. Never accepts production uploads."""
 import os
+import base64
+import re
+import subprocess
 from pathlib import Path
 import tempfile
 import threading
@@ -7,6 +10,26 @@ import uvicorn
 
 from upload_scanner.start import refresh, refresh_loop
 from upload_scanner.staging_runtime import BENIGN, EICAR, synthetic_scan
+
+def ephemeral_tls(hostname):
+    # Staging fixture service only. The synthetic gateway explicitly pins
+    # a fresh self-signed leaf; restart or expiry requires re-pinning.
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", hostname):
+        raise SystemExit("Invalid synthetic TLS hostname.")
+    folder = Path(tempfile.mkdtemp(prefix="verifyd-staging-tls-"))
+    cert, key = folder / "cert.pem", folder / "key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-sha256", "-days", "2", "-subj", "/CN=" + hostname,
+                    "-addext", "subjectAltName=DNS:" + hostname,
+                    "-addext", "basicConstraints=critical,CA:FALSE",
+                    "-addext", "extendedKeyUsage=serverAuth",
+                    "-keyout", str(key), "-out", str(cert)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   timeout=30, check=True)
+    key.chmod(0o600)
+    # Only the public leaf is emitted so the isolated test peer can pin it.
+    print("VERIFYD_STAGING_PUBLIC_CERT_BASE64=" + base64.b64encode(cert.read_bytes()).decode("ascii"), flush=True)
+    return str(cert), str(key)
 
 def main():
     token = os.getenv("UPLOAD_SCANNER_TOKEN", "")
@@ -26,6 +49,9 @@ def main():
     # container can instead terminate TLS using private, mounted PEM files.
     cert = os.getenv("UPLOAD_SCANNER_TLS_CERT_FILE", "").strip()
     key = os.getenv("UPLOAD_SCANNER_TLS_KEY_FILE", "").strip()
+    hostname = os.getenv("UPLOAD_STAGING_TLS_HOSTNAME", "").strip()
+    if hostname and not cert and not key:
+        cert, key = ephemeral_tls(hostname)
     if bool(cert) != bool(key):
         raise SystemExit("Incomplete scanner TLS configuration.")
     threading.Thread(target=refresh_loop, daemon=True).start()
