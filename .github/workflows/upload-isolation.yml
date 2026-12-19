@@ -16,6 +16,7 @@ on:
       - 'tests/test_upload_isolation.py'
       - 'tests/test_upload_scanner.py'
       - 'tests/test_scanner_deployment_sandbox.py'
+      - 'tests/test_scanner_staging_gateway.py'
       - '.github/workflows/upload-isolation.yml'
   workflow_dispatch:
 permissions:
@@ -38,6 +39,7 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_upload_scan_gate.py' -v
       - run: python -m upload_scanner.ci_tls_gate
       - run: python -m unittest discover -s tests -p 'test_scanner_deployment_sandbox.py' -v
+      - run: python -m unittest discover -s tests -p 'test_scanner_staging_gateway.py' -v
 
   scanner-engine-smoke:
     # This runner is disposable and receives no production secrets or files.
