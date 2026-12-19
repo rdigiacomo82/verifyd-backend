@@ -1400,7 +1400,7 @@ def create_api_key(
              logo_url, brand_color, widget_domains, now)
         )
         row = cur.fetchone()
-    log.info("API key created for %s: %s...", owner_email, key[:20])
+    log.info("Enterprise API key created")
     return dict(row)
 
 
@@ -1440,7 +1440,7 @@ def revoke_api_key(api_key: str) -> None:
             "UPDATE api_keys SET active = 0 WHERE api_key = %s",
             (api_key,)
         )
-    log.info("API key revoked: %s...", api_key[:20])
+    log.info("Enterprise API key revoked")
 
 
 def list_api_keys(owner_email: Optional[str] = None) -> list:
