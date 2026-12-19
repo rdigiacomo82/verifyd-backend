@@ -6,6 +6,9 @@ on:
       - 'tests/test_circle_google_iap_contract.py'
       - '.github/workflows/circle-google-iap.yml'
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   google-iap:
     runs-on: ubuntu-latest
