@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from threading import Lock
 from typing import Literal, Optional
 
+from upload_scan_gate import require_bytes_scan
 from fastapi import (
     APIRouter,
     File,
@@ -274,6 +275,7 @@ async def upload_profile_media(
             },
         )
 
+    await require_bytes_scan("PROFILE_MEDIA", raw)
     normalized, width, height = _normalize_image(raw)
     _ensure_schema()
     now = _now_iso()
@@ -397,3 +399,4 @@ def delete_profile_media(
         "identity_id": identity["id"],
         "fallback": "display_emoji",
     }
+
