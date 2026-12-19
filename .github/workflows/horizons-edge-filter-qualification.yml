@@ -1,0 +1,26 @@
+name: Horizons exact diagnostic removal qualification
+on:
+  pull_request:
+    paths:
+      - 'security-review/horizons-edge-diagnostic-filter/**'
+      - '.github/workflows/horizons-edge-filter-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-worker-runtime:
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned Workers simulator in runner temporary directory
+        run: npm install --prefix "$RUNNER_TEMP/edge-filter-deps" --no-save miniflare@5.20261210.1
+      - name: Exercise exact removal and unchanged bypass responses
+        env:
+          EDGE_TEST_DEPS: ${{ runner.temp }}/edge-filter-deps
+        run: node security-review/horizons-edge-diagnostic-filter/verify-filter.mjs
