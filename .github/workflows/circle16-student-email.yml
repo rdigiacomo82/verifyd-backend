@@ -17,6 +17,9 @@ on:
       - 'main.py'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   supervised-email-isolation:
     runs-on: ubuntu-latest
