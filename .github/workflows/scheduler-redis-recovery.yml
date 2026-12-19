@@ -30,7 +30,7 @@ jobs:
       DATABASE_URL: postgresql://recovery_ci:disposable_ci_only@127.0.0.1:5432/verifyd_recovery_ci
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install 'redis>=5.2,<7' psycopg2-binary
