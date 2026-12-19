@@ -17,6 +17,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from database import get_db
+from linear_input_validation import contains_legacy_private_email
 from trust_voice_classrooms import _identity, _approved_teacher, _schema as classroom_schema
 
 router = APIRouter(prefix="/trust-voice/classroom/library", tags=["Circle Educator Library"])
@@ -31,7 +32,7 @@ _CATEGORIES = (
 )
 _SKILL_LIMIT = 8
 _PRIVATE_PATTERN = re.compile(
-    r"(?i)(?:[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?:\+?1[-. ]?)?\(?\d{3}\)?[-. ]?\d{3}[-. ]?\d{4}\b|"
+    r"(?i)(?:(?:\+?1[-. ]?)?\(?\d{3}\)?[-. ]?\d{3}[-. ]?\d{4}\b|"
     r"\b(?:ssn|student id|patient id|date of birth|home address)\s*[:#])"
 )
 
@@ -189,7 +190,7 @@ def submit(payload: ShareLesson, authorization: Optional[str] = Header(default=N
     if not payload.share_with_community or not payload.confirm_rights_and_privacy:
         raise HTTPException(422, detail={"error": "explicit_sharing_consent_required"})
     text = payload.title.strip() + "\n" + payload.instructions.strip()
-    if _PRIVATE_PATTERN.search(text):
+    if contains_legacy_private_email(text) or _PRIVATE_PATTERN.search(text):
         raise HTTPException(422, detail={"error": "possible_personal_information_in_lesson"})
     cleaned_skills = []
     for value in payload.skills:
