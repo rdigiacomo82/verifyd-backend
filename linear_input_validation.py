@@ -1,5 +1,6 @@
 """Linear-time compatibility checks for legacy email and Web Push inputs."""
 import base64
+import re
 
 _BASE64URL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
@@ -26,3 +27,23 @@ def decode_fixed_base64url(value: str, size: int) -> bytes:
     if len(raw) != size:
         raise ValueError()
     return raw
+
+# Search for the old privacy heuristic without restarting a greedy search
+# at every character of a long non-email token. Each domain run follows one
+# @ and stops before the next, so the total work is linear.
+_PRIVATE_EMAIL_LOCAL_CHAR = re.compile(r"[\w.+-]")
+_PRIVATE_EMAIL_DOMAIN = re.compile(r"[\w.-]+")
+_PRIVATE_EMAIL_SUFFIX = re.compile(r"\.[a-z]{2}", re.IGNORECASE)
+
+
+def contains_legacy_private_email(value: str) -> bool:
+    """Preserve the old unanchored email privacy heuristic (not RFC validation)."""
+    for match in re.finditer("@", value):
+        at = match.start()
+        if at == 0 or not _PRIVATE_EMAIL_LOCAL_CHAR.fullmatch(value[at - 1]):
+            continue
+        start = at + 1
+        domain = _PRIVATE_EMAIL_DOMAIN.match(value, start)
+        if domain and _PRIVATE_EMAIL_SUFFIX.search(value, start + 1, domain.end()):
+            return True
+    return False
