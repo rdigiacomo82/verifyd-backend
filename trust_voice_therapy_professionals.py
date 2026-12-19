@@ -173,6 +173,89 @@ class Decision(BaseModel):
     reason: str = Field(default='', max_length=500)
 
 
+class NpiCheck(BaseModel):
+    npi: str = Field(min_length=10, max_length=10)
+    display_name: str = Field(min_length=2, max_length=100)
+
+    class Config:
+        extra = 'forbid'
+
+
+_npi_lock = threading.Lock()
+_npi_window = []
+
+
+def _npi_limit(user):
+    # Per worker. No NPI, submitted name or registry data in the throttle.
+    import time
+    now = time.monotonic()
+    with _npi_lock:
+        _npi_window[:] = [(t, u) for t, u in _npi_window if now - t < 3600]
+        if len(_npi_window) >= 100 or sum(u == user for _, u in _npi_window) >= 15:
+            raise HTTPException(429, detail={'error': 'registry_limit'})
+        _npi_window.append((now, user))
+
+
+def _npi_result(data, number, name):
+    import unicodedata
+
+    def norm(value):
+        return ' '.join(unicodedata.normalize('NFC', value).casefold().split())
+
+    if not isinstance(data, dict) or 'Errors' in data or 'errors' in data:
+        return 'unavailable'
+    rows = data.get('results', [])
+    if data.get('result_count') == 0 and rows == []:
+        return 'not_found'
+    if data.get('result_count') != 1 or not isinstance(rows, list) or len(rows) != 1:
+        return 'unavailable'
+    record = rows[0]
+    if not isinstance(record, dict) or str(record.get('number')) != number:
+        return 'unavailable'
+    if record.get('enumeration_type') == 'NPI-2':
+        return 'organization'
+    basic = record.get('basic')
+    if record.get('enumeration_type') != 'NPI-1' or not isinstance(basic, dict):
+        return 'unavailable'
+    if basic.get('status') != 'A':
+        return 'inactive' if basic.get('status') == 'D' else 'unavailable'
+    first, middle, last = (basic.get(k) or '' for k in ('first_name','middle_name','last_name'))
+    if not all(isinstance(v, str) for v in (first, middle, last)) or not norm(first) or not norm(last):
+        return 'unavailable'
+    if norm(name) in (norm(first+' '+last), norm(first+' '+middle+' '+last)):
+        return 'match'
+    return 'different'
+
+
+@router.post('/check-npi')
+def check_npi(payload: NpiCheck, authorization: Optional[str] = Header(default=None)):
+    """Advisory public-directory comparison only. Never changes access or stores a result."""
+    import httpx
+    from fastapi.responses import JSONResponse
+
+    user = _auth(authorization)
+    if not re.fullmatch('[0-9]{10}', payload.npi) or len(payload.display_name.strip()) < 2:
+        raise HTTPException(422, detail={'error':'invalid_registry_input'})
+    _npi_limit(user)
+    status = 'unavailable'
+    try:
+        with httpx.stream('GET', 'https://npiregistry.cms.hhs.gov/api/',
+                          params={'version':'2.1', 'number':payload.npi},
+                          follow_redirects=False, timeout=5.0) as response:
+            if response.status_code == 200:
+                import json
+                buf = bytearray()
+                for chunk in response.iter_bytes():
+                    if len(buf) + len(chunk) > 524288:
+                        break
+                    buf.extend(chunk)
+                else:
+                    status = _npi_result(json.loads(buf), payload.npi, payload.display_name)
+    except (httpx.HTTPError, ValueError, RecursionError):
+        pass
+    return JSONResponse({'status':status}, headers={'Cache-Control':'no-store'})
+
+
 @router.get('/me')
 def my_application(authorization: Optional[str] = Header(default=None)):
     user = _auth(authorization)
