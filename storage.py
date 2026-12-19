@@ -104,7 +104,7 @@ def upload_video(job_id: str, file_path: str, filename: str) -> str:
         key,
         ExtraArgs={"ContentType": _content_type_for_path(filename, "application/octet-stream")},
     )
-    log.info("storage: uploaded %s → r2://%s/%s", filename, bucket, key)
+    log.info("storage: raw upload stored")
     return key
 
 # ── Download raw video/file upload ────────────────────────────
@@ -112,7 +112,7 @@ def download_video(key: str, dest_path: str) -> None:
     """Download a staged upload from R2 to dest_path."""
     client, bucket = docs_storage_key_target(key)
     client.download_file(bucket, key, dest_path)
-    log.info("storage: downloaded r2://%s/%s → %s", bucket, key, dest_path)
+    log.info("storage: raw upload retrieved")
 
 # ── Delete raw video/file upload ──────────────────────────────
 def delete_video(key: str) -> None:
@@ -120,9 +120,9 @@ def delete_video(key: str) -> None:
     try:
         client, bucket = docs_storage_key_target(key)
         client.delete_object(Bucket=bucket, Key=key)
-        log.info("storage: deleted r2://%s/%s", bucket, key)
+        log.info("storage: raw upload deleted")
     except Exception as e:
-        log.warning("storage: delete failed for %s: %s", key, e)
+        log.warning("storage: raw upload cleanup failed")
 
 # ── Upload certified video ────────────────────────────────────
 # Plan-based retention in days
@@ -149,7 +149,7 @@ def upload_certified(job_id: str, cert_path: str, plan: str = "free") -> str:
             "Metadata": {"plan": plan, "job_id": job_id},
         },
     )
-    log.info("storage: uploaded certified video → r2://%s/%s (plan=%s)", bucket, key, plan)
+    log.info("storage: certified video stored")
     return key
 
 # ── Generate presigned download URL ──────────────────────────
@@ -211,7 +211,7 @@ def upload_certified_photo(job_id: str, cert_path: str,
             "Metadata": {"plan": plan, "job_id": job_id, "type": "photo"},
         },
     )
-    log.info("storage: uploaded certified photo → r2://%s/%s (plan=%s)", bucket, key, plan)
+    log.info("storage: certified photo stored")
     return key
 
 
@@ -229,7 +229,7 @@ def upload_certified_document(job_id: str, cert_path: str, plan: str = "free") -
             "Metadata": {"plan": plan, "job_id": job_id, "type": "document"},
         },
     )
-    log.info("storage: uploaded certified document → r2://%s/%s (plan=%s)", bucket, key, plan)
+    log.info("storage: certified document stored")
     return key
 
 
@@ -303,7 +303,7 @@ def upload_certified_audio(job_id: str, cert_path: str, plan: str = "free", ext:
             "Metadata": {"plan": plan, "job_id": job_id, "type": "audio", "ext": ext.lstrip(".")},
         },
     )
-    log.info("storage: uploaded certified audio → r2://%s/%s (plan=%s)", bucket, key, plan)
+    log.info("storage: certified audio stored")
     return key
 
 def certified_audio_exists(job_id: str) -> bool:
@@ -367,7 +367,7 @@ def upload_certified_file_package(job_id: str, package_path: str, plan: str = "f
             },
         },
     )
-    log.info("storage: uploaded certified file package → r2://%s/%s (plan=%s)", bucket, key, plan)
+    log.info("storage: certified file package stored")
     return key
 
 
@@ -430,7 +430,7 @@ def upload_trust_desk_package(job_id: str, package_path: str, plan: str = "free"
             "Metadata": {"plan": plan, "job_id": job_id, "type": "trust_desk_package"},
         },
     )
-    log.info("storage: uploaded Trust Desk package → r2://%s/%s (plan=%s)", bucket, key, plan)
+    log.info("storage: Trust Desk package stored")
     return key
 
 def trust_desk_package_exists(job_id: str) -> bool:
@@ -536,7 +536,7 @@ def get_lens_installer_info() -> dict:
             "last_modified": modified.isoformat() if hasattr(modified, "isoformat") else str(modified or ""),
         }
     except Exception as exc:
-        log.info("storage: Lens installer not available: %s", exc)
+        log.info("storage: Lens installer not available")
         return {
             "available": False,
             "filename": LENS_INSTALLER_FILENAME,
