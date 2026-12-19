@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 const require = createRequire(resolve(process.env.EDGE_TEST_DEPS || ".", "package.json"));
-const { Miniflare } = await import(pathToFileURL(require.resolve("miniflare")).href);
+const { Miniflare, convertV4MiniflareOptions } = await import(pathToFileURL(require.resolve("miniflare")).href);
 const read = name => readFileSync(new URL(name, import.meta.url), "utf8");
 const bodies = JSON.parse(read("./diagnostics.json"));
 const shell = read("./fixture-index.html").replace(
@@ -64,7 +64,7 @@ export default { async fetch(request, env, ctx) {
   return filterResponse(request,response,ctx);
 } };
 `;
-const mf = new Miniflare({ modules:true, script:driver, compatibilityDate:"2026-12-18" });
+const mf = new Miniflare(await convertV4MiniflareOptions({ modules:true, script:driver, compatibilityDate:"2026-12-18" }));
 let pass = 0;
 async function run(name, options={}) {
   const key = options.key || "normal";
