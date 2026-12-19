@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3'
@@ -43,7 +43,7 @@ jobs:
       SAFETY_TEST_POSTGRES_DSN: postgresql://safety_test:disposable-only@127.0.0.1:5432/safety_test
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'psycopg2-binary>=2.9.0' 'livekit-api==1.2.1'
@@ -54,7 +54,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install 'fastapi==0.165.1' 'pydantic>=2,<3' 'livekit-api==1.2.1' 'livekit>=1,<2'

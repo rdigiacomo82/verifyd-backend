@@ -22,7 +22,7 @@ jobs:
       SCHOOL_CALL_TEST_DATABASE: postgresql://postgres:disposable@127.0.0.1:5432/safety_isolated
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install 'fastapi>=0.115,<1' 'pydantic>=2,<3' psycopg2-binary 'httpx[http2]>=0.27,<1' python-multipart python-docx pypdf reportlab

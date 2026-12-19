@@ -38,7 +38,7 @@ jobs:
       TEST_PG_DSN: postgresql://circle:circle@127.0.0.1:5432/circletest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
       - name: Install minimal test dependencies

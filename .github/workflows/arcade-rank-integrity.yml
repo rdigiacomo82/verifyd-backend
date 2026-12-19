@@ -39,7 +39,7 @@ jobs:
       TEST_PG_DSN: postgresql://verifydtest:localtestonly@localhost:5432/verifydtest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
       - name: Install isolated test dependencies
