@@ -14,7 +14,8 @@ import re
 import secrets
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from fastapi.responses import JSONResponse
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Header, HTTPException
@@ -138,6 +139,12 @@ def _schema():
                 terms_accepted_at TIMESTAMPTZ NOT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_classroom_checks (
+                identity_id TEXT PRIMARY KEY REFERENCES verifyd_circle_teacher_profiles(identity_id) ON DELETE CASCADE,
+                request_id TEXT UNIQUE NOT NULL,state TEXT NOT NULL,code_hash TEXT,
+                reviewer TEXT REFERENCES verifyd_identities(id) ON DELETE SET NULL,
+                source TEXT,checked_at TIMESTAMPTZ,expires_at TIMESTAMPTZ NOT NULL
+            )""")
         _READY = True
 
 
@@ -181,6 +188,120 @@ def _display(row):
     return result
 
 
+# Advisory only. These records never authorize enrollment or change grade bands.
+# Legacy Classroom identity schemas can lack email_verified. Require a
+# literal boolean true, and keep existing class access independent of reviews.
+def _reviewers():
+    return set(os.getenv("VERIFYD_CLASSROOM_CREDENTIAL_REVIEWER_IDS", "").replace(",", " ").split())
+
+
+def _reviewer(cur, user):
+    if user not in _reviewers():
+        return False
+    cur.execute("SELECT (to_jsonb(i)->'email_verified' = 'true'::jsonb) AS email_verified FROM verifyd_identities i WHERE id=%s AND status='active'", (user,))
+    return bool((cur.fetchone() or {}).get("email_verified"))
+
+
+class ReviewRequest(BaseModel):
+    consent: bool
+    class Config:
+        extra = "forbid"
+
+
+class TeacherDecision(BaseModel):
+    request_id: str = Field(min_length=32, max_length=32)
+    action: Literal["confirm", "decline", "revoke"]
+    code: str = Field(default="", max_length=20)
+    source: Literal["issuing_authority", "official_registry", ""] = ""
+    identity_checked: bool = False
+    current_role_checked: bool = False
+    valid_through: Optional[date] = None
+    class Config:
+        extra = "forbid"
+
+
+@router.post("/teachers/credential")
+def request_review(payload: ReviewRequest, authorization: Optional[str] = Header(default=None)):
+    user = _identity(authorization)
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT p.status,(to_jsonb(i)->'email_verified' = 'true'::jsonb) AS email_verified FROM verifyd_circle_teacher_profiles p
+            JOIN verifyd_identities i ON i.id=p.identity_id WHERE p.identity_id=%s FOR UPDATE OF p""", (user,))
+        row = cur.fetchone()
+        if not payload.consent:
+            cur.execute("""UPDATE verifyd_classroom_checks SET state='withdrawn',code_hash=NULL,
+                expires_at=NOW() WHERE identity_id=%s AND state IN ('pending','confirmed')""", (user,))
+            return JSONResponse({"status":"withdrawn"}, headers={"Cache-Control":"no-store"})
+        if not row or row["status"] != "active" or not row["email_verified"]:
+            raise HTTPException(403,detail={"error":"verified_educator_required"})
+        if not (_reviewers() - {user}):
+            raise HTTPException(403,detail={"error":"no_independent_reviewer"})
+        code = secrets.token_hex(8)
+        cur.execute("""INSERT INTO verifyd_classroom_checks AS v
+            (identity_id,request_id,state,code_hash,expires_at)
+            VALUES (%s,%s,'pending',%s,NOW()+INTERVAL '7 days')
+            ON CONFLICT (identity_id) DO UPDATE SET request_id=EXCLUDED.request_id,
+            state='pending',code_hash=EXCLUDED.code_hash,expires_at=EXCLUDED.expires_at,
+            reviewer=NULL,source=NULL,checked_at=NULL
+            WHERE v.state!='confirmed' OR v.expires_at<=NOW() RETURNING request_id""",
+            (user,uuid.uuid4().hex,hashlib.sha256(code.encode()).hexdigest()))
+        if not cur.fetchone():
+            raise HTTPException(409,detail={"error":"refresh_review"})
+    return JSONResponse({"status":"pending","code":code},headers={"Cache-Control":"no-store"})
+
+
+@router.get("/teachers/reviews")
+def list_checks(authorization: Optional[str] = Header(default=None)):
+    user = _identity(authorization)
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        if not _reviewer(cur,user):
+            raise HTTPException(403,detail={"error":"reviewer_required"})
+        cur.execute("""SELECT v.request_id,v.state,i.handle,p.teaching_role,v.expires_at
+            FROM verifyd_classroom_checks v JOIN verifyd_identities i ON i.id=v.identity_id
+            JOIN verifyd_circle_teacher_profiles p ON p.identity_id=v.identity_id
+            WHERE v.identity_id<>%s AND v.state IN ('pending','confirmed') AND v.expires_at>NOW()
+            AND p.status='active' AND i.status='active' AND (to_jsonb(i)->'email_verified' = 'true'::jsonb)
+            ORDER BY v.state DESC,v.expires_at LIMIT 200""",(user,))
+        items=[dict(r,expires_at=r["expires_at"].isoformat()) for r in cur.fetchall()]
+    return JSONResponse({"items":items},headers={"Cache-Control":"no-store"})
+
+
+@router.post("/teachers/reviews")
+def decide_check(payload: TeacherDecision, authorization: Optional[str] = Header(default=None)):
+    user = _identity(authorization)
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        if not _reviewer(cur,user):
+            raise HTTPException(403,detail={"error":"reviewer_required"})
+        cur.execute("""SELECT v.identity_id,v.state,v.code_hash FROM verifyd_classroom_checks v
+            JOIN verifyd_identities i ON i.id=v.identity_id
+            JOIN verifyd_circle_teacher_profiles p ON p.identity_id=v.identity_id
+            WHERE v.request_id=%s AND v.expires_at>NOW() AND i.status='active' AND (to_jsonb(i)->'email_verified' = 'true'::jsonb)
+            AND p.status='active' FOR UPDATE OF v""",(payload.request_id,))
+        row = cur.fetchone()
+        if not row or row["identity_id"]==user or row["state"]!=("confirmed" if payload.action=="revoke" else "pending"):
+            raise HTTPException(409,detail={"error":"refresh_review"})
+        now = datetime.now(timezone.utc)
+        expiry = now
+        if payload.action=="confirm":
+            digest = hashlib.sha256(payload.code.strip().lower().encode()).hexdigest()
+            if not (payload.source and payload.identity_checked and payload.current_role_checked
+                    and payload.valid_through and payload.valid_through >= now.date()
+                    and secrets.compare_digest(digest,row["code_hash"] or "")):
+                raise HTTPException(422,detail={"error":"check_evidence"})
+            expiry = datetime.combine(min(payload.valid_through, now.date()+timedelta(days=89)),
+                                      datetime.max.time(),tzinfo=timezone.utc)
+        state={"confirm":"confirmed","decline":"declined","revoke":"revoked"}[payload.action]
+        cur.execute("""UPDATE verifyd_classroom_checks SET state=%s,code_hash=NULL,reviewer=%s,
+            source=%s,checked_at=NOW(),expires_at=%s WHERE request_id=%s""",
+            (state,user,payload.source or None,expiry,payload.request_id))
+    return {"status":state}
+
+
 class TeacherRegistration(BaseModel):
     display_name: str = Field(min_length=2, max_length=100)
     organization: str = Field(default="", max_length=120)
@@ -197,14 +318,25 @@ def my_teacher_profile(authorization: Optional[str] = Header(default=None)):
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT display_name,organization,teaching_role,subjects,credentials,status
+        cur.execute("""SELECT display_name,organization,teaching_role,subjects,status
             FROM verifyd_circle_teacher_profiles WHERE identity_id=%s""", (identity_id,))
         profile = cur.fetchone()
+        reviewer = _reviewer(cur,identity_id)
+        cur.execute("""SELECT v.state,v.expires_at,(to_jsonb(i)->'email_verified' = 'true'::jsonb) AS email_verified FROM verifyd_classroom_checks v
+            JOIN verifyd_identities i ON i.id=v.identity_id WHERE v.identity_id=%s""",(identity_id,))
+        check=cur.fetchone()
+        status=check["state"] if check else "none"
+        if status in ("confirmed","pending") and (not check["email_verified"] or not profile
+                or profile["status"]!="active" or check["expires_at"]<=datetime.now(timezone.utc)):
+            status="expired"
     allowed = _operator_teacher(identity_id) or bool(profile and profile["status"] == "active")
     return {"can_create_classes": allowed,
             "status": "operator_approved" if _operator_teacher(identity_id) else (
                 "self_registered" if allowed else "suspended" if profile else "not_registered"),
-            "independently_verified": False,
+            "independently_verified": status=="confirmed",
+            "credential_status":status,"can_review":reviewer,
+            "review_available":bool(_reviewers()-{identity_id}),
+            "valid_until":check["expires_at"].isoformat() if status=="confirmed" else None,
             "registration_available": os.getenv("VERIFYD_CIRCLE_CLASSROOM_SELF_REGISTER_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on"),
             "profile": dict(profile) if profile else None}
 
@@ -214,6 +346,9 @@ def register_teacher(payload: TeacherRegistration, authorization: Optional[str] 
     identity_id = _identity(authorization)
     if os.getenv("VERIFYD_CIRCLE_CLASSROOM_SELF_REGISTER_ENABLED", "0").strip().lower() not in ("1", "true", "yes", "on"):
         raise HTTPException(403, detail={"error": "teacher_self_registration_disabled"})
+    # Accept legacy credential text for wire compatibility, never persist or return it.
+    if len(payload.display_name.strip()) < 2:
+        raise HTTPException(422,detail={"error":"minimal_profile_required"})
     if not payload.adult_attestation or not payload.accept_terms:
         raise HTTPException(422, detail={"error": "adult_attestation_and_terms_required"})
     _schema()
@@ -232,7 +367,9 @@ def register_teacher(payload: TeacherRegistration, authorization: Optional[str] 
                 credentials=EXCLUDED.credentials,updated_at=NOW()
             WHERE verifyd_circle_teacher_profiles.status='active'""",
             (identity_id,payload.display_name.strip(),payload.organization.strip(),
-             payload.teaching_role,payload.subjects.strip(),payload.credentials.strip()))
+             payload.teaching_role,payload.subjects.strip(),""))
+        cur.execute("""UPDATE verifyd_classroom_checks SET state='withdrawn',code_hash=NULL,expires_at=NOW()
+            WHERE identity_id=%s AND state IN ('pending','confirmed')""",(identity_id,))
     return {"status": "self_registered", "can_create_classes": True,
             "independently_verified": False,
             "note": "Credentials are self-reported. Restricted adult-only text classroom pilot."}
@@ -368,6 +505,11 @@ def my_classes(authorization: Optional[str] = Header(default=None)):
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT c.class_id,c.title,c.subject,c.grade_band,c.created_at,
+            EXISTS(SELECT 1 FROM verifyd_classroom_checks v
+                JOIN verifyd_circle_teacher_profiles p ON p.identity_id=v.identity_id
+                JOIN verifyd_identities i ON i.id=v.identity_id
+                WHERE v.identity_id=c.teacher_id AND v.state='confirmed' AND v.expires_at>NOW()
+                AND p.status='active' AND i.status='active' AND (to_jsonb(i)->'email_verified' = 'true'::jsonb)) AS educator_checked,
             CASE WHEN c.teacher_id=%s THEN 'teacher' ELSE 'student' END AS my_role
             FROM verifyd_circle_classes c LEFT JOIN verifyd_circle_class_members m
             ON m.class_id=c.class_id AND m.student_id=%s
