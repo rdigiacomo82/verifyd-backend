@@ -71,11 +71,11 @@ jobs:
           persist-credentials: false
       - name: Build patched synthetic staging image
         run: docker build -f upload_scanner/Dockerfile.staging -t verifyd-scanner-staging-ci .
-      - name: Verify hosted service startup and synthetic HTTP contract
+      - name: Verify hosted service startup and verified HTTPS contract
         shell: bash
         run: |
           export UPLOAD_SCANNER_TOKEN="$(openssl rand -hex 32)"
-          docker run -d --name verifyd-staging-ci --cap-drop=ALL --security-opt no-new-privileges:true --memory=4g --cpus=2 --pids-limit=128 -e UPLOAD_SCANNER_TOKEN verifyd-scanner-staging-ci
+          docker run -d --name verifyd-staging-ci --cap-drop=ALL --security-opt no-new-privileges:true --memory=4g --cpus=2 --pids-limit=128 -e UPLOAD_SCANNER_TOKEN -e UPLOAD_STAGING_TLS_HOSTNAME=localhost verifyd-scanner-staging-ci
           docker exec verifyd-staging-ci python -m upload_scanner.staging_live_smoke
       - name: Remove disposable staging test container
         if: always()
