@@ -19,6 +19,7 @@ from typing import Literal, Optional
 
 import boto3
 from botocore.client import Config
+from upload_scan_gate import require_bytes_scan
 from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 
@@ -71,8 +72,10 @@ def storage():
     key = os.getenv("R2_CLASSROOM_ACCESS_KEY_ID", "").strip()
     secret = os.getenv("R2_CLASSROOM_SECRET_ACCESS_KEY", "").strip()
     bucket = os.getenv("R2_CLASSROOM_QUARANTINE_BUCKET", "").strip()
-    existing = os.getenv("R2_TRUST_VOICE_BUCKET", "").strip()
-    if not all((account, key, secret, bucket)) or bucket == existing:
+    existing = {os.getenv(name, "").strip() for name in (
+        "R2_TRUST_VOICE_BUCKET", "R2_DOCS_PRIVATE_BUCKET", "R2_BUCKET", "R2_LENS_BUCKET",
+    )} | {"verifyd-videos", "verifyd-docs-private", "verifyd-trust-voice-private"}
+    if not all((account, key, secret, bucket)) or bucket in existing:
         raise HTTPException(503, detail={"error": "isolated_quarantine_storage_not_configured"})
     client = boto3.client(
         "s3", endpoint_url=f"https://{account}.r2.cloudflarestorage.com",
@@ -185,6 +188,7 @@ async def upload(class_id: str, assignment_id: str,
         raise HTTPException(400, detail={"error": "empty_upload"})
     if len(body) > MAX_FILE_SIZE:
         raise HTTPException(413, detail={"error": "file_too_large"})
+    await require_bytes_scan("CLASSROOM_QUARANTINE", body)
     content_type = check_signature(name, body)
     client,bucket = storage()
     upload_id = str(secrets.token_hex(20))
@@ -248,3 +252,4 @@ def list_uploads(class_id: str, assignment_id: str,
         rows=[{**dict(x), "download_available":False, "created_at":x["created_at"].isoformat()}
               for x in cur.fetchall()]
     return {"files":rows, "download_available":False}
+

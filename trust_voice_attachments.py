@@ -31,6 +31,7 @@ from botocore.config import Config
 from datetime import datetime, timezone
 from typing import Optional
 
+from upload_scan_gate import require_path_scan
 from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
@@ -445,6 +446,8 @@ async def send_attachment(
                 },
             )
 
+        await require_path_scan("CIRCLE_ATTACHMENT", temp_path)
+
         try:
             validated_content = validate_attachment_content(
                 temp_path,
@@ -769,3 +772,4 @@ def download_attachment(
             "X-Content-Type-Options": "nosniff",
         },
     )
+

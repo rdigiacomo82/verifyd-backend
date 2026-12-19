@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from upload_scan_gate import require_bytes_scan
 from fastapi import APIRouter, File, Header, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -185,6 +186,7 @@ async def upload_my_greeting_audio(
         raise HTTPException(status_code=400, detail={"error": "empty_audio"})
     if len(blob) > MAX_AUDIO_BYTES:
         raise HTTPException(status_code=413, detail={"error": "greeting_audio_too_large"})
+    await require_bytes_scan("VOICEMAIL_GREETING", blob)
     with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as temp:
         temp.write(blob)
         temp_path = temp.name
@@ -263,3 +265,4 @@ def _stream_audio(row):
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
         "Content-Disposition": 'inline; filename="VeriFYD_Greeting"',
     })
+

@@ -15,6 +15,7 @@ from html import escape
 from email.utils import parseaddr
 from typing import Literal, Optional
 
+from upload_scan_gate import require_bytes_scan
 from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -606,6 +607,7 @@ async def upload_file(file:UploadFile=File(...),authorization:Optional[str]=Head
     if ext not in ALLOWED_FILES or not name:fail('file_type_not_allowed','This file type is not supported.')
     payload=await file.read(MAX_FILE_BYTES+1)
     if not payload or len(payload)>MAX_FILE_BYTES:fail('file_size','Attach a file smaller than 8 MB.')
+    await require_bytes_scan("CIRCLE_EMAIL", payload)
     with tempfile.NamedTemporaryFile(suffix=ext) as tmp:
         tmp.write(payload);tmp.flush()
         try:metadata=validate_attachment_content(tmp.name,extension=ext,supplied_content_type=file.content_type or '')
@@ -785,3 +787,4 @@ async def _notify_recipient(identity_id,mail_id):
 # Independent signed Resend inbound webhook router; no main.py edits needed.
 from trust_voice_circle_email_inbound import router as inbound_router
 router.include_router(inbound_router)
+
