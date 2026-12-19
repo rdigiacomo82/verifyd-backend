@@ -5,6 +5,8 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -169,7 +171,7 @@ class ScanGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(kwargs["follow_redirects"])
                 self.assertTrue(kwargs["verify"].check_hostname)
                 return real_client(transport=httpx.MockTransport(handler), **kwargs)
-            with patch.object(gate.httpx, "AsyncClient", side_effect=factory):
+            with patch.object(httpx, "AsyncClient", side_effect=factory):
                 if expected:
                     self.assertTrue(await gate.require_bytes_scan(FLOW, PAYLOAD))
                 else:
@@ -178,6 +180,19 @@ class ScanGateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class PlacementTests(unittest.TestCase):
+    def test_disabled_gate_imports_without_httpx(self):
+        code = """import builtins, asyncio
+real_import=builtins.__import__
+def guarded(name,*a,**k):
+    if name == 'httpx': raise ImportError('transport intentionally unavailable')
+    return real_import(name,*a,**k)
+builtins.__import__=guarded
+import upload_scan_gate
+assert asyncio.run(upload_scan_gate.require_bytes_scan('PROFILE_MEDIA', b'test')) is False
+"""
+        result=subprocess.run([sys.executable, '-c', code], cwd=ROOT, env={**os.environ, 'VERIFYD_UPLOAD_SCAN_PROFILE_MEDIA':'0'}, capture_output=True, text=True)
+        self.assertEqual(result.returncode,0,result.stderr)
+
     def test_gate_is_before_parser_or_storage_and_after_authentication_where_available(self):
         # Structural contract: new gates sit inside each named route, before
         # the existing parser, durable write or enqueue, not after delivery.

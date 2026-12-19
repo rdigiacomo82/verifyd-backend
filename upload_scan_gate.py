@@ -15,7 +15,6 @@ import stat
 import threading
 from urllib.parse import urlsplit
 
-import httpx
 from fastapi import HTTPException
 
 MAX_BYTES = 32 * 1024 * 1024
@@ -69,6 +68,8 @@ def _config():
 
 
 async def _remote(payload: bytes):
+    # The disabled path must not require or import the optional transport.
+    import httpx
     url, token, context = _config()
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",
                "Accept": "application/json", "Accept-Encoding": "identity"}
