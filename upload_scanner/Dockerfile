@@ -1,6 +1,6 @@
 # Standalone service only. Never build this as the production API image.
 FROM python:3.12-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends clamav clamav-freshclam ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends clamav clamav-freshclam ca-certificates libseccomp2 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app /var/lib/clamav /var/log/clamav \
     && chown -R clamav:clamav /var/lib/clamav /var/log/clamav
@@ -12,3 +12,4 @@ USER clamav
 # Periodic refresh is independent of the API and runs with no app credentials.
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 CMD ["python", "-m", "upload_scanner.start"]
+
