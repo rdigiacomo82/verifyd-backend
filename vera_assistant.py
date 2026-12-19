@@ -212,7 +212,8 @@ def create_support_case(payload: SupportRequest, request: Request):
     if not payload.consent:
         raise HTTPException(400, detail="Consent is required to send this support request.")
     email = payload.email.strip().lower()
-    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+    from linear_input_validation import legacy_dotted_email
+    if not legacy_dotted_email(email):
         raise HTTPException(400, detail="Enter a valid reply email address.")
     if _looks_like_direct_identifier(payload.summary):
         raise HTTPException(400, detail="Please remove phone numbers, personal email addresses, or other identifying details. Do not send student information through VERA.")

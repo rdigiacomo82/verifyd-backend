@@ -1,0 +1,47 @@
+name: Consolidated security regression tests
+
+on:
+  pull_request:
+    paths:
+      - 'main.py'
+      - 'video.py'
+      - 'detector.py'
+      - 'photo_detection.py'
+      - 'photo_detector.py'
+      - 'worker.py'
+      - 'linear_input_validation.py'
+      - 'vera_assistant.py'
+      - 'trust_voice_circle_email.py'
+      - 'trust_voice_push.py'
+      - 'tests/test_*security*.py'
+      - 'tests/test_*validation*.py'
+      - 'tests/test_video_platform_routing.py'
+      - 'tests/test_secure_media_tempfiles.py'
+      - 'tests/test_analyze_link_public_errors.py'
+      - 'tests/test_circle_safety_v1.py'
+      - '.github/workflows/consolidated-security-regressions.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'fastapi==0.165.1' 'pydantic>=2,<3'
+      - name: Compile modified modules
+        run: python -m py_compile main.py video.py detector.py photo_detection.py photo_detector.py worker.py linear_input_validation.py vera_assistant.py trust_voice_circle_email.py trust_voice_push.py
+      - name: Run focused synthetic security and safety regressions
+        run: |
+          set -eu
+          for test in test_video_platform_routing.py test_secure_media_tempfiles.py test_widget_security_escaping.py test_analyze_link_public_errors.py test_linear_input_validation.py test_circle_safety_v1.py; do
+            python -m unittest discover -s tests -p "$test" -v
+          done
