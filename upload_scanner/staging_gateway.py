@@ -6,6 +6,7 @@ its only upstream is the independently provisioned private TLS scanner.
 """
 from __future__ import annotations
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -30,15 +31,22 @@ def configured():
     public_token = os.environ.get("UPLOAD_STAGING_GATEWAY_TOKEN", "")
     upstream_token = os.environ.get("UPLOAD_STAGING_PRIVATE_SCANNER_TOKEN", "")
     ca = os.environ.get("UPLOAD_STAGING_PRIVATE_SCANNER_CA_FILE", "").strip()
+    public_leaf = os.environ.get("UPLOAD_STAGING_PRIVATE_SCANNER_PUBLIC_CERT_BASE64", "").strip()
     url = urlsplit(origin)
     if (url.scheme != "https" or not url.hostname or url.username is not None
             or url.password is not None or url.path not in ("", "/") or url.query or url.fragment
-            or not ca or public_token == upstream_token
+            or bool(ca) == bool(public_leaf) or public_token == upstream_token
             or any(len(s) < 32 or not s.isascii() or any(c.isspace() for c in s)
                    for s in (public_token, upstream_token))):
         raise ValueError("Incomplete isolated staging configuration")
     _ = url.port
-    return origin.rstrip("/") + "/v1/scan", public_token, upstream_token, ssl.create_default_context(cafile=ca)
+    if public_leaf:
+        if len(public_leaf) > 8192:
+            raise ValueError("Invalid synthetic certificate")
+        context = ssl.create_default_context(cadata=base64.b64decode(public_leaf, validate=True).decode("ascii"))
+    else:
+        context = ssl.create_default_context(cafile=ca)
+    return origin.rstrip("/") + "/v1/scan", public_token, upstream_token, context
 
 def app_for(*, configuration=configured, transport=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
