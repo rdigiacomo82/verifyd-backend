@@ -1,0 +1,40 @@
+name: Upload isolation contracts
+on:
+  pull_request:
+    paths:
+      - 'main.py'
+      - 'upload_isolation.py'
+      - 'upload_scanner/**'
+      - 'tests/test_upload_isolation.py'
+      - 'tests/test_upload_scanner.py'
+      - '.github/workflows/upload-isolation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install "fastapi==0.165.1" "httpx==0.28.1"
+      - run: python -m py_compile main.py upload_isolation.py upload_scanner/*.py
+      - run: python -m unittest discover -s tests -p 'test_upload_isolation.py' -v
+      - run: python -m unittest discover -s tests -p 'test_upload_scanner.py' -v
+
+  scanner-engine-smoke:
+    # This runner is disposable and receives no production secrets or files.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated scanner container
+        run: docker build -f upload_scanner/Dockerfile -t verifyd-scanner-ci .
+      - name: Test the real scanner with synthetic inputs
+        run: python3 upload_scanner/ci_engine_smoke.py
+      - name: Remove isolated test container
+        if: always()
+        run: docker rm -f verifyd-scanner-ci || true
