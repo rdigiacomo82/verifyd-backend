@@ -88,6 +88,8 @@ if __name__ == "__main__":
             out.writestr("synthetic.test", eicar)
         check(archive.getvalue(), "blocked")
         print("PASS: actual engine detects test signature inside ZIP")
+        from upload_scanner.ci_tls_gate import real_engine_checks
+        real_engine_checks(TOKEN, b"VeriFYD synthetic ordinary practice material.", eicar, archive.getvalue())
         leftover = subprocess.check_output(["docker", "exec", NAME, "find",
             "/tmp", "-maxdepth", "1", "-name", "verifyd-scan-*"],
             text=True).strip()
