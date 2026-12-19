@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import ssl
+from pathlib import Path
 import time
 import urllib.error
 import urllib.request
@@ -15,9 +16,20 @@ def main():
     assert len(token) >= 32
     port = int(os.environ.get("PORT", "10000"))
     cert = os.environ.get("UPLOAD_SCANNER_TLS_CERT_FILE", "")
+    hostname = os.environ.get("UPLOAD_STAGING_TLS_HOSTNAME", "")
+    if hostname and not cert:
+        deadline = time.monotonic() + 420
+        while time.monotonic() < deadline:
+            candidates = list(Path("/tmp").glob("verifyd-staging-tls-*/cert.pem"))
+            if len(candidates) == 1 and "END CERTIFICATE" in candidates[0].read_text():
+                cert = str(candidates[0])
+                break
+            time.sleep(2)
+        if not cert:
+            raise RuntimeError("Expected a single staging public certificate")
     if cert:
         # The self-probe validates the same certificate and hostname as a peer.
-        hostname = os.environ["UPLOAD_STAGING_TLS_HOSTNAME"]
+        assert hostname, "TLS test hostname is required"
         origin = f"https://{hostname}:{port}"
         context = ssl.create_default_context(cafile=cert)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
@@ -58,7 +70,7 @@ def main():
     code, result = request("/v1/scan", b"unapproved synthetic input", token)
     assert code == 503 and result.get("status") == "inconclusive"
     print("PASS: unapproved staging file rejected", flush=True)
-    print("PASS: all five staging HTTP contract checks", flush=True)
+    print("PASS: all five staging " + ("verified HTTPS" if cert else "HTTP") + " contract checks", flush=True)
 
 if __name__ == "__main__":
     main()
