@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -20,14 +21,14 @@ MAX_BYTES = 32 * 1024 * 1024
 READ_TIMEOUT_SECONDS = 30
 SCAN_TIMEOUT_SECONDS = 120
 MIN_TOKEN_LENGTH = 32
-CLAMSCAN = "/usr/bin/clamscan"
+NETWORK_GUARD = str(Path(__file__).with_name("scan_network_guard.py"))
 
 
 def scan_file(path):
     # Alert on encrypted containers and certain scan-limit conditions, instead
     # of treating them as harmless. Never ask ClamAV to execute/move files.
     cmd = [
-        CLAMSCAN, "--no-summary", "--alert-encrypted=yes",
+        sys.executable, "-I", NETWORK_GUARD, "--no-summary", "--alert-encrypted=yes",
         "--alert-exceeds-max=yes", "--fail-if-cvd-older-than=2",
         "--max-filesize=32M", "--max-scansize=128M",
         "--max-files=1000", "--max-recursion=8",
@@ -123,3 +124,4 @@ def create_app(*, token=None, scanner=scan_file):
 
 
 app = create_app()
+
