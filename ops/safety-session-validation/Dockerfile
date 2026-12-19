@@ -1,5 +1,5 @@
 # Safety session regression gate. No production services or credentials.
-FROM python:3.11-slim-bookworm AS checks
+FROM python:3.15-slim-bookworm AS checks
 WORKDIR /checks
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql postgresql-client util-linux && rm -rf /var/lib/apt/lists/*
 RUN python -m pip install --no-cache-dir "fastapi==0.165.1" "opentelemetry-api==1.45.3" "httpx>=0.27,<1" "psycopg2-binary>=2.9,<3" "twilio>=9,<10" "python-multipart>=0.0.9"
@@ -23,7 +23,7 @@ RUN set -eux; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python ops/safety_student_otp_smoke.py; \
     env -i PATH="$PATH" HOME=/tmp DATABASE_URL="$DATABASE_URL" PYTHONPATH=/checks python ops/safety_response_team_smoke.py; \
     printf '%s\n' '{"ok":true,"scope":"Safety student and adult session continuity plus closure regressions on disposable PostgreSQL","production_connected":false}' > /checks/result.json
-FROM python:3.11-slim-bookworm
+FROM python:3.15-slim-bookworm
 WORKDIR /app
 COPY --from=checks /checks/result.json /app/result.json
 COPY ops/safety-session-validation/health.py /app/health.py
