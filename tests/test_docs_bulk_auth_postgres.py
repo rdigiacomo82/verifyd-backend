@@ -147,3 +147,69 @@ def test_shared_session_reuse_owner_binding_and_revocation(monkeypatch):
         cur=conn.cursor()
         cur.execute("DELETE FROM verifyd_docs_sessions WHERE owner_email IN (%s,%s)",(owner,other))
         cur.execute("DELETE FROM verifyd_docs_bulk_challenges WHERE email IN (%s,%s)",(owner,other))
+
+
+def test_document_history_owner_scope_and_pagination(monkeypatch):
+    import uuid
+    from database import init_db, insert_certificate
+    init_db()
+    tag=uuid.uuid4().hex
+    owner="history-"+tag+"@example.test"
+    other="other-"+tag+"@example.test"
+    sent={}
+    monkeypatch.setattr(bulk,"send_otp_email",lambda email,code:(sent.update({email:code}) or True))
+    bulk.request_code(owner,pilot=False)
+    auth="Bearer "+bulk.session_login(owner,sent[owner])["session_token"]
+    ids=[tag+"-a",tag+"-b",tag+"-other","docschild-"+tag,tag+"-mail"]
+    for cid,email,name in zip(ids,[owner,owner,other,owner,owner],
+                             ["first.pdf","second.docx","secret.pdf","child.pdf","TrustMail:message.eml"]):
+        insert_certificate(cid,email,name,"REAL",100,0,certified_document_sha256="a"*64)
+    try:
+        first=bulk.document_history(auth,limit=1)
+        assert [d["certificate_id"] for d in first["documents"]]==[ids[1]]
+        second=bulk.document_history(auth,first["next_before_id"],limit=1)
+        assert [d["certificate_id"] for d in second["documents"]]==[ids[0]]
+        assert second["next_before_id"] is None
+        with pytest.raises(HTTPException):
+            bulk.document_history("")
+    finally:
+        with get_db() as conn:
+            cur=conn.cursor()
+            cur.execute("DELETE FROM certificates WHERE cert_id=ANY(%s)",(ids,))
+            cur.execute("DELETE FROM verifyd_docs_sessions WHERE owner_email=%s",(owner,))
+            cur.execute("DELETE FROM verifyd_docs_bulk_challenges WHERE email=%s",(owner,))
+            cur.execute("DELETE FROM users WHERE email_lower=%s",(owner,))
+
+
+def test_atomic_zip_usage_reservation(monkeypatch):
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor
+    from database import init_db,get_or_create_user
+    init_db()
+    owner="quota-"+uuid.uuid4().hex+"@example.test"
+    get_or_create_user(owner)
+    a,b="docs-"+str(uuid.uuid4()),"docs-"+str(uuid.uuid4())
+    with get_db() as conn:
+        conn.cursor().execute("UPDATE users SET total_uses=7,period_uses=7 WHERE email_lower=%s",(owner,))
+    def reserve(job):
+        try:
+            bulk.reserve_zip_uses(job,owner,3)
+            return job
+        except HTTPException as exc:
+            assert exc.status_code==402
+            return None
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            winners=[job for job in pool.map(reserve,[a,b]) if job]
+        assert len(winners)==1
+        assert bulk.reserve_zip_uses(winners[0],owner,3)["reserved"]
+        with get_db() as conn:
+            cur=conn.cursor()
+            cur.execute("SELECT total_uses,period_uses FROM users WHERE email_lower=%s",(owner,))
+            row=cur.fetchone()
+            assert row["total_uses"]==row["period_uses"]==10
+    finally:
+        with get_db() as conn:
+            cur=conn.cursor()
+            cur.execute("DELETE FROM verifyd_docs_usage_reservations WHERE owner_email=%s",(owner,))
+            cur.execute("DELETE FROM users WHERE email_lower=%s",(owner,))

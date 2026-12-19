@@ -208,3 +208,88 @@ def authorize_submission(email, code="", authorization=""):
             raise HTTPException(403,detail="Email does not match your signed-in Docs account.")
         return normalize(owner)
     return consume_code(email,code)
+
+
+def document_history(authorization, before_id=None, limit=50):
+    """Mailbox-authenticated history of individual document certificates.
+
+    Legacy records are email-associated, not evidence of authorship or upload
+    ownership. Private ZIP children are retrieved through their parent package.
+    No storage keys, signed URLs, other user details or source bytes are returned.
+    """
+    owner=session_owner(authorization)
+    limit=max(1,min(int(limit),100))
+    from trust_desk import DOCUMENT_EXTENSIONS
+    extensions=sorted(ext.lstrip(".") for ext in DOCUMENT_EXTENSIONS)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT id,cert_id,original_file,upload_time,label,
+                  certified_document_sha256
+            FROM certificates
+            WHERE lower(trim(email))=%s
+              AND cert_id NOT LIKE 'docs-%%' AND cert_id NOT LIKE 'docschild-%%'
+              AND COALESCE(certified_document_sha256,'') <> ''
+              AND lower(original_file) NOT LIKE 'trustmail:%%'
+              AND lower(original_file) NOT LIKE 'http:%%'
+              AND lower(original_file) NOT LIKE 'https:%%'
+              AND lower(regexp_replace(original_file,'^.*\\.',''))=ANY(%s)
+              AND (%s IS NULL OR id < %s)
+            ORDER BY id DESC LIMIT %s""",
+            (owner,extensions,before_id,before_id,limit+1))
+        rows=cur.fetchall()
+    return {"documents":[{"certificate_id":r["cert_id"],
+        "filename":str(r["original_file"] or "").replace(chr(92),"/").rsplit("/",1)[-1],
+        "certified_at":r["upload_time"],"result_label":r["label"],
+        "certified_sha256":r["certified_document_sha256"],
+        "record_scope":"email_associated"} for r in rows[:limit]],
+        "next_before_id":rows[limit-1]["id"] if len(rows)>limit else None}
+
+
+def reserve_zip_uses(job_id, email, units):
+    """Atomically reserve the existing package + supported child usage cost.
+    Repeated delivery of the same parent cannot charge twice.
+    """
+    from database import PLAN_LIMITS, FREE_USES, get_or_create_user
+    from datetime import datetime, timezone
+    if not re.fullmatch(r"docs-[a-f0-9-]{36}",job_id) or not 1<=units<=10001:
+        raise ValueError("Invalid private ZIP reservation")
+    email=normalize(email,pilot=False)
+    get_or_create_user(email)
+    now=datetime.now(timezone.utc)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_docs_quota_schema_v1'))")
+        cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_docs_usage_reservations (
+            job_id TEXT PRIMARY KEY, owner_email TEXT NOT NULL,
+            units INTEGER NOT NULL CHECK(units>0), created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+        cur.execute("SELECT plan,period_uses,period_start FROM users WHERE email_lower=%s FOR UPDATE",(email,))
+        user=cur.fetchone()
+        if not user:
+            raise RuntimeError("Docs usage account unavailable")
+        cur.execute("SELECT owner_email,units FROM verifyd_docs_usage_reservations WHERE job_id=%s",(job_id,))
+        old=cur.fetchone()
+        if old:
+            if old["owner_email"]!=email or old["units"]!=units:
+                raise RuntimeError("Docs reservation mismatch")
+            return {"reserved":True,"units":units}
+        plan=user["plan"]
+        used=user["period_uses"]
+        period_start=user["period_start"]
+        if plan!="free":
+            try:
+                start=datetime.fromisoformat(period_start)
+                if start.tzinfo is None: start=start.replace(tzinfo=timezone.utc)
+                if (now-start).days>=30:
+                    used=0
+                    period_start=now.isoformat()
+            except (ValueError,TypeError):
+                pass
+        limit=PLAN_LIMITS.get(plan,FREE_USES)
+        if used+units>limit:
+            raise HTTPException(402,detail="ZIP requires more certification uses than remain on your plan.")
+        cur.execute("""UPDATE users SET total_uses=total_uses+%s,period_uses=%s,
+            period_start=%s,last_seen=%s WHERE email_lower=%s""",
+            (units,used+units,period_start,now.isoformat(),email))
+        cur.execute("INSERT INTO verifyd_docs_usage_reservations(job_id,owner_email,units) VALUES (%s,%s,%s)",
+                    (job_id,email,units))
+    return {"reserved":True,"units":units}
