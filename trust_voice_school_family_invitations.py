@@ -680,6 +680,19 @@ def save_school_family_contact_drafts(school_id: str,payload: SavedFamilyContact
                     relationship=EXCLUDED.relationship,
                     verified_by=EXCLUDED.verified_by,updated_at=NOW()""",
                 (school_id,ref,slot,name,email,relationship,str(actor["id"])))
+            # Mirror only the explicitly school-verified slot to the private roster.
+            # Preserve all student and phone fields and the other guardian slot.
+            cur.execute("""INSERT INTO verifyd_safety_managed_student_contacts
+                (school_id,local_ref,primary_guardian_email,backup_guardian_email,last_recorded_by)
+                VALUES(%s,%s,%s,%s,%s)
+                ON CONFLICT(school_id,local_ref) DO UPDATE SET
+                    primary_guardian_email=CASE WHEN %s=1 THEN EXCLUDED.primary_guardian_email
+                        ELSE verifyd_safety_managed_student_contacts.primary_guardian_email END,
+                    backup_guardian_email=CASE WHEN %s=2 THEN EXCLUDED.backup_guardian_email
+                        ELSE verifyd_safety_managed_student_contacts.backup_guardian_email END,
+                    last_recorded_by=EXCLUDED.last_recorded_by,updated_at=NOW()""",
+                (school_id,ref,email if slot==1 else "",email if slot==2 else "",
+                 str(actor["id"]),slot,slot))
         _audit(cur,school_id,str(actor["id"]),"family_invitation_contacts_saved",str(len(cleaned)))
     return {"ok":True,"contacts_saved":len(cleaned),"sent":0,
             "family_access_granted":False}
