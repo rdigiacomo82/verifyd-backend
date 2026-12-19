@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <script>
+    // Select the install identity before any React navigation or install prompt.
+    // The separate ids (/voice and /app) are kept stable for existing installs.
+    (function () {
+      function pickManifest(path) {
+        if (/^\/safety-?button(?:\/|$)/i.test(path)) return '/school-safety.webmanifest';
+        if (/^\/(?:safety|crisis)(?:\/|$)/i.test(path)) return '/school-safety.webmanifest';
+        if (path === '/voice' || path.startsWith('/voice/')) return '/trust-voice.webmanifest';
+        if (path === '/trust-tools' || path.startsWith('/trust-tools/')) return '/trust-tools-manifest.json';
+        if (path === '/handle' || path.startsWith('/handle/')) return '/verifyd-handle.webmanifest';
+        return '/manifest.webmanifest';
+      }
+      var manifestHref = pickManifest(window.location.pathname);
+      var manifest = document.createElement('link');
+      manifest.id = 'verifyd-active-manifest';
+      manifest.rel = 'manifest';
+      manifest.href = manifestHref;
+      document.head.appendChild(manifest);
+      window.__verifydActiveManifestHref = manifestHref;
+      window.__pwaPrompt = null;
+      window.__pwaPromptManifestHref = null;
+      window.addEventListener('beforeinstallprompt', function (event) {
+        event.preventDefault();
+        window.__pwaPrompt = event;
+        window.__pwaPromptManifestHref = window.__verifydActiveManifestHref;
+      });
+      window.addEventListener('appinstalled', function () {
+        window.__pwaPrompt = null;
+        window.__pwaPromptManifestHref = null;
+      });
+    })();
+  </script>
+  <meta charset="UTF-8" />
+  <meta name="generator" content="Hostinger Horizons" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+
+  <!-- Security & caching (client-side; .htaccess is platform-managed/read-only).
+       Referrer-Policy is enforced by the browser for this document and its
+       subresources. The Cache-Control / Pragma hints ask the browser to
+       revalidate the HTML shell on each load; they do NOT override the CDN
+       edge cache (s-maxage) set by the protected .htaccess. -->
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <meta http-equiv="Cache-Control" content="no-cache, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+
+  <title>VeriFYD | AI Video Authenticity & Certification</title>
+
+  <!-- Google Preferred Sources (loaded once globally, async) -->
+  <script async src="https://news.google.com/swg/js/v1/publisher.js"></script>
+</head>
+
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+
+</html>
