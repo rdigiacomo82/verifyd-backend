@@ -390,6 +390,11 @@ def rtdn(payload: PubSubPush, authorization: Optional[str] = Header(None)):
         event = json.loads(base64.b64decode(encoded, validate=True).decode("utf-8"))
     except Exception:
         raise HTTPException(400, detail={"error": "pubsub_payload_invalid"})
+    # Shared, authenticated Google Pub/Sub ingress. Never apply a Therapy notification
+    # to Circle. The Therapy handler also verifies the configured sender and audience.
+    if event.get("packageName") == "com.verifyd.therapy" and _flag("VERIFYD_THERAPY_SHARED_RTDN"):
+        from trust_voice_therapy_google_iap import rtdn as therapy_notification, PubSubPush as TherapyPush
+        return therapy_notification(TherapyPush(message=message), authorization)
     if event.get("packageName") != PACKAGE:
         return {"accepted": True, "ignored": True}
     if event.get("testNotification"):
