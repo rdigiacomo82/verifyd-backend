@@ -7,6 +7,7 @@ acknowledgement before downloading them; do not inline or preview.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -177,7 +178,8 @@ def _download_received_file(url: str, provider_id: str, attachment_id: str,
         raise HTTPException(503, detail={"error": "inbound_attachment_retry"}) from None
 
 
-def fetch_inbound_attachment_files(provider_id: str, advertised: list) -> tuple[list[dict], int]:
+def fetch_inbound_attachment_files(provider_id: str, advertised: list, *,
+                                   scan_recovery: bool = False) -> tuple[list[dict], int]:
     """Return validated files plus count omitted due to policy/unsupported formats.
 
     Network/provider failures fail the webhook so Resend can retry; intentionally
@@ -215,12 +217,30 @@ def fetch_inbound_attachment_files(provider_id: str, advertised: list) -> tuple[
             continue
         raw = _download_received_file(str(item.get("download_url") or ""),
                                       provider_id, aid, size)
+        if scan_recovery:
+            # Only the authenticated recovery route enables this, after its
+            # first owner/reply-route check and outside any DB transaction.
+            # A detected attachment is omitted; outage aborts recovery for
+            # a retry. Never parse or persist unverified external bytes.
+            from upload_scan_gate import require_bytes_scan
+            try:
+                accepted = asyncio.run(require_bytes_scan("CIRCLE_EMAIL", raw))
+            except HTTPException as exc:
+                if exc.status_code == 422:
+                    omitted += 1
+                    continue
+                raise
+            if accepted is not True:
+                raise HTTPException(503, detail={"error":"inbound_attachment_scan_unavailable"})
         try:
             ctype = _valid_bytes(raw, name, str(item.get("content_type") or ""))
         except ValueError:
             omitted += 1
             continue
-        files.append({"filename": name, "bytes": raw, "content_type": ctype})
+        record = {"filename": name, "bytes": raw, "content_type": ctype}
+        if scan_recovery:
+            record["_verified_scan_sha256"] = hashlib.sha256(raw).hexdigest()
+        files.append(record)
         used += len(raw)
     return files, omitted
 
@@ -268,7 +288,7 @@ def extract_hostinger_mime_files(msg) -> tuple[list[dict], int]:
 
 
 def persist_inbound_attachments(db, *, files: list[dict], owner_id: str,
-                                mail_id: str, stamp: str) -> list[str]:
+                                mail_id: str, stamp: str, require_scanned: bool = False) -> list[str]:
     """Save validated external bytes privately and associate them with one inbox mail.
 
     If R2 or DB upload fails, caller must roll back DB transaction. Partial
@@ -285,20 +305,35 @@ def persist_inbound_attachments(db, *, files: list[dict], owner_id: str,
             fid = "tvcfile_" + uuid.uuid4().hex
             storage_key = f"circle-email/{owner_id}/incoming/{fid}{extension}"
             raw = file["bytes"]
+            digest = hashlib.sha256(raw).hexdigest()
+            if require_scanned and file.get("_verified_scan_sha256") != digest:
+                raise HTTPException(503, detail={"error":"inbound_attachment_scan_unavailable"})
+            # Existing schema uses clean to mean a successful malware scan,
+            # not a guarantee that the external file is safe.
             client.put_object(
                 Bucket=TRUST_VOICE_BUCKET, Key=storage_key, Body=raw,
                 ContentType="application/octet-stream",
                 ContentDisposition="attachment",
             )
             created.append(storage_key)
-            db.cursor().execute(
-                """INSERT INTO verifyd_circle_email_files
-                (file_id,owner_id,mail_id,filename,content_type,storage_key,
-                 byte_size,sha256,created_at,source,scan_status)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'external','not_scanned')""",
-                (fid,owner_id,mail_id,name,file["content_type"],storage_key,
-                 len(raw),hashlib.sha256(raw).hexdigest(),stamp),
-            )
+            if require_scanned:
+                db.cursor().execute(
+                    """INSERT INTO verifyd_circle_email_files
+                    (file_id,owner_id,mail_id,filename,content_type,storage_key,
+                     byte_size,sha256,created_at,source,scan_status)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'external','clean')""",
+                    (fid,owner_id,mail_id,name,file["content_type"],storage_key,
+                     len(raw),digest,stamp),
+                )
+            else:
+                db.cursor().execute(
+                    """INSERT INTO verifyd_circle_email_files
+                    (file_id,owner_id,mail_id,filename,content_type,storage_key,
+                     byte_size,sha256,created_at,source,scan_status)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'external','not_scanned')""",
+                    (fid,owner_id,mail_id,name,file["content_type"],storage_key,
+                     len(raw),digest,stamp),
+                )
     except Exception:
         for key in created:
             try:
@@ -307,3 +342,4 @@ def persist_inbound_attachments(db, *, files: list[dict], owner_id: str,
                 log.warning("Circle mail orphaned inbound R2 object cleanup failed")
         raise
     return created
+
