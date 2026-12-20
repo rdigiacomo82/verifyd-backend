@@ -622,7 +622,7 @@ async def upload_file(file:UploadFile=File(...),authorization:Optional[str]=Head
     if ext not in ALLOWED_FILES or not name:fail('file_type_not_allowed','This file type is not supported.')
     payload=await file.read(MAX_FILE_BYTES+1)
     if not payload or len(payload)>MAX_FILE_BYTES:fail('file_size','Attach a file smaller than 8 MB.')
-    await require_bytes_scan("CIRCLE_EMAIL", payload)
+    scan_verified = await require_bytes_scan("CIRCLE_EMAIL", payload)
     with tempfile.NamedTemporaryFile(suffix=ext) as tmp:
         tmp.write(payload);tmp.flush()
         try:metadata=validate_attachment_content(tmp.name,extension=ext,supplied_content_type=file.content_type or '')
@@ -637,6 +637,9 @@ async def upload_file(file:UploadFile=File(...),authorization:Optional[str]=Head
             c=db.cursor();c.execute('''INSERT INTO verifyd_circle_email_files
                  (file_id,owner_id,mail_id,filename,content_type,storage_key,byte_size,sha256,created_at)
                  VALUES (%s,%s,NULL,%s,%s,%s,%s,%s,%s)''',(fid,user_id,name,ctype,key,len(payload),hashlib.sha256(payload).hexdigest(),utc()))
+            if scan_verified is True:
+                c.execute("UPDATE verifyd_circle_email_files SET scan_status='clean' WHERE file_id=%s AND owner_id=%s AND sha256=%s",
+                          (fid,user_id,hashlib.sha256(payload).hexdigest()))
     except Exception:
         try:_get_attachment_client().delete_object(Bucket=TRUST_VOICE_BUCKET,Key=key)
         except Exception:pass
@@ -655,6 +658,8 @@ def download_file(file_id:str,authorization:Optional[str]=Header(default=None),
     if not r:fail('file_not_found','Attachment not found.',404)
     r=dict(r)
     if r['mail_id'] is None and r['owner_id']!=uid:fail('file_not_found','Attachment not found.',404)
+    if r.get('scan_status')=='blocked':
+        fail('attachment_security_blocked','This attachment did not pass security inspection.',422)
     if r.get('source')=='external' and r.get('scan_status')!='clean' and not acknowledge_unscanned:
         fail('attachment_confirmation_required',
              'External attachment is not malware scanned. Confirm before downloading.',409)
@@ -713,6 +718,8 @@ async def send(payload:MailSend,tasks:BackgroundTasks,authorization:Optional[str
              AND owner_id=%s AND mail_id IS NULL FOR UPDATE''',(payload.file_ids,uid))
             rows=[dict(x) for x in c.fetchall() or []]
             if len(rows)!=len(payload.file_ids):fail('file_missing','Upload or remove an expired attachment.')
+            if any(x.get('scan_status')=='blocked' for x in rows):
+                fail('attachment_security_blocked','Remove the attachment that did not pass security inspection.',422)
             if sum(int(x['byte_size']) for x in rows)>MAX_EMAIL_TOTAL_BYTES:
                 fail('attachment_total_limit','Attachments exceed the 16 MB combined limit.',413)
         thread=payload.thread_id if payload.thread_id and re.fullmatch(r'tvcemail_[a-f0-9]{32}',payload.thread_id) else 'tvcemail_'+uuid.uuid4().hex
