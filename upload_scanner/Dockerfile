@@ -1,14 +1,21 @@
-# Standalone service only. Never build this as the production API image.
-FROM python:3.12-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends clamav clamav-freshclam ca-certificates \
+# Standalone security scanner image. Never build as the primary API image.
+FROM clamav/clamav-debian:1.4.7@sha256:820a710efecbc22404406e28aea80f032d202cae1df40d3b3c95f5ca38a4b476
+USER root
+# Use the vendor's patched engine; avoid the lagging distro engine package.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libseccomp2 openssl \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app /var/lib/clamav /var/log/clamav \
-    && chown -R clamav:clamav /var/lib/clamav /var/log/clamav
+    && mkdir -p /app /var/lib/clamav /var/log/clamav /etc/clamav \
+    && chown -R clamav:clamav /var/lib/clamav /var/log/clamav \
+    && for bin in clamscan freshclam; do p="$(command -v "$bin")"; test -n "$p"; if [ "$p" != "/usr/bin/$bin" ] && [ ! -e "/usr/bin/$bin" ]; then ln -s "$p" "/usr/bin/$bin"; fi; test -x "/usr/bin/$bin"; done \
+    && /usr/bin/clamscan --version | grep -E '^ClamAV 1[.]4[.]7(/|$)' \
+    && printf '%s\n' 'DatabaseDirectory /var/lib/clamav' 'DatabaseOwner clamav' 'DatabaseMirror database.clamav.net' > /etc/clamav/freshclam.conf \
+    && python3 -m venv /opt/verifyd-venv \
+    && /opt/verifyd-venv/bin/pip install --no-cache-dir fastapi==0.165.1 uvicorn==0.52.1
+ENV PATH="/opt/verifyd-venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-RUN pip install --no-cache-dir fastapi==0.165.1 uvicorn==0.52.1
 COPY upload_scanner /app/upload_scanner
 USER clamav
-# Refresh signatures before scanning; stale or missing signatures fail closed.
-# Periodic refresh is independent of the API and runs with no app credentials.
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# Do not use the inherited clamd daemon or health check.
+ENTRYPOINT []
+HEALTHCHECK NONE
 CMD ["python", "-m", "upload_scanner.start"]

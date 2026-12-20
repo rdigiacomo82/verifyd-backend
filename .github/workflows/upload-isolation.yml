@@ -15,6 +15,14 @@ on:
       - 'upload_scanner/**'
       - 'tests/test_upload_isolation.py'
       - 'tests/test_upload_scanner.py'
+      - 'tests/test_scanner_deployment_sandbox.py'
+      - 'tests/test_scanner_staging_gateway.py'
+      - 'tests/test_upload_account_boundaries.py'
+      - 'trust_voice_messages.py'
+      - 'trust_voice_classrooms.py'
+      - 'trust_voice_school_safety_registration.py'
+      - 'trust_voice_school_safety_training.py'
+      - 'trust_voice_school_safety_consents.py'
       - '.github/workflows/upload-isolation.yml'
   workflow_dispatch:
 permissions:
@@ -36,6 +44,9 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_upload_scanner.py' -v
       - run: python -m unittest discover -s tests -p 'test_upload_scan_gate.py' -v
       - run: python -m upload_scanner.ci_tls_gate
+      - run: python -m unittest discover -s tests -p 'test_scanner_deployment_sandbox.py' -v
+      - run: python -m unittest discover -s tests -p 'test_scanner_staging_gateway.py' -v
+      - run: python -m unittest discover -s tests -p 'test_upload_account_boundaries.py' -v
 
   scanner-engine-smoke:
     # This runner is disposable and receives no production secrets or files.
@@ -57,3 +68,22 @@ jobs:
         if: always()
         run: docker rm -f verifyd-scanner-ci || true
 
+
+  staging-image-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build patched synthetic staging image
+        run: docker build -f upload_scanner/Dockerfile.staging -t verifyd-scanner-staging-ci .
+      - name: Verify hosted service startup and verified HTTPS contract
+        shell: bash
+        run: |
+          export UPLOAD_SCANNER_TOKEN="$(openssl rand -hex 32)"
+          docker run -d --name verifyd-staging-ci --cap-drop=ALL --security-opt no-new-privileges:true --memory=4g --cpus=2 --pids-limit=128 -e UPLOAD_SCANNER_TOKEN -e UPLOAD_STAGING_TLS_HOSTNAME=localhost verifyd-scanner-staging-ci
+          docker exec verifyd-staging-ci python -m upload_scanner.staging_live_smoke
+      - name: Remove disposable staging test container
+        if: always()
+        run: docker rm -f verifyd-staging-ci || true
