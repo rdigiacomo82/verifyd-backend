@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'upload_scan_gate.py'
+      - 'tests/isolated_scanner_probe.py'
       - 'upload_scanner/quarantine_*.py'
       - 'upload_scanner/Dockerfile.production-worker'
       - 'upload_scanner/Dockerfile.staging'
@@ -37,7 +38,7 @@ jobs:
             -e VERIFYD_TEST_REAL_MAILBOX_ENGINE=1 \
             -v "$PWD/upload_scan_gate.py:/app/upload_scan_gate.py:ro" \
             -v "$PWD/tests:/app/tests:ro" \
-            --entrypoint python verifyd-large-scan-probe -c 'from upload_scanner.start import refresh; assert refresh(); from upload_scanner.large_fixture_probe import run; run(); import sys, unittest; sys.path.insert(0,"/app/tests"); suite=unittest.defaultTestLoader.loadTestsFromName("test_quarantine_gate_transport.TransportTests.test_real_engine_through_existing_gate"); assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()'
+            --entrypoint python verifyd-large-scan-probe -c 'from upload_scanner.start import refresh; assert refresh(); from upload_scanner.large_fixture_probe import run; run(); import sys, unittest; sys.path.insert(0,"/app/tests"); suite=unittest.defaultTestLoader.loadTestsFromName("test_quarantine_gate_transport.TransportTests.test_real_engine_through_existing_gate"); assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful(); import runpy; runpy.run_module("isolated_scanner_probe",run_name="__main__")'
 
   postgres-admission:
     runs-on: ubuntu-latest
