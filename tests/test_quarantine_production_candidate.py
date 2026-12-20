@@ -57,6 +57,19 @@ class ProductionCandidateTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Rejected):prod.scan_for_flow(flow,b"benign",transport=transport)
         self.assertEqual(transport.call_count,len(prod.ELIGIBLE_LIMITS))
 
+    def test_cleanup_deletes_only_exact_production_copy_keys(self):
+        from unittest.mock import call
+        store=object.__new__(R2ProductionStore)
+        store._cleanup_client=Mock()
+        with self.assertRaises(Rejected):
+            store.cleanup_completed_job("../another-object")
+        store._cleanup_client.delete_object.assert_not_called()
+        job="a"*32
+        store.cleanup_completed_job(job)
+        self.assertEqual(store._cleanup_client.delete_object.call_args_list,
+            [call(Bucket=PRODUCTION_BUCKET, Key="mailbox-v1/"+kind+"/"+job)
+             for kind in ("request","payload","result")])
+
     async def test_production_gate_disabled_is_no_io_and_active_checks_exact_verdict(self):
         payload=b"synthetic"
         with patch.dict(os.environ,{"VERIFYD_UPLOAD_SCANNER_TRANSPORT":"r2_production"}):

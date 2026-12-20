@@ -282,3 +282,28 @@ class R2ValidationStore(_R2FixedStore):
 class R2ProductionStore(_R2FixedStore):
     """Only the dedicated production quarantine; not shared app storage."""
     bucket = PRODUCTION_BUCKET
+
+    def __init__(self, account_id, access_key, secret_key):
+        super().__init__(account_id, access_key, secret_key)
+        # Cleanup must not inherit the long scan-transfer read deadline. This
+        # separate client uses the same restricted credentials, fixed bucket,
+        # certificate verification, and no environment proxies.
+        import boto3
+        from botocore.config import Config
+        self._cleanup_client = boto3.session.Session().client("s3",
+            endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+            region_name="auto", aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key, verify=True,
+            config=Config(signature_version="s3v4", proxies={}, connect_timeout=2,
+                          read_timeout=3, retries={"total_max_attempts":1},
+                          s3={"addressing_style":"path"},
+                          request_checksum_calculation="when_required",
+                          response_checksum_validation="when_required"))
+
+    def cleanup_completed_job(self, job_id):
+        # Never accept an arbitrary storage key. Delete the request first so
+        # the poller cannot discover a fresh request after its verdict is
+        # removed. Only the three copies for this authenticated job qualify.
+        keys = [object_key(job_id, kind) for kind in ("request", "payload", "result")]
+        for key in keys:
+            self._cleanup_client.delete_object(Bucket=PRODUCTION_BUCKET, Key=key)
