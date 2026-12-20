@@ -182,3 +182,13 @@ The existing draft route placement checks remain separate. Public certificate
 verification, inbound mail imports, provider recording paths and large
 entitlements need further work. Neither a 32 MiB size limit nor changes to the
 existing success response may be applied to production routes globally.
+
+For hosted one-shot verification on the scanner service only:
+`VERIFYD_RUN_R2_HOSTED_GATE_PROBE=1 python -m upload_scanner.quarantine_hosted_gate_probe`.
+This launches two credential-separated child processes with ephemeral signing
+keys and real R2/ClamAV, checks both credentials deny all three existing app
+buckets and the new production quarantine bucket, and checks three existing
+gate flows using synthetic fixtures. It deletes only exact completed
+synthetic keys. No persistent signing keys are created, no customer data is
+read, no public gateway is used, and no production service is redeployed.
+Two processes in one staging container are not independent hosted services.
