@@ -224,7 +224,14 @@ assert asyncio.run(upload_scan_gate.require_bytes_scan('PROFILE_MEDIA', b'test')
                 self.assertEqual(scans[0].args[0].value,flow)
                 self.assertLess(min(n.lineno for n in calls if n.func.id==before),scans[0].lineno)
                 self.assertLess(scans[0].lineno,min(n.lineno for n in calls if n.func.id==after))
-        self.assertEqual({r[2] for r in rules},gate.FLOWS)
+        # A separately authorized operator-only maintenance lane is not a
+        # public upload route. Preserve exact coverage for all actual routes.
+        self.assertEqual({r[2] for r in rules}|{"LEGACY_R2_AUDIT"},gate.FLOWS)
+        audit=ast.parse((ROOT/"upload_scanner/legacy_r2_audit.py").read_text())
+        self.assertFalse(any(isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))
+                             and n.decorator_list for n in audit.body))
+        self.assertTrue(any(isinstance(n,ast.If) and ast.unparse(n.test)=="__name__ == '__main__'"
+                            for n in audit.body))
 
 
 if __name__ == "__main__":
