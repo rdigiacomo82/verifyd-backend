@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 from pathlib import Path
 import re
@@ -68,7 +69,8 @@ def scan_payload(payload, *, mailbox_factory=validation_mailbox,
     _fixture_only(payload)
     return _scan_fixed_payload(payload,mailbox_factory=mailbox_factory,clock=clock,sleep=sleep)
 
-def _scan_fixed_payload(payload, *, mailbox_factory, clock=time.monotonic, sleep=time.sleep):
+def _scan_fixed_payload(payload, *, mailbox_factory, clock=time.monotonic, sleep=time.sleep,
+                        on_completed=None):
     """Internal fixed-store transport; callers must enforce role and size policy."""
     if not _LOCK.acquire(blocking=False):
         raise Rejected("validation scanner busy")
@@ -92,9 +94,18 @@ def _scan_fixed_payload(payload, *, mailbox_factory, clock=time.monotonic, sleep
                 continue
             if clock() >= deadline:
                 raise Rejected("validation result deadline")
-            return {"status":verdict, "sha256":job.sha256, "byte_size":job.size}
+            result = {"status":verdict, "sha256":job.sha256, "byte_size":job.size}
+            if on_completed is not None:
+                try:
+                    on_completed(mailbox, job)
+                except Exception:
+                    # No exception details or identifiers. Expiration remains
+                    # the fail-safe for an unavailable cleanup connection.
+                    logging.getLogger(__name__).warning(
+                        "Upload security temporary copy cleanup deferred")
+            return result
         raise Rejected("validation result deadline")
-        # Exact known-job cleanup is done by the hosted fixture probe;
-        # staging lifecycle expires incomplete or orphaned validation objects.
+        # Unknown, incomplete or orphaned jobs expire via bucket lifecycle.
+        # Do not delete a request while its scanner may still be processing.
     finally:
         _LOCK.release()

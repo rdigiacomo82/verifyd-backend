@@ -66,7 +66,12 @@ def scan_for_flow(flow,payload,*,mailbox_factory=_mailbox,transport=_scan_fixed_
     limit=ELIGIBLE_LIMITS.get(flow)
     if (not limit or type(payload) is not bytes or not 0<len(payload)<=limit):
         raise Rejected("flow excluded from bounded production candidate")
-    return transport(payload,mailbox_factory=mailbox_factory)
+    return transport(payload,mailbox_factory=mailbox_factory,on_completed=_cleanup_completed)
+
+def _cleanup_completed(mailbox, job):
+    if type(mailbox.store) is not R2ProductionStore:
+        raise Rejected("production cleanup requires fixed production store")
+    mailbox.store.cleanup_completed_job(job.job_id)
 
 def production_poller(scan):
     mailbox=_mailbox("scanner")
