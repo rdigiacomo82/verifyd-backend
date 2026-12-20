@@ -245,21 +245,28 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
             for device in devices:
                 if not _current_device(device,identity_id,student_school_id):continue
                 attempted += 1
+                stage = "device"
                 try:
                     token = _token_cipher().decrypt(device["ciphertext"].encode()).decode()
                     if device["transport"] == "fcm":
+                        stage = "fcm"
                         project = os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]
                         response = client.post(f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
                             headers={"Authorization": "Bearer " + _access_token()},
                             json={"message": {"token": token, "android": android}})
                         invalid = _fcm_error_code(response) == "UNREGISTERED" if not response.is_success else False
                     else:
+                        stage = "apns_signing"
+                        bearer = _provider_token()
+                        stage = "apns_request"
                         host = "api.sandbox.push.apple.com" if device["transport"] == "apns-sandbox" else "api.push.apple.com"
                         response = client.post(f"https://{host}/3/device/{token}",
-                            headers={"authorization": "bearer " + _provider_token(), "apns-push-type": "alert",
+                            headers={"authorization": "bearer " + bearer, "apns-push-type": "alert",
                                      "apns-topic": "com.verifyd.safety", "apns-expiration": str(expires),
                                      "apns-collapse-id": android["data"]["key"]}, json=apns)
                         invalid = response.status_code == 410
+                    if not response.is_success:
+                        log.warning("Safety native provider rejection stage=%s status=%s", stage, response.status_code)
                     accepted += int(response.is_success)
                     if invalid:
                         log.info("Safety native provider rejected obsolete registration transport=%s", device["transport"])
@@ -268,7 +275,7 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                             conn.cursor().execute("DELETE FROM "+table+" WHERE installation=%s AND transport=%s AND ciphertext=%s",
                                 (device["installation"],device["transport"],device["ciphertext"]))
                 except Exception as exc:
-                    log.warning("Safety native delivery failed (%s)", type(exc).__name__)
+                    log.warning("Safety native delivery failed (%s) stage=%s", type(exc).__name__, stage)
     except Exception as exc:
         log.warning("Safety native dispatch unavailable (%s)", type(exc).__name__)
     if attempted:
