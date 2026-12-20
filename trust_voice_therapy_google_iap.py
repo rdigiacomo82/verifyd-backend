@@ -393,7 +393,7 @@ def rtdn(payload: PubSubPush, authorization: Optional[str] = Header(None)):
     if event.get("packageName") != PACKAGE:
         return {"accepted": True, "ignored": True}
     if event.get("testNotification"):
-        log.info("Google Play authenticated RTDN test notification accepted")
+        log.info("Therapy Google Play authenticated RTDN test notification accepted")
         return {"accepted": True, "test_notification": True}
     subscription_event = event.get("subscriptionNotification") or {}
     voided = event.get("voidedPurchaseNotification") or {}
