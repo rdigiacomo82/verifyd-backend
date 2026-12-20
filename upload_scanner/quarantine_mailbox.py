@@ -52,7 +52,7 @@ def opened(blob, key, domain):
         raise Rejected("invalid control object")
     try:
         envelope = json.loads(blob)
-        if type(envelope) is not dict or set(envelope) != {"body", "mac"}:
+        if type(envelope) is not dict or (set(envelope) != {"body", "mac"} and not (domain == b"result-v1" and set(envelope) == {"body", "mac", "proof"} and isinstance(envelope["proof"], str) and len(envelope["proof"]) == 128)):
             raise ValueError()
         actual = envelope["mac"]
         body = envelope["body"]
@@ -128,9 +128,15 @@ class Mailbox:
             raise Rejected("separate mailbox keys required")
         self.store, self.request_key, self.result_key, self.clock = store, request_key, result_key, clock
 
-    def _write_control(self, key, value, secret, domain):
+    def _write_control(self, key, value, secret, domain, *, delegated=False):
         import io
         blob = signed(value, secret, domain)
+        if delegated:
+            if domain != b"result-v1": raise Rejected("unexpected delegated proof")
+            from upload_scanner.quarantine_delegation import sign_result
+            envelope = json.loads(blob)
+            envelope["proof"] = sign_result(secret, value)
+            blob = canonical(envelope)
         if len(blob) > MAX_CONTROL_BYTES:
             raise Rejected("control too large")
         self.store.create_once(key, io.BytesIO(blob), len(blob))
@@ -144,11 +150,11 @@ class Mailbox:
                 raise Rejected("control length mismatch")
         return opened(blob, secret, domain)
 
-    def submit(self, file_path, *, authorized_limit):
+    def submit(self, file_path, *, authorized_limit, delegated=False):
         """Snapshot after existing authorization and entitlement checks.
         Return job for owner-bound DB persistence. Orphans expire via lifecycle.
         """
-        if type(authorized_limit) is not int or not 0 < authorized_limit <= MAX_TRANSPORT_BYTES:
+        if type(delegated) is not bool or type(authorized_limit) is not int or not 0 < authorized_limit <= MAX_TRANSPORT_BYTES:
             raise Rejected("invalid authorized limit")
         with private_source(file_path) as (src, size), tempfile.TemporaryFile() as snapshot:
             if not 0 < size <= authorized_limit:
@@ -160,7 +166,9 @@ class Mailbox:
             job.validate(now)
             self.store.create_once(object_key(job.job_id, "payload"), snapshot, size)
             # Manifest is published only after the full payload is committed.
-            self._write_control(object_key(job.job_id, "request"), asdict(job), self.request_key, b"request-v1")
+            manifest = asdict(job)
+            if delegated: manifest["delegated"] = True
+            self._write_control(object_key(job.job_id, "request"), manifest, self.request_key, b"request-v1")
             return job
 
     def scan_one(self, job_id, scan, *, scanner_limit):
@@ -169,6 +177,8 @@ class Mailbox:
         """
         try:
             raw = self._read_control(object_key(job_id, "request"), self.request_key, b"request-v1")
+            delegated = raw.pop("delegated", False)
+            if type(delegated) is not bool: raise Rejected("invalid delegated marker")
             job = Job(**raw)
             job.validate(int(self.clock()))
             if job.job_id != job_id:
@@ -196,7 +206,7 @@ class Mailbox:
         now = int(self.clock())
         job.validate(now)
         result = {**asdict(job), "status": status, "scanned": now}
-        self._write_control(object_key(job_id, "result"), result, self.result_key, b"result-v1")
+        self._write_control(object_key(job_id, "result"), result, self.result_key, b"result-v1", delegated=delegated)
         return status
 
     def verdict(self, job):
@@ -282,3 +292,28 @@ class R2ValidationStore(_R2FixedStore):
 class R2ProductionStore(_R2FixedStore):
     """Only the dedicated production quarantine; not shared app storage."""
     bucket = PRODUCTION_BUCKET
+
+    def __init__(self, account_id, access_key, secret_key):
+        super().__init__(account_id, access_key, secret_key)
+        # Cleanup must not inherit the long scan-transfer read deadline. This
+        # separate client uses the same restricted credentials, fixed bucket,
+        # certificate verification, and no environment proxies.
+        import boto3
+        from botocore.config import Config
+        self._cleanup_client = boto3.session.Session().client("s3",
+            endpoint_url=f"https://{account_id}.r2.cloudflarestorage.com",
+            region_name="auto", aws_access_key_id=access_key,
+            aws_secret_access_key=secret_key, verify=True,
+            config=Config(signature_version="s3v4", proxies={}, connect_timeout=2,
+                          read_timeout=3, retries={"total_max_attempts":1},
+                          s3={"addressing_style":"path"},
+                          request_checksum_calculation="when_required",
+                          response_checksum_validation="when_required"))
+
+    def cleanup_completed_job(self, job_id):
+        # Never accept an arbitrary storage key. Delete the request first so
+        # the poller cannot discover a fresh request after its verdict is
+        # removed. Only the three copies for this authenticated job qualify.
+        keys = [object_key(job_id, kind) for kind in ("request", "payload", "result")]
+        for key in keys:
+            self._cleanup_client.delete_object(Bucket=PRODUCTION_BUCKET, Key=key)

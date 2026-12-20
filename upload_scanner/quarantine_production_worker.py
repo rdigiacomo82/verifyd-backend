@@ -15,7 +15,7 @@ import time
 from upload_scanner.quarantine_mailbox import PRODUCTION_BUCKET, Rejected
 from upload_scanner.quarantine_production_candidate import _mailbox, ENGINE_LIMIT
 from upload_scanner.quarantine_worker_candidate import _fixed_r2_poller
-from upload_scanner.service import scan_file
+from upload_scanner.service import scan_file, scan_file_large
 from upload_scanner.staging_runtime import BENIGN, EICAR
 from upload_scanner.start import refresh, refresh_loop
 
@@ -82,7 +82,17 @@ def main():
     except Rejected:
         print("VERIFYD_PRODUCTION_SCANNER_ENGINE_REJECTED",flush=True)
         raise
-    poller=_fixed_r2_poller(mailbox,scan_file,scanner_limit=ENGINE_LIMIT)
+    # Dormant until capacity and queue consumer rollout are explicitly verified.
+    # The original small-file transport and HTTP service retain their limits.
+    large_mode = os.getenv("VERIFYD_PRODUCTION_SCANNER_LARGE_FILES", "0")
+    if large_mode not in ("0", "1"):
+        raise Rejected("invalid large scanner configuration")
+    def scan_candidate(path):
+        if path.stat().st_size <= ENGINE_LIMIT:
+            return scan_file(path)
+        return scan_file_large(path) if large_mode == "1" else "inconclusive"
+    poller=_fixed_r2_poller(mailbox,scan_candidate,
+                           scanner_limit=500*1024*1024 if large_mode == "1" else ENGINE_LIMIT)
     threading.Thread(target=refresh_loop,daemon=True).start()
     # Background worker is preferred. A private service can use this
     # health-only listener (no upload route, no public gateway).
@@ -118,3 +128,4 @@ if __name__=="__main__":
     except Exception as exc:
         print("VERIFYD_PRODUCTION_SCANNER_STARTUP_FAILED",type(exc).__name__,flush=True)
         raise SystemExit(1) from None
+
