@@ -272,6 +272,20 @@ def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+def _load_apns_key(raw: bytes):
+    """Accept Apple PEM, escaped PEM or a single base64 wrapping of the PEM."""
+    data = raw.removeprefix(b"\xef\xbb\xbf").strip()
+    if not data.startswith(b"-----BEGIN "):
+        data = base64.b64decode(b"".join(data.split()), validate=True).strip()
+    data = data.replace(b"\\r\\n", b"\n").replace(b"\\n", b"\n")
+    if not data.startswith(b"-----BEGIN "):
+        raise ValueError("Expected APNs PEM")
+    key = serialization.load_pem_private_key(data, password=None)
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise ValueError("APNs requires a P-256 signing key")
+    return key
+
+
 def _provider_token() -> str:
     # Reuse JWTs for 45 minutes; APNs rejects overly frequent token updates.
     # A changed key file/key ID/team immediately invalidates the cache.
@@ -283,9 +297,7 @@ def _provider_token() -> str:
         now = time.time()
         if _jwt_cache and _jwt_cache[0] == version and 0 <= now - _jwt_cache[1] < 2700:
             return _jwt_cache[2]
-        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
-        if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
-            raise ValueError("APNs requires a P-256 signing key")
+        key = _load_apns_key(path.read_bytes())
         header = _b64(json.dumps({"alg": "ES256", "kid": version[2]}).encode())
         claims = _b64(json.dumps({"iss": version[3], "iat": int(now)}).encode())
         signing_input = f"{header}.{claims}"
