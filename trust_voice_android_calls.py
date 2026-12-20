@@ -153,20 +153,28 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def _check_android_capacity(cur, identity_id, installation_id):
+    # Invalidated tokens cannot receive invites. Keep the authorization record
+    # so a handset can renew, but require capacity before it becomes active.
+    cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', ('android-device:'+identity_id,))
+    cur.execute('''SELECT COUNT(*) AS n FROM verifyd_android_call_devices d
+      JOIN verifyd_voice_sessions s ON s.session_id=d.session_id
+        AND s.identity_id=d.identity_id AND s.revoked_at IS NULL
+      WHERE d.identity_id=%s AND d.disabled_at IS NULL AND d.fcm_token_invalidated_at IS NULL
+        AND d.installation_id<>%s''',
+      (identity_id,str(installation_id)))
+    if int(cur.fetchone()['n']) >= 8:
+        log.warning("Android enrollment refused reason=native_device_limit")
+        raise HTTPException(409,detail={'error':'native_device_limit'})
+
+
 def _write_device(cur, body: AndroidDeviceRegistration, identity_id: str, session_id: str,
                   control_token_hash: str) -> None:
     if body.package_name not in allowed_packages():
         raise HTTPException(422, detail={'error': 'invalid_package'})
     encrypted = _cipher().encrypt(body.fcm_token.encode()).decode()
     digest = _digest(body.fcm_token)
-    cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', ('android-device:'+identity_id,))
-    cur.execute('''SELECT COUNT(*) AS n FROM verifyd_android_call_devices d
-      JOIN verifyd_voice_sessions s ON s.session_id=d.session_id
-        AND s.identity_id=d.identity_id AND s.revoked_at IS NULL
-      WHERE d.identity_id=%s AND d.disabled_at IS NULL AND d.installation_id<>%s''',
-      (identity_id,str(body.installation_id)))
-    if int(cur.fetchone()['n']) >= 8:
-        raise HTTPException(409,detail={'error':'native_device_limit'})
+    _check_android_capacity(cur, identity_id, body.installation_id)
     cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', ('android-fcm:'+digest,))
     cur.execute('''SELECT installation_id, identity_id FROM verifyd_android_call_devices
       WHERE token_hash=%s AND package_name=%s''', (digest, body.package_name))
@@ -413,6 +421,7 @@ def refresh_device_token(body: AndroidDeviceTokenUpdate,
         with get_db() as conn:
             cur = conn.cursor()
             device = _paired_device(cur, _control_token_hash(authorization))
+            _check_android_capacity(cur, device['identity_id'], device['installation_id'])
             cur.execute('''UPDATE verifyd_android_call_devices d
               SET token_hash=%s, token_ciphertext=%s, updated_at=%s,
                   fcm_token_invalidated_at=CASE WHEN d.token_hash<>%s THEN NULL
