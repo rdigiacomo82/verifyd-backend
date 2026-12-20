@@ -1242,6 +1242,7 @@ async def download_photo(cid: str):
     Mirrors /download/{cid} for videos.
     """
     from fastapi.responses import Response
+    from upload_scanner.legacy_delivery_guard import guarded_get_object
 
     # Try R2 first
     try:
@@ -1251,8 +1252,11 @@ async def download_photo(cid: str):
             for ext in (".jpg", ".png", ".webp"):
                 key = f"certified-photos/{plan}/{cid}{ext}"
                 try:
-                    obj = client.get_object(Bucket=BUCKET, Key=key)
-                    data = obj["Body"].read()
+                    obj = guarded_get_object(client, BUCKET, key)
+                    try:
+                        data = obj["Body"].read()
+                    finally:
+                        obj["Body"].close()
                     content_type = {
                         ".jpg": "image/jpeg",
                         ".png": "image/png",
@@ -1266,8 +1270,12 @@ async def download_photo(cid: str):
                             "Cache-Control": "private, max-age=3600",
                         }
                     )
+                except HTTPException:
+                    raise
                 except Exception:
                     continue
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 photo download lookup failed for %s: %s", cid, e)
 
@@ -1530,6 +1538,7 @@ async def download_audio(cid: str):
         return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Serve certified audio — checks R2 first, falls back to Redis."""
     from fastapi.responses import Response, StreamingResponse
+    from upload_scanner.legacy_delivery_guard import guarded_get_object, stream_body
 
     audio_exts = (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".webm")
     content_types = {
@@ -1559,20 +1568,24 @@ async def download_audio(cid: str):
                         # instead of opening an inline audio player. This also works
                         # when PUBLIC_URL is configured and cannot carry response
                         # header overrides.
-                        obj = client.get_object(Bucket=BUCKET, Key=key)
+                        obj = guarded_get_object(client, BUCKET, key)
                         media_type = content_types.get(ext.lower(), "application/octet-stream")
                         filename = f"VeriFYD_Certified_Audio_{cid[:8]}{ext}"
                         log.info("download-audio: R2 hit job=%s key=%s", cid, key)
                         return StreamingResponse(
-                            obj["Body"].iter_chunks(chunk_size=1024 * 1024),
+                            stream_body(obj["Body"]),
                             media_type=media_type,
                             headers={
                                 "Content-Disposition": f'attachment; filename="{filename}"',
                                 "Cache-Control": "private, max-age=3600",
                             },
                         )
+                    except HTTPException:
+                        raise
                     except Exception:
                         continue
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 audio download lookup failed for %s: %s", cid, e)
 
@@ -2082,10 +2095,13 @@ def docs_bulk_download(job_id: str, authorization: str = Header(default="")):
     from docs_bulk_auth import require_access
     from storage import docs_storage_target, get_trust_desk_package_key
     from fastapi.responses import StreamingResponse
+    from upload_scanner.legacy_delivery_guard import guarded_get_object
     require_access(job_id, authorization)
     try:
         client, bucket = docs_storage_target(job_id)
-        obj = client.get_object(Bucket=bucket, Key=get_trust_desk_package_key(job_id))
+        obj = guarded_get_object(client, bucket, get_trust_desk_package_key(job_id))
+    except HTTPException:
+        raise
     except Exception:
         return JSONResponse({"error": "Package unavailable."}, status_code=404)
     body = obj["Body"]
