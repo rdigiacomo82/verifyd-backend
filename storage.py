@@ -262,6 +262,8 @@ def get_document_download_url(job_id: str, expires: int = CERT_URL_TTL) -> str:
     """Generate a presigned URL for downloading a certified document PDF."""
     if private_docs_id(job_id):
         raise RuntimeError("Private Docs artifacts cannot receive shareable URLs")
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    check_certified_delivery(BUCKET, job_id, package=False)
     key = get_certified_document_key(job_id)
     if PUBLIC_URL:
         return f"{PUBLIC_URL.rstrip('/')}/{key}"
@@ -400,6 +402,8 @@ def get_certified_file_package_download_url(job_id: str, expires: int = CERT_URL
     """Generate a presigned URL for downloading a universal certified file package."""
     if private_docs_id(job_id):
         raise RuntimeError("Private Docs artifacts cannot receive shareable URLs")
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    check_certified_delivery(BUCKET, job_id, package=True)
     key = get_certified_file_package_key(job_id)
     if PUBLIC_URL:
         return f"{PUBLIC_URL.rstrip('/')}/{key}"
