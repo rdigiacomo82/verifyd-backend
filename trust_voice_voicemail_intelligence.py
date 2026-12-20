@@ -257,6 +257,9 @@ def process_voicemail_review(attachment_id: str, owner_id: str) -> dict:
         if review.get("consent_mode") == "account" and not _consent_active(owner_id):
             return {"ok": False, "reason": "account_consent_revoked"}
         row = _incoming_voicemail(attachment_id, owner_id)
+        if row.get("malware_status") == "blocked":
+            _set_state(attachment_id, owner_id, "failed", {"error": "attachment_security_blocked"})
+            return {"ok": False, "reason": "attachment_security_blocked"}
         if not _set_state(attachment_id, owner_id, "analyzing"):
             return {"ok": False, "reason": "deleted"}
         if not _storage_configured():
@@ -475,7 +478,9 @@ def request_voicemail_review(
     owner = _owner(authorization)
     _require_pilot(owner)
     owner_id = str(owner["id"])
-    _incoming_voicemail(attachment_id, owner_id)
+    row = _incoming_voicemail(attachment_id, owner_id)
+    if row.get("malware_status") == "blocked":
+        raise HTTPException(422, detail={"error": "attachment_security_blocked"})
     _schema()
     account_consent = _consent_active(owner_id)
     if not account_consent and not consent.consent_to_external_transcription:

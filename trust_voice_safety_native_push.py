@@ -175,6 +175,8 @@ def _student_devices(identity_id,school_id):
 
 def _current_device(device,identity_id,student_school_id=None):
     # A shared device may have switched accounts since the initial lookup.
+    # Re-encrypting an unchanged registration rotates ciphertext. Match the token
+    # digest and the exact session instead, including on a shared installation.
     # Revalidate restricted session/consent and ownership immediately before push.
     try:
         if "session_hash" in device:
@@ -183,15 +185,16 @@ def _current_device(device,identity_id,student_school_id=None):
             ctx=_session_by_digest(device["session_hash"])
             if ctx["school_id"]!=student_school_id or ctx["student_id"]!=identity_id:return False
             sql="""SELECT 1 FROM verifyd_safety_student_native_devices WHERE installation=%s
-                AND transport=%s AND ciphertext=%s AND identity_id=%s AND school_id=%s AND session_hash=%s"""
-            args=(device["installation"],device["transport"],device["ciphertext"],identity_id,student_school_id,device["session_hash"])
+                AND transport=%s AND digest=%s AND identity_id=%s AND school_id=%s AND session_hash=%s"""
+            args=(device["installation"],device["transport"],device["digest"],identity_id,student_school_id,device["session_hash"])
         else:
             sql="""SELECT 1 FROM verifyd_safety_native_devices d JOIN verifyd_voice_sessions s USING(session_id,identity_id)
-                WHERE d.installation=%s AND d.transport=%s AND d.ciphertext=%s AND d.identity_id=%s AND s.revoked_at IS NULL"""
-            args=(device["installation"],device["transport"],device["ciphertext"],identity_id)
+                WHERE d.installation=%s AND d.transport=%s AND d.digest=%s AND d.identity_id=%s AND d.session_id=%s AND s.revoked_at IS NULL"""
+            args=(device["installation"],device["transport"],device["digest"],identity_id,device["session_id"])
         with get_db() as conn:
             cur=conn.cursor();cur.execute(sql,args);return bool(cur.fetchone())
-    except Exception:
+    except Exception as exc:
+        log.warning("Safety native revalidation failed (%s)", type(exc).__name__)
         return False
 
 def has_active_registration(identity_id):
@@ -241,25 +244,39 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
         ttl = max(0, min(int(ttl), 86400))
         expires = int(time.time()) + ttl
         apns, android = native_payloads(category, tag, ttl, expires)
+        # A slow Apple request must not delay Android dispatch.
+        devices.sort(key=lambda d: d["transport"] != "fcm")
         with httpx.Client(http2=True, timeout=3) as client:
             for device in devices:
-                if not _current_device(device,identity_id,student_school_id):continue
+                if not _current_device(device,identity_id,student_school_id):
+                    log.warning("Safety native skipped transport=%s reason=binding_not_current", device["transport"])
+                    continue
                 attempted += 1
+                stage = "device"
                 try:
                     token = _token_cipher().decrypt(device["ciphertext"].encode()).decode()
                     if device["transport"] == "fcm":
+                        stage = "fcm"
                         project = os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]
                         response = client.post(f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
                             headers={"Authorization": "Bearer " + _access_token()},
                             json={"message": {"token": token, "android": android}})
                         invalid = _fcm_error_code(response) == "UNREGISTERED" if not response.is_success else False
                     else:
+                        stage = "apns_signing"
+                        bearer = _provider_token()
+                        stage = "apns_request"
                         host = "api.sandbox.push.apple.com" if device["transport"] == "apns-sandbox" else "api.push.apple.com"
                         response = client.post(f"https://{host}/3/device/{token}",
-                            headers={"authorization": "bearer " + _provider_token(), "apns-push-type": "alert",
+                            headers={"authorization": "bearer " + bearer, "apns-push-type": "alert",
                                      "apns-topic": "com.verifyd.safety", "apns-expiration": str(expires),
                                      "apns-collapse-id": android["data"]["key"]}, json=apns)
                         invalid = response.status_code == 410
+                    if stage == "fcm":
+                        log.info("Safety native FCM category=%s status=%d result=%s", category, response.status_code,
+                                 "accepted" if response.is_success else _fcm_error_code(response))
+                    if not response.is_success:
+                        log.warning("Safety native provider rejection stage=%s status=%s", stage, response.status_code)
                     accepted += int(response.is_success)
                     if invalid:
                         log.info("Safety native provider rejected obsolete registration transport=%s", device["transport"])
@@ -268,7 +285,7 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                             conn.cursor().execute("DELETE FROM "+table+" WHERE installation=%s AND transport=%s AND ciphertext=%s",
                                 (device["installation"],device["transport"],device["ciphertext"]))
                 except Exception as exc:
-                    log.warning("Safety native delivery failed (%s)", type(exc).__name__)
+                    log.warning("Safety native delivery failed (%s) stage=%s", type(exc).__name__, stage)
     except Exception as exc:
         log.warning("Safety native dispatch unavailable (%s)", type(exc).__name__)
     if attempted:

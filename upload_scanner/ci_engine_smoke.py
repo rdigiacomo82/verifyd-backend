@@ -88,6 +88,21 @@ if __name__ == "__main__":
             out.writestr("synthetic.test", eicar)
         check(archive.getvalue(), "blocked")
         print("PASS: actual engine detects test signature inside ZIP")
+        from upload_scanner.ci_tls_gate import real_engine_checks
+        real_engine_checks(TOKEN, b"VeriFYD synthetic ordinary practice material.", eicar, archive.getvalue())
+        # Verify the deployment-only fixture admission in the same isolated
+        # container with genuine definitions; no network or live customer data.
+        deployment_probe = """from pathlib import Path
+import tempfile
+from upload_scanner.staging_runtime import BENIGN,EICAR,fixture_archive,synthetic_scan
+with tempfile.TemporaryDirectory() as d:
+    p=Path(d)/'fixture'
+    for data,verdict in ((BENIGN,'no_detection'),(EICAR,'blocked'),(fixture_archive(),'blocked'),(b'unknown fixture','inconclusive')):
+        p.write_bytes(data)
+        assert synthetic_scan(p)==verdict, verdict
+print('PASS: deployment-only profile refuses unknown files and detects approved synthetic signature fixtures under child network restrictions')
+"""
+        subprocess.run(["docker", "exec", NAME, "python", "-c", deployment_probe], check=True)
         leftover = subprocess.check_output(["docker", "exec", NAME, "find",
             "/tmp", "-maxdepth", "1", "-name", "verifyd-scan-*"],
             text=True).strip()
@@ -95,3 +110,4 @@ if __name__ == "__main__":
         print("PASS: temporary scan folders removed")
     finally:
         subprocess.run(["docker", "rm", "-f", NAME], stdout=subprocess.DEVNULL, check=False)
+

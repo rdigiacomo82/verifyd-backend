@@ -13,6 +13,7 @@ import re
 import unicodedata
 import zipfile
 from typing import Optional
+from upload_scan_gate import require_bytes_scan
 from fastapi import APIRouter, File, Header, HTTPException, UploadFile
 from docx import Document
 from pypdf import PdfReader
@@ -170,6 +171,7 @@ async def parse_school_roster_document(
         raise HTTPException(422,detail={"error":"file_is_not_valid_pdf"})
     if kind=="docx" and not raw.startswith(b"PK"):
         raise HTTPException(422,detail={"error":"file_is_not_valid_docx"})
+    await require_bytes_scan("SAFETY_ROSTER_DOCUMENT", raw)
     try:
         rows= _docx_rows(raw) if kind=="docx" else _pdf_rows(raw)
     except ValueError as e:
@@ -189,3 +191,4 @@ async def parse_school_roster_document(
             "Confirm column alignment, student IDs, names and guardian emails before staging.",
             "This extraction is not evidence of guardian consent, and does not authorize students."
         ]}
+

@@ -31,6 +31,7 @@ from botocore.config import Config
 from datetime import datetime, timezone
 from typing import Optional
 
+from upload_scan_gate import require_path_scan, enabled as scan_enabled, MAX_BYTES as SCAN_MAX_BYTES
 from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
@@ -347,7 +348,8 @@ def attachments_health():
         "max_attachment_bytes": _max_attachment_bytes(),
         "content_validation": "signature_and_container_v1",
         "authenticity_analysis": "not_enabled",
-        "malware_scanning": "not_enabled",
+        "malware_scanning": ("enforced_pre_release" if scan_enabled("CIRCLE_ATTACHMENT")
+                             else "not_enabled"),
     }
 
 
@@ -400,6 +402,11 @@ async def send_attachment(
         )
 
     max_bytes = _max_attachment_bytes()
+    # Do not silently reduce an operator-configured attachment limit. The
+    # rollout is only supported while the full existing limit fits the engine.
+    if scan_enabled("CIRCLE_ATTACHMENT") and max_bytes > SCAN_MAX_BYTES:
+        raise HTTPException(503, detail={"error": "upload_scan_configuration_invalid",
+            "message": "Security inspection is temporarily unavailable."})
 
     attachment_id = "tvatt_" + uuid.uuid4().hex
     message_id = "tvmsg_" + uuid.uuid4().hex
@@ -444,6 +451,8 @@ async def send_attachment(
                     "message": "The attachment is empty.",
                 },
             )
+
+        scan_verified = await require_path_scan("CIRCLE_ATTACHMENT", temp_path)
 
         try:
             validated_content = validate_attachment_content(
@@ -587,6 +596,12 @@ async def send_attachment(
                     ),
                 )
 
+                if scan_verified is True:
+                    cur.execute(
+                        "UPDATE verifyd_voice_attachments SET malware_status='clean' WHERE attachment_id=%s AND sha256=%s",
+                        (attachment_id, sha256),
+                    )
+
                 cur.execute(
                     '''
                     UPDATE verifyd_voice_conversations
@@ -636,7 +651,7 @@ async def send_attachment(
                         "size_bytes": size_bytes,
                         "sha256": sha256,
                         "analysis_status": "not_started",
-                        "malware_status": "not_scanned",
+                        "malware_status": "clean" if scan_verified is True else "not_scanned",
                         "created_at": now,
                     }
                 ),
@@ -723,6 +738,9 @@ def download_attachment(
         identity["id"],
     )
 
+    if row.get("malware_status") == "blocked":
+        raise HTTPException(422, detail={"error": "attachment_security_blocked"})
+
     if not _storage_configured():
         raise HTTPException(
             status_code=503,
@@ -769,3 +787,4 @@ def download_attachment(
             "X-Content-Type-Options": "nosniff",
         },
     )
+

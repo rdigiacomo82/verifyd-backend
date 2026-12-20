@@ -1,0 +1,91 @@
+"""Reviewed opt-in pre-parser path scanning for previously unguarded routes.
+
+This never changes application plan limits. Whole-file inspection uses the
+production private mailbox, not the legacy in-memory 32 MiB byte transport.
+The separately configured large mode remains bounded by the validated 500 MiB
+scanner limit. Unsupported files are explicitly counted, never called clean.
+"""
+from __future__ import annotations
+import hashlib
+import hmac
+import logging
+import os
+import threading
+import time
+from fastapi import HTTPException
+from upload_scanner.quarantine_mailbox import private_source, Pending
+
+MIB=1024*1024
+SMALL=32*MIB
+LARGE=500*MIB
+FLOWS=frozenset({"VIDEO","PHOTO","AUDIO","DOCS_BULK","TRUST_MAIL","DOCUMENT","WIDGET_VIDEO","VERIFY_SEAL"})
+BUSY=threading.BoundedSemaphore(1)
+LOG=logging.getLogger(__name__)
+
+def selected(flow):
+    return flow in FLOWS and os.getenv("VERIFYD_UPLOAD_SCAN_EXTENDED_PATHS","0")=="1"
+
+def limit():
+    return LARGE if os.getenv("VERIFYD_UPLOAD_SCAN_EXTENDED_LARGE","0")=="1" else SMALL
+
+def digest_file(path, expected_size):
+    with private_source(path) as (f,size):
+        if size!=expected_size:
+            raise ValueError("private upload changed")
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.sleep):
+    """Authenticate the scan verdict and bind it to the exact private source."""
+    if mailbox_factory is None:
+        from upload_scanner.quarantine_production_candidate import _mailbox
+        mailbox_factory=lambda:_mailbox("producer")
+    mailbox=mailbox_factory()
+    job=mailbox.submit(path,authorized_limit=limit())
+    deadline=clock()+290
+    while clock()<deadline:
+        try:
+            verdict=mailbox.verdict(job)
+            break
+        except Pending:
+            sleep(min(2,max(0,deadline-clock())))
+    else:
+        raise ValueError("inspection deadline")
+    try:
+        if verdict not in {"no_detection","blocked"}:
+            raise ValueError("inspection inconclusive")
+        if not hmac.compare_digest(digest_file(path,job.size),job.sha256):
+            raise ValueError("private upload changed")
+        return verdict
+    finally:
+        try: mailbox.store.cleanup_completed_job(job.job_id)
+        except Exception: pass
+
+def require(flow,path):
+    """Invoked only within the existing route, before any content parsing."""
+    from upload_scan_gate import _error
+    if not selected(flow):
+        return False
+    try:
+        with private_source(path) as (_,size):
+            if size<=0: raise ValueError("empty upload")
+        if size>limit():
+            LOG.warning("Uninspected upload above verified extended scan ceiling flow=%s",flow)
+            return False
+        if os.getenv("VERIFYD_UPLOAD_SCANNER_TRANSPORT")!="r2_production":
+            raise ValueError("private scanner not configured")
+        if not BUSY.acquire(blocking=False):
+            raise _error("upload_scan_unavailable",503)
+        try:
+            verdict=inspect(path)
+            if verdict=="blocked":
+                raise _error("upload_scan_blocked",422)
+            if verdict!="no_detection":
+                raise ValueError("inspection inconclusive")
+            return True
+        finally:
+            BUSY.release()
+    except HTTPException:
+        raise
+    except Exception:
+        LOG.warning("Extended upload inspection unavailable flow=%s",flow)
+        raise _error("upload_scan_unavailable",503) from None
