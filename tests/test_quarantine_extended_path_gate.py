@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 from pathlib import Path
@@ -47,6 +48,13 @@ class PathGate(unittest.TestCase):
     def test_reject_symlink(self):
         link=self.path.with_name("link");link.symlink_to(self.path)
         with self.assertRaises(HTTPException):gate.require("PHOTO",link)
+    def test_existing_route_hook_fail_closed_cleanup(self):
+        from upload_scan_gate import require_path_scan
+        with patch.object(gate,"inspect",return_value="blocked"):
+            with self.assertRaises(HTTPException) as error:
+                asyncio.run(require_path_scan("PHOTO",self.path,discard_on_error=True))
+            self.assertEqual(error.exception.status_code,422)
+            self.assertFalse(self.path.exists())
     def test_large_flag(self):
         with patch.dict(os.environ,{"VERIFYD_UPLOAD_SCAN_EXTENDED_LARGE":"1"}):self.assertEqual(gate.limit(),500*1024**2)
 
