@@ -483,6 +483,8 @@ app.include_router(trust_voice_messages_router)
 # Apple IAP routes: disabled until signed verifier, sandbox tests and notifications are configured.
 app.include_router(trust_voice_circle_apple_iap_router)
 app.include_router(trust_voice_circle_google_iap_router)
+from circle_web_billing import router as circle_web_router, PLAN as circle_web_plan
+app.include_router(circle_web_router)
 app.include_router(trust_voice_therapy_apple_iap_router)
 app.include_router(trust_voice_therapy_google_iap_router)
 
@@ -5084,6 +5086,9 @@ async def paypal_webhook(request: Request):
         plan_id    = resource.get("plan_id", "")
         sub_id     = resource.get("id", "")
 
+        # Circle uses linked-account verification. Never change a separate product by email.
+        if plan_id == circle_web_plan or (event_type.startswith("BILLING.SUBSCRIPTION.") and not plan_id):
+            return JSONResponse({"status": "outside legacy billing"}, status_code=200)
         # Extract subscriber email
         subscriber = resource.get("subscriber", {})
         email      = subscriber.get("email_address", "")
