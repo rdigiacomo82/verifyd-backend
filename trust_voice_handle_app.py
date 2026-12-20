@@ -10,7 +10,7 @@ import os
 from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from database import get_db
 from trust_voice_handle_registry_phase2 import (
@@ -42,8 +42,8 @@ class Registration(BaseModel):
     code: str = Field(min_length=6, max_length=12)
     handle: str = Field(min_length=3, max_length=25)
     display_name: str = Field(min_length=1, max_length=80)
-    adult_attestation: bool = False
-    confirm_registration: bool = False
+    adult_attestation: StrictBool = False
+    confirm_registration: StrictBool = False
 
 
 def _personal_identity(identity):

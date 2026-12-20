@@ -573,6 +573,8 @@ app.include_router(trust_voice_classrooms_router)
 app.include_router(trust_voice_classroom_library_router)
 app.include_router(trust_voice_classroom_invitations_router)
 app.include_router(trust_voice_classroom_quarantine_router)
+from trust_voice_classroom_files import router as classroom_files_router
+app.include_router(classroom_files_router)
 app.include_router(trust_voice_personal_coursework_router)
 app.include_router(trust_voice_classroom_tools_router)
 app.include_router(trust_voice_therapy_practice_router)
