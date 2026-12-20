@@ -140,3 +140,110 @@ class RecoveryRouteBoundaryTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+
+class ExistingEmailScanMetadataTests(unittest.TestCase):
+    def test_download_blocks_only_after_owner_check_and_before_storage(self):
+        tree=ast.parse((ROOT/"trust_voice_circle_email.py").read_text())
+        fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="download_file")
+        fn.decorator_list=[]; tree.body=[fn]
+        from typing import Optional
+        from fastapi import Header, Query
+        from fastapi.responses import StreamingResponse
+        db=Mock()
+        @contextmanager
+        def get_db():
+            yield db
+        client=Mock()
+        def fail(code,message,status):
+            raise HTTPException(status, detail=code)
+        ns={"Optional":Optional,"Header":Header,"Query":Query,"feature":lambda:None,
+            "_identity_from_bearer":lambda a:{"id":"owner-a"},"schema":lambda:None,
+            "get_db":get_db,"fail":fail,"re":re,
+            "_get_attachment_client":client,"TRUST_VOICE_BUCKET":"test-only",
+            "StreamingResponse":StreamingResponse}
+        exec(compile(tree,"<actual download route>","exec"),ns)
+        route=ns["download_file"]
+        db.cursor.return_value.fetchone.return_value=None
+        with self.assertRaises(HTTPException) as ctx:route("file-a","token",True)
+        self.assertEqual(ctx.exception.status_code,404)
+        client.assert_not_called()
+        for source in ("external","internal"):
+            db.cursor.return_value.fetchone.return_value={"owner_id":"owner-a","mail_id":"mail-a",
+                  "scan_status":"blocked","source":source}
+            with self.assertRaises(HTTPException) as ctx:route("file-a","token",True)
+            self.assertEqual(ctx.exception.status_code,422)
+            client.assert_not_called()
+
+    def test_direct_upload_marks_only_real_scanner_success(self):
+        tree=ast.parse((ROOT/"trust_voice_circle_email.py").read_text())
+        fn=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="upload_file")
+        fn.decorator_list=[]; tree.body=[fn]
+        from typing import Optional
+        from fastapi import Header, File, UploadFile
+        import tempfile
+        db=Mock(); client=Mock()
+        @contextmanager
+        def get_db():yield db
+        def fail(code,message,status):raise HTTPException(status,detail=code)
+        gate=AsyncMock()
+        ns={"Optional":Optional,"Header":Header,"File":File,"UploadFile":UploadFile,
+            "feature":lambda:None,"_identity_from_bearer":lambda a:{"id":"owner-a"},
+            "schema":lambda:None,"_storage_configured":lambda:True,"get_db":get_db,"fail":fail,
+            "os":os,"hashlib":hashlib,"uuid":uuid,"tempfile":tempfile,
+            "ALLOWED_FILES":{".txt"},"MAX_FILE_BYTES":1024,
+            "require_bytes_scan":gate,"validate_attachment_content":lambda *a,**k:{"content_type":"text/plain"},
+            "_get_attachment_client":lambda:client,"TRUST_VOICE_BUCKET":"test-only","utc":lambda:"synthetic"}
+        exec(compile(tree,"<actual upload route>","exec"),ns)
+        file=SimpleNamespace(filename="synthetic.txt",content_type="text/plain",read=AsyncMock(return_value=b"synthetic"))
+        for result,want in ((False,False),(True,True)):
+            db.reset_mock(); gate.return_value=result
+            asyncio.run(ns["upload_file"](file,"token"))
+            statements=[x.args[0] for x in db.cursor.return_value.execute.call_args_list]
+            self.assertEqual(any("SET scan_status='clean'" in x for x in statements),want)
+        gate.side_effect=HTTPException(422)
+        client.reset_mock()
+        with self.assertRaises(HTTPException):asyncio.run(ns["upload_file"](file,"token"))
+        client.put_object.assert_not_called()
+import hashlib
+import unittest
+from unittest.mock import AsyncMock, Mock
+from upload_scanner.legacy_email_audit import inspect, run, BUCKET
+
+class TestLegacyScan(unittest.TestCase):
+    def setUp(self):
+        self.raw=b"synthetic fixture"
+        fid="tvcfile_"+"a"*32
+        self.row=(fid,"circle-email/owner/"+fid+".txt",len(self.raw),hashlib.sha256(self.raw).hexdigest())
+        self.client=Mock()
+        self.meta={"ETag":'"abc"', "ContentLength":len(self.raw)}
+        self.client.head_object.return_value=self.meta
+        self.body=Mock()
+        self.body.read.return_value=self.raw
+        self.client.get_object.return_value={**self.meta,"Body":self.body}
+        self.scan=AsyncMock(return_value=True)
+
+    def test_exact_object(self):
+        self.assertEqual(inspect(self.row,self.client,self.scan),"no_detection")
+        self.scan.assert_awaited_once_with("CIRCLE_EMAIL",self.raw)
+        self.client.get_object.assert_called_once_with(Bucket=BUCKET,Key=self.row[1],IfMatch='"abc"')
+        self.body.close.assert_called_once()
+
+    def test_wrong_hash_never_scans(self):
+        self.body.read.return_value=b"x"*len(self.raw)
+        self.assertEqual(inspect(self.row,self.client,self.scan),"digest_mismatch")
+        self.scan.assert_not_awaited()
+
+    def test_wrong_bucket_never_reads(self):
+        self.assertEqual(inspect(self.row,self.client,self.scan,"unrelated-bucket"),"invalid_metadata")
+        self.client.head_object.assert_not_called()
+
+    def test_changed_version_never_accepted(self):
+        self.client.head_object.side_effect=[self.meta,{**self.meta,"ETag":'"def"'}]
+        self.assertEqual(inspect(self.row,self.client,self.scan),"changed_during_scan")
+
+    def test_blocked_or_outage_does_not_pass(self):
+        from fastapi import HTTPException
+        for status,label in [(422,"blocked"),(503,"scanner_unavailable")]:
+            self.scan.side_effect=HTTPException(status)
+            self.assertEqual(inspect(self.row,self.client,self.scan),label)
+
