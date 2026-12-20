@@ -141,12 +141,13 @@ class GreetingDelivery(TestCase):
         from time import perf_counter
         import upload_scan_gate as gate
         from upload_scanner.quarantine_production_candidate import scan_for_flow
-        from upload_scanner.staging_runtime import synthetic_scan, EICAR
+        from upload_scanner.staging_runtime import EICAR
+        from upload_scanner.service import scan_file
+        from upload_scanner.quarantine_gate_transport import _scan_fixed_payload
         from test_quarantine_gate_transport import TransportTests
         fixture = TransportTests("test_real_engine_through_existing_gate")
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        fixture.poller.scan = synthetic_scan
         fixture.poller.scanner_limit = MAX_BYTES = 3 * 1024 * 1024
         flags = patch.dict(os.environ, {
             "VERIFYD_UPLOAD_SCANNER_TRANSPORT": "r2_production",
@@ -161,9 +162,18 @@ class GreetingDelivery(TestCase):
         # Preserve the production flow/size checks, but route the signed
         # request and verdict through the disposable local mailbox.
         def local_scan(flow, payload):
+            def disk_transport(data, *, mailbox_factory, on_completed):
+                # The staging adapter only accepts three tiny fixed fixtures.
+                # Use the same underlying signed transport, still in a local
+                # temporary DiskStore, with an exact fixture allowlist below.
+                def wait(seconds):
+                    fixture.elapsed += seconds
+                    fixture.poller.tick()
+                return _scan_fixed_payload(data, mailbox_factory=mailbox_factory,
+                    clock=lambda: fixture.elapsed, sleep=wait)
             return scan_for_flow(flow, payload,
                 mailbox_factory=lambda role: fixture.producer,
-                transport=lambda data, **kwargs: fixture.bridge(data))
+                transport=disk_transport)
         # Standard PCM WAV exactly at the route's 3 MiB ceiling.
         buffer = io.BytesIO()
         with wave.open(buffer, "wb") as audio:
@@ -173,6 +183,16 @@ class GreetingDelivery(TestCase):
             audio.writeframes(b"\x00" * (MAX_BYTES - 44))
         clean = buffer.getvalue()
         self.assertEqual(len(clean), MAX_BYTES)
+        # Only the exact generated WAV and standard harmless test signature
+        # may reach the real scanner in this test. No staging/runtime policy
+        # is relaxed, and no production mailbox or credentials are used.
+        def exact_fixture_scan(path):
+            if path.stat().st_size not in (len(clean), len(EICAR)):
+                return "inconclusive"
+            if path.read_bytes() not in (clean, EICAR):
+                return "inconclusive"
+            return scan_file(path)
+        fixture.poller.scan = exact_fixture_scan
         self.body.read.return_value = clean
         self.client.get_object.return_value["ContentLength"] = len(clean)
         with patch("upload_scanner.quarantine_production_candidate.scan_for_flow",
