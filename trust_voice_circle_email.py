@@ -451,6 +451,7 @@ def recover_inbound_attachments(
     from trust_voice_circle_email_transport import (
         fetch_inbound_attachment_files, persist_inbound_attachments
     )
+    import os
     recovery_scan = os.getenv('VERIFYD_CIRCLE_EMAIL_RECOVERY_SCAN_ENFORCED', '0').strip()
     if recovery_scan not in ('0','1'):
         fail('inbound_attachment_scan_unavailable','Security inspection is temporarily unavailable.',503)
@@ -801,4 +802,5 @@ async def _notify_recipient(identity_id,mail_id):
 # Independent signed Resend inbound webhook router; no main.py edits needed.
 from trust_voice_circle_email_inbound import router as inbound_router
 router.include_router(inbound_router)
+
 
