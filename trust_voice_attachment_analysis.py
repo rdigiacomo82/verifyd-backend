@@ -402,6 +402,11 @@ def process_trust_voice_attachment_analysis(
                 "error": "attachment_not_found",
             }
 
+        if row.get("malware_status") == "blocked":
+            result = {"error": "attachment_security_blocked"}
+            _set_analysis_state(attachment_id, "failed", result)
+            return {"ok": False, **result}
+
         _set_analysis_state(
             attachment_id,
             "analyzing",
@@ -616,6 +621,9 @@ def queue_attachment_analysis(
         attachment_id,
         identity["id"],
     )
+
+    if row.get("malware_status") == "blocked":
+        raise HTTPException(422, detail={"error": "attachment_security_blocked"})
 
     current = str(
         row.get("analysis_status")
