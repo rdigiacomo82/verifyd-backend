@@ -310,21 +310,30 @@ def persist_inbound_attachments(db, *, files: list[dict], owner_id: str,
                 raise HTTPException(503, detail={"error":"inbound_attachment_scan_unavailable"})
             # Existing schema uses clean to mean a successful malware scan,
             # not a guarantee that the external file is safe.
-            scan_status = "clean" if require_scanned else "not_scanned"
             client.put_object(
                 Bucket=TRUST_VOICE_BUCKET, Key=storage_key, Body=raw,
                 ContentType="application/octet-stream",
                 ContentDisposition="attachment",
             )
             created.append(storage_key)
-            db.cursor().execute(
-                """INSERT INTO verifyd_circle_email_files
-                (file_id,owner_id,mail_id,filename,content_type,storage_key,
-                 byte_size,sha256,created_at,source,scan_status)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'external',%s)""",
-                (fid,owner_id,mail_id,name,file["content_type"],storage_key,
-                 len(raw),digest,stamp,scan_status),
-            )
+            if require_scanned:
+                db.cursor().execute(
+                    """INSERT INTO verifyd_circle_email_files
+                    (file_id,owner_id,mail_id,filename,content_type,storage_key,
+                     byte_size,sha256,created_at,source,scan_status)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'external','clean')""",
+                    (fid,owner_id,mail_id,name,file["content_type"],storage_key,
+                     len(raw),digest,stamp),
+                )
+            else:
+                db.cursor().execute(
+                    """INSERT INTO verifyd_circle_email_files
+                    (file_id,owner_id,mail_id,filename,content_type,storage_key,
+                     byte_size,sha256,created_at,source,scan_status)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'external','not_scanned')""",
+                    (fid,owner_id,mail_id,name,file["content_type"],storage_key,
+                     len(raw),digest,stamp),
+                )
     except Exception:
         for key in created:
             try:
@@ -333,3 +342,4 @@ def persist_inbound_attachments(db, *, files: list[dict], owner_id: str,
                 log.warning("Circle mail orphaned inbound R2 object cleanup failed")
         raise
     return created
+
