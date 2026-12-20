@@ -25,12 +25,26 @@ NETWORK_GUARD = str(Path(__file__).with_name("scan_network_guard.py"))
 
 
 def scan_file(path):
+    return _scan_file(path, "32M", "128M", SCAN_TIMEOUT_SECONDS)
+
+
+def scan_file_large(path):
+    """Experimental private worker only; HTTP admission remains 32 MiB."""
+    try:
+        if not 0 < path.stat().st_size <= 500 * 1024 * 1024:
+            return "inconclusive"
+    except OSError:
+        return "inconclusive"
+    return _scan_file(path, "512M", "1024M", 240)
+
+
+def _scan_file(path, max_file, max_scan, timeout):
     # Alert on encrypted containers and certain scan-limit conditions, instead
     # of treating them as harmless. Never ask ClamAV to execute/move files.
     cmd = [
         sys.executable, "-I", NETWORK_GUARD, "--no-summary", "--alert-encrypted=yes",
         "--alert-exceeds-max=yes", "--fail-if-cvd-older-than=2",
-        "--max-filesize=32M", "--max-scansize=128M",
+        "--max-filesize="+max_file, "--max-scansize="+max_scan,
         "--max-files=1000", "--max-recursion=8",
         "--follow-file-symlinks=0", "--follow-dir-symlinks=0",
         str(path),
@@ -38,7 +52,7 @@ def scan_file(path):
     try:
         result = subprocess.run(
             cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, timeout=SCAN_TIMEOUT_SECONDS,
+            stderr=subprocess.DEVNULL, timeout=timeout,
             check=False, cwd=str(path.parent),
             env={"PATH": "/usr/bin:/bin", "HOME": str(path.parent),
                  "TMPDIR": str(path.parent), "LANG": "C"},
@@ -124,4 +138,5 @@ def create_app(*, token=None, scanner=scan_file):
 
 
 app = create_app()
+
 

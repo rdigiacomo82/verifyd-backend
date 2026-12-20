@@ -1,17 +1,13 @@
 """One-shot synthetic large-file engine probe. No customer files or ingress.
 Does not change the existing 32 MiB production admission candidate.
 """
-import os
 from pathlib import Path
-import subprocess
-import sys
 import tempfile
 import time
 import wave
 import zipfile
 
 from upload_scanner.staging_runtime import EICAR
-from upload_scanner.service import NETWORK_GUARD
 
 MIB=1024*1024
 
@@ -34,20 +30,9 @@ def make_wave(path, size):
         assert f.getnframes()==frames and f.getnchannels()==2
 
 def inspect(path):
-    # Candidate scanner settings only for controlled fixtures, not live files.
-    # 512 MiB ceiling covers 500 MiB entitlement in this probe; archives have
-    # additional decompression/recursion limits, not a promise to accept all ZIPs.
-    cmd=[sys.executable,"-I",NETWORK_GUARD,"--no-summary","--alert-encrypted=yes",
-         "--alert-exceeds-max=yes","--fail-if-cvd-older-than=2",
-         "--max-filesize=512M","--max-scansize=1024M","--max-files=1000",
-         "--max-recursion=8","--follow-file-symlinks=0","--follow-dir-symlinks=0",str(path)]
-    try:
-        p=subprocess.run(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,timeout=240,check=False,cwd=str(path.parent),
-            env={"PATH":"/usr/bin:/bin","HOME":str(path.parent),"TMPDIR":str(path.parent),"LANG":"C"})
-        return {0:"no_detection",1:"blocked"}.get(p.returncode,"inconclusive")
-    except (OSError,subprocess.TimeoutExpired):
-        return "inconclusive"
+    # Exercise the exact dormant whole-file worker implementation.
+    from upload_scanner.service import scan_file_large
+    return scan_file_large(path)
 
 def run():
     with tempfile.TemporaryDirectory(prefix="verifyd-large-synthetic-") as d:
@@ -77,3 +62,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+
