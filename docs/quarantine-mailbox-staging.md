@@ -82,3 +82,32 @@ The Registry tests source-scoped ownership at the protocol level only.
 Provider jobs, production API endpoints, database role/membership ACLs, user
 interface, authentication, and mobile-device end-to-end flows still require
 real staging tests. No tests here use user data or production credentials.
+
+## PostgreSQL admission candidate (additional isolated validation)
+The additive migration `upload_scanner/sql/quarantine_admission_candidate.sql`
+is for a disposable CI database first. It is not installed in production.
+`upload_scanner/quarantine_admission.py` records the authenticated app,
+owner, resource, source, exact digest, size and expiry. It verifies the
+signed verdict and downloads a verified private snapshot before acquiring the
+transactional lock; it repeats authorization and validates the locked job
+before a single DB-only consume. Consume rolls back with the application
+transaction on any exception. The test runs every combination of seven
+app labels and seven source types, checks cross-app/owner/resource denial,
+pending/blocked and revocation denial, and concurrent replay/rollback.
+These are synthetic authorization tests, NOT seven working app endpoints.
+The authorization callback MUST lock the existing domain ACL records in
+the same PostgreSQL transaction. No live ACL implementation, submission
+idempotency, durable outbox, or worker-side delivery is wired. External
+network operations and file publication are not allowed inside the consume
+callback. Orphan, quota, cleanup and retry policies must be implemented
+and tested before production admission. The test uses only an isolated
+loopback PostgreSQL fixture, not production DB settings.
+
+Permanent storage: a new, separate production quarantine bucket may be
+created empty with public access disabled; do not permit application
+traffic until production mailbox transport, worker and all admission paths
+are implemented, signed verdict key rotation and storage retention are
+validated, and existing entitlements are preserved. Provision independent
+bucket-only S3 credentials for each role. Never copy staging credentials or
+existing app-wide storage tokens. The current transport remains validation-
+bucket-only by design. Do not insert secrets into this repository.
