@@ -499,6 +499,47 @@ class ClassroomPostgresTests(unittest.TestCase):
                 authorization=self.bearer(self.teacher))
 
 
+    def test_10_school_invitations_require_owner_permission(self):
+        from fastapi import HTTPException
+        from trust_voice_permissions import ensure_trust_circle_schema
+        with patch.dict(os.environ, {"VERIFYD_CIRCLE_CLASSROOM_INVITES_ENABLED":"1"}):
+            ensure_trust_circle_schema()
+            invites=load("trust_voice_classroom_invitations","trust_voice_classroom_invitations.py")
+            teacher=self.bearer(self.teacher)
+            student=self.bearer(self.student)
+            other=self.bearer(self.other)
+            with db() as conn:
+                conn.cursor().execute("""INSERT INTO verifyd_trust_circle_members
+                    (owner_identity_id,member_identity_id,contact_type,created_at,updated_at)
+                    VALUES (%s,%s,'person',%s,%s)
+                    ON CONFLICT (owner_identity_id,member_identity_id) DO NOTHING""",
+                    (self.teacher,self.student,datetime.now(timezone.utc).isoformat(),
+                     datetime.now(timezone.utc).isoformat()))
+            for band in ("3-5","Adult","Custom"):
+                cid=self.c.create_class(self.c.ClassCreate(
+                    title="Permission test",subject="Math",grade_band=band),teacher)["class_id"]
+                try:
+                    iid=invites.send_class_invitations(cid,
+                        invites.InviteSelection(student_ids=[self.student]),teacher)["invitations"][0]["invitation_id"]
+                    permission=invites.SchoolPermission(school_permission_confirmed=True)
+                    accept=invites.AcceptInvitation(student_acceptance=True)
+                    with self.assertRaises(HTTPException):
+                        invites.accept_class_invitation(iid,accept,student)
+                    with self.assertRaises(HTTPException):
+                        invites.record_school_permission(cid,iid,permission,student)
+                    if band=="3-5":
+                        invites.record_school_permission(cid,iid,permission,teacher)
+                        with self.assertRaises(HTTPException):
+                            invites.accept_class_invitation(iid,accept,other)
+                        self.assertTrue(invites.accept_class_invitation(iid,accept,student)["joined"])
+                        with self.assertRaises(HTTPException):
+                            invites.accept_class_invitation(iid,accept,student)
+                    else:
+                        with self.assertRaises(HTTPException):
+                            invites.record_school_permission(cid,iid,permission,teacher)
+                finally:
+                    self.c.delete_teacher_class(cid,teacher)
+
     def test_09_circle_invitation_and_selected_assignment_isolation(self):
         """End-to-end DB: two invitees accept; only selected student sees and submits one assignment."""
         from fastapi import HTTPException

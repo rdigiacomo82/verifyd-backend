@@ -1,6 +1,6 @@
 """Classroom invitations from teacher-owned Trust Circle contacts.
 
-Optional, fail-closed pilot. Only the invited adult account may accept. Invitations
+Optional, fail-closed pilot. Only the invited account may accept. K-12 students require a teacher permission record. Invitations
 are NOT Circle membership, and Circle membership alone never enrolls anyone.
 Legacy class codes remain on the server for clients not using this UI.
 
@@ -15,16 +15,29 @@ from typing import Optional, Literal
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from database import get_db
-from trust_voice_classrooms import _identity, _schema as classroom_schema, _teacher, _approved_teacher, _teacher_allowed
+from trust_voice_classrooms import _operator_teacher, _identity, _schema as classroom_schema, _teacher, _approved_teacher, _teacher_allowed
 from trust_voice_permissions import ensure_trust_circle_schema
 from trust_voice_blocking import identities_blocked
 
 router = APIRouter(prefix='/trust-voice/classroom', tags=['Circle Classroom Invitations'])
 _READY = False
 _LOCK = threading.Lock()
+
+
+_SCHOOL_BANDS = frozenset(('K-2','3-5','6-8','9-12'))
+
+
+def _school_owner(cur, class_id, teacher_id):
+    if not _operator_teacher(teacher_id):
+        raise HTTPException(403,detail={'error':'school_teacher_required'})
+    cur.execute('SELECT grade_band FROM verifyd_circle_classes WHERE class_id=%s AND teacher_id=%s',
+                (class_id,teacher_id))
+    row=cur.fetchone()
+    if not row or row['grade_band'] not in _SCHOOL_BANDS:
+        raise HTTPException(403,detail={'error':'school_class_required'})
 
 
 def invites_enabled() -> bool:
@@ -63,6 +76,8 @@ def _schema():
                 responded_at TIMESTAMPTZ,
                 UNIQUE(class_id,student_id)
             )''')
+            cur.execute('''ALTER TABLE verifyd_circle_class_invitations
+                ADD COLUMN IF NOT EXISTS school_permission_at TIMESTAMPTZ''')
             cur.execute('''CREATE INDEX IF NOT EXISTS idx_circle_invites_recipient
                 ON verifyd_circle_class_invitations(student_id,status,expires_at)''')
             cur.execute('''CREATE TABLE IF NOT EXISTS verifyd_circle_assignment_audiences (
@@ -80,6 +95,7 @@ def _schema():
 
 
 class InviteSelection(BaseModel):
+    school_permission_confirmed: StrictBool = False
     student_ids: list[str] = Field(min_length=1, max_length=30)
 
     @classmethod
@@ -88,7 +104,35 @@ class InviteSelection(BaseModel):
 
 
 class AcceptInvitation(BaseModel):
-    adult_attestation: bool = False
+    adult_attestation: StrictBool = False
+    student_acceptance: StrictBool = False
+
+
+class SchoolPermission(BaseModel):
+    school_permission_confirmed: StrictBool
+
+
+@router.post('/classes/{class_id}/invitations/{invitation_id}/school-permission')
+def record_school_permission(class_id: str, invitation_id: str, payload: SchoolPermission,
+                             authorization: Optional[str] = Header(default=None)):
+    """Teacher attestation to existing permissions, never a student or parent signature."""
+    _require_invites()
+    teacher_id = _identity(authorization)
+    if not payload.school_permission_confirmed:
+        raise HTTPException(422,detail={'error':'school_permission_required'})
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        _teacher(cur,class_id,teacher_id)
+        _school_owner(cur,class_id,teacher_id)
+        cur.execute("""UPDATE verifyd_circle_class_invitations
+            SET school_permission_at=COALESCE(school_permission_at,NOW())
+            WHERE invitation_id=%s AND class_id=%s AND teacher_id=%s
+            AND status='pending' AND expires_at>NOW() RETURNING invitation_id""",
+            (invitation_id,class_id,teacher_id))
+        if not cur.fetchone():
+            raise HTTPException(409,detail={'error':'invitation_no_longer_available'})
+    return {'permission_recorded':True}
 
 
 @router.get('/invites/contacts')
@@ -130,6 +174,8 @@ def send_class_invitations(class_id: str, payload: InviteSelection,
     with get_db() as conn:
         cur = conn.cursor()
         _teacher(cur, class_id, teacher_id)
+        if payload.school_permission_confirmed:
+            _school_owner(cur,class_id,teacher_id)
         cur.execute('''SELECT count(*) AS n FROM verifyd_circle_class_invitations
             WHERE teacher_id=%s AND created_at > NOW() - INTERVAL '24 hours' ''', (teacher_id,))
         if cur.fetchone()['n'] + len(payload.student_ids) > 50:
@@ -149,12 +195,12 @@ def send_class_invitations(class_id: str, payload: InviteSelection,
             if existing and existing['status'] == 'approved':
                 continue
             cur.execute('''INSERT INTO verifyd_circle_class_invitations
-                (invitation_id,class_id,teacher_id,student_id)
-                VALUES (%s,%s,%s,%s)
+                (invitation_id,class_id,teacher_id,student_id,school_permission_at)
+                VALUES (%s,%s,%s,%s,CASE WHEN %s THEN NOW() ELSE NULL END)
                 ON CONFLICT (class_id,student_id) DO UPDATE SET
-                    invitation_id=EXCLUDED.invitation_id, status='pending',
+                    invitation_id=EXCLUDED.invitation_id, status='pending', school_permission_at=EXCLUDED.school_permission_at,
                     created_at=NOW(), expires_at=NOW() + INTERVAL '14 days', responded_at=NULL
-                RETURNING invitation_id''', (f'tvinv_{uuid.uuid4().hex}',class_id,teacher_id,student_id))
+                RETURNING invitation_id''', (f'tvinv_{uuid.uuid4().hex}',class_id,teacher_id,student_id,payload.school_permission_confirmed))
             row = cur.fetchone()
             if row:
                 sent.append({'student_id': student_id, 'invitation_id': row['invitation_id']})
@@ -171,7 +217,7 @@ def sent_class_invitations(class_id: str, authorization: Optional[str] = Header(
         cur = conn.cursor()
         _teacher(cur,class_id,teacher_id)
         cur.execute('''SELECT inv.invitation_id,inv.status,inv.student_id,i.handle,
-                  inv.created_at,inv.expires_at
+                  inv.created_at,inv.expires_at,inv.school_permission_at IS NOT NULL AS school_permission_recorded
             FROM verifyd_circle_class_invitations inv
             JOIN verifyd_identities i ON i.id=inv.student_id
             WHERE inv.class_id=%s ORDER BY inv.created_at DESC LIMIT 200''', (class_id,))
@@ -187,6 +233,7 @@ def incoming_class_invitations(authorization: Optional[str] = Header(default=Non
     with get_db() as conn:
         cur = conn.cursor()
         cur.execute('''SELECT inv.invitation_id, inv.created_at, inv.expires_at,
+                inv.school_permission_at IS NOT NULL AS school_permission_recorded,
                 c.class_id,c.title,c.subject,c.grade_band,
                 i.handle AS teacher_handle
             FROM verifyd_circle_class_invitations inv
@@ -203,12 +250,20 @@ def accept_class_invitation(invitation_id: str, payload: AcceptInvitation,
                             authorization: Optional[str] = Header(default=None)):
     _require_invites()
     student_id = _identity(authorization)
-    if not payload.adult_attestation:
+    if not (payload.adult_attestation or payload.student_acceptance):
         raise HTTPException(422, detail={'error': 'adult_join_attestation_required'})
     _schema()
+    # Resolve only the authenticated invitee's teacher before checking blocks.
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT teacher_id FROM verifyd_circle_class_invitations
+            WHERE invitation_id=%s AND student_id=%s""",(invitation_id,student_id))
+        owner=cur.fetchone()
+    if not owner or identities_blocked(owner['teacher_id'],student_id):
+        raise HTTPException(404,detail={'error':'invitation_not_found'})
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute('''SELECT inv.class_id,inv.teacher_id,inv.status,inv.expires_at,
+        cur.execute('''SELECT inv.class_id,inv.teacher_id,inv.status,inv.expires_at,inv.school_permission_at,
                 c.grade_band FROM verifyd_circle_class_invitations inv
             JOIN verifyd_circle_classes c ON c.class_id=inv.class_id
             WHERE inv.invitation_id=%s AND inv.student_id=%s FOR UPDATE OF inv''', (invitation_id,student_id))
@@ -219,6 +274,11 @@ def accept_class_invitation(invitation_id: str, payload: AcceptInvitation,
             raise HTTPException(409, detail={'error': 'invitation_no_longer_available'})
         if not _teacher_allowed(row['teacher_id'],cur):
             raise HTTPException(403, detail={'error': 'teacher_not_active'})
+        if payload.student_acceptance:
+            if payload.adult_attestation or row['grade_band'] not in _SCHOOL_BANDS:
+                raise HTTPException(422,detail={'error':'adult_join_attestation_required'})
+            if not row['school_permission_at'] or not _operator_teacher(row['teacher_id']):
+                raise HTTPException(403,detail={'error':'school_permission_required'})
         # Do not auto-enroll a formerly trusted contact after removal from the Circle.
         cur.execute('''SELECT 1 FROM verifyd_trust_circle_members WHERE
             owner_identity_id=%s AND member_identity_id=%s AND contact_type='person' ''',

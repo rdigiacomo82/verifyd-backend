@@ -290,6 +290,17 @@ async def lifespan(app: FastAPI):
     start_push_scheduler()
     log.info("VeriFYD startup complete")
 
+    # Local signing check only. No outbound requests or device data.
+    try:
+        from trust_voice_native_calls import configured as _apns_ready, _provider_token
+        if _apns_ready():
+            _provider_token()
+            log.warning("APNS_PREFLIGHT local_signing=ok")
+        else:
+            log.warning("APNS_PREFLIGHT configuration=incomplete")
+    except Exception as exc:
+        log.warning("APNS_PREFLIGHT local_signing=failed kind=%s", type(exc).__name__)
+
     # Optional Circle FCM credential check; OFF by default. This does not
     # deliver notifications, register devices, or change Android call flags.
     # Use a thread so temporary Google/API delays cannot delay app startup.
@@ -7239,5 +7250,4 @@ try:
     print("[verifyd-lens] cloud routes enabled")
 except Exception as exc:
     print(f"[verifyd-lens] cloud routes not enabled: {exc}")
-
 
