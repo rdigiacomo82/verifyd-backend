@@ -34,8 +34,10 @@ FUNCTIONS = {
     "TRUST_MAIL": "process_trust_mail_job",
 }
 CONSUMERS = {
-    "srv-d6jnn0ftskes73arldc0": "verifyd-backend worker",
-    "srv-d8bjb9beo5us738npm4g": "verifyd-backend-docker-workder",
+    # Render keeps the original internal service name after a display rename.
+    # Match the immutable ID AND either verified alias; no wildcard.
+    "srv-d6jnn0ftskes73arldc0": frozenset({"verifyd-backend worker", "verifyd-backend-3asv"}),
+    "srv-d8bjb9beo5us738npm4g": frozenset({"verifyd-backend-docker-workder"}),
 }
 DOMAIN = b"queued-upload-v1"
 WAIT_SECONDS = 300
@@ -127,7 +129,8 @@ def parse_delegated_descriptor(blob,public,*,job_id,owner,filename,suppress_emai
         raise Rejected("invalid delegated queue binding") from None
 
 def _delegated_consumer():
-    if os.getenv("VERIFYD_QUEUE_QUARANTINE_CONSUMER")!="1" or CONSUMERS.get(os.getenv("RENDER_SERVICE_ID"))!=os.getenv("RENDER_SERVICE_NAME") or os.getenv("RENDER_SERVICE_ID") not in CONSUMERS:
+    allowed_names=CONSUMERS.get(os.getenv("RENDER_SERVICE_ID"),frozenset())
+    if os.getenv("VERIFYD_QUEUE_QUARANTINE_CONSUMER")!="1" or os.getenv("RENDER_SERVICE_NAME") not in allowed_names:
         raise Rejected("delegated consumer identity mismatch")
     if any(os.getenv("VERIFYD_PRODUCTION_"+role+"_"+suffix)
            for role in ("PRODUCER","SCANNER","CONSUMER") for suffix in ("ACCESS_KEY","SECRET_KEY")):

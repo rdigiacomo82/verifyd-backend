@@ -104,6 +104,12 @@ class DelegationTests(unittest.TestCase):
              "RENDER_SERVICE_NAME":"verifyd-backend worker","VERIFYD_QUEUE_QUARANTINE_REQUEST_PUBLIC_HEX":self.rpub,
              "VERIFYD_QUEUE_QUARANTINE_RESULT_PUBLIC_HEX":self.spub}
         with patch.dict(os.environ,env,clear=True):self.assertEqual(q._delegated_consumer(),(self.rpub,self.spub))
+        with patch.dict(os.environ,{**env,"RENDER_SERVICE_NAME":"verifyd-backend-3asv"},clear=True):
+            self.assertEqual(q._delegated_consumer(),(self.rpub,self.spub))
+        with patch.dict(os.environ,{**env,"RENDER_SERVICE_ID":"srv-unrelated","RENDER_SERVICE_NAME":"verifyd-backend-3asv"},clear=True):
+            with self.assertRaises(Rejected):q._delegated_consumer()
+        with patch.dict(os.environ,{**env,"RENDER_SERVICE_NAME":"unrelated-worker"},clear=True):
+            with self.assertRaises(Rejected):q._delegated_consumer()
         with patch.dict(os.environ,{**env,"VERIFYD_PRODUCTION_PRODUCER_SECRET_KEY":"c"*64},clear=True):
             with self.assertRaises(Rejected):q._delegated_consumer()
 
