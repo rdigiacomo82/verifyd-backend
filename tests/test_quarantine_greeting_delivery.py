@@ -7,7 +7,7 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi import Header, HTTPException
 from fastapi.responses import Response, StreamingResponse
@@ -129,6 +129,72 @@ class GreetingDelivery(TestCase):
             with self.assertRaises(HTTPException) as err:self.caller()
             self.assertEqual(err.exception.status_code,503)
             self.scan.assert_awaited_once()
+
+    @skipUnless(os.getenv("VERIFYD_TEST_REAL_MAILBOX_ENGINE") == "1",
+                                     "disposable real engine only")
+    def test_real_signed_engine_route_cold_warm_and_blocked(self):
+        # Exercise actual route function bodies and the real byte gate; the only
+        # substitutes are synthetic identities/object storage and a disk mailbox.
+        # Do not use production storage, credentials or live accounts.
+        import io
+        import wave
+        from time import perf_counter
+        import upload_scan_gate as gate
+        from upload_scanner.quarantine_production_candidate import scan_for_flow
+        from upload_scanner.staging_runtime import synthetic_scan, EICAR
+        from test_quarantine_gate_transport import TransportTests
+        fixture = TransportTests("test_real_engine_through_existing_gate")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.poller.scan = synthetic_scan
+        fixture.poller.scanner_limit = MAX_BYTES = 3 * 1024 * 1024
+        flags = patch.dict(os.environ, {
+            "VERIFYD_UPLOAD_SCANNER_TRANSPORT": "r2_production",
+            "VERIFYD_UPLOAD_SCAN_VOICEMAIL_GREETING": "1",
+            "VERIFYD_VOICEMAIL_GREETING_DELIVERY_SCAN": "1",
+            "VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE": "1",
+        })
+        flags.start()
+        self.addCleanup(flags.stop)
+        self.enabled.side_effect = gate.enabled
+        self.scan.side_effect = gate.require_bytes_scan
+        # Preserve the production flow/size checks, but route the signed
+        # request and verdict through the disposable local mailbox.
+        def local_scan(flow, payload):
+            return scan_for_flow(flow, payload,
+                mailbox_factory=lambda role: fixture.producer,
+                transport=lambda data, **kwargs: fixture.bridge(data))
+        # Standard PCM WAV exactly at the route's 3 MiB ceiling.
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(16000)
+            audio.writeframes(b"\x00" * (MAX_BYTES - 44))
+        clean = buffer.getvalue()
+        self.assertEqual(len(clean), MAX_BYTES)
+        self.body.read.return_value = clean
+        self.client.get_object.return_value["ContentLength"] = len(clean)
+        with patch("upload_scanner.quarantine_production_candidate.scan_for_flow",
+                   side_effect=local_scan) as scanner:
+            start = perf_counter()
+            self.assertEqual(self.caller().body, clean)
+            cold = perf_counter() - start
+            start = perf_counter()
+            self.assertEqual(self.caller().body, clean)
+            warm = perf_counter() - start
+            scanner.assert_called_once()
+            self.assertEqual(self.auth.call_count, 4)
+            self.body.read.return_value = EICAR
+            self.client.get_object.return_value["ContentLength"] = len(EICAR)
+            start = perf_counter()
+            with self.assertRaises(HTTPException) as err:
+                self.caller()
+            self.assertEqual(err.exception.status_code, 422)
+            blocked = perf_counter() - start
+            self.assertEqual(scanner.call_count, 2)
+            self.assertEqual(len(self.cache), 1)
+        print(f"VERIFYD_GREETING_ISOLATED_REAL_ENGINE cold={cold:.3f}s warm={warm:.3f}s blocked={blocked:.3f}s", flush=True)
 
     def test_cache_bounded_and_changed_version_rescanned(self):
         with patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE":"1"}):

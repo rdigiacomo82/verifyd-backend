@@ -37,7 +37,8 @@ jobs:
             -e VERIFYD_TEST_REAL_MAILBOX_ENGINE=1 \
             -v "$PWD/upload_scan_gate.py:/app/upload_scan_gate.py:ro" \
             -v "$PWD/tests:/app/tests:ro" \
-            --entrypoint python verifyd-large-scan-probe -c 'from upload_scanner.start import refresh; assert refresh(); from upload_scanner.large_fixture_probe import run; run(); import sys, unittest; sys.path.insert(0,"/app/tests"); suite=unittest.defaultTestLoader.loadTestsFromName("test_quarantine_gate_transport.TransportTests.test_real_engine_through_existing_gate"); assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()'
+            -v "$PWD/trust_voice_voicemail_greetings.py:/app/trust_voice_voicemail_greetings.py:ro" \
+            --entrypoint python verifyd-large-scan-probe -c 'from upload_scanner.start import refresh; assert refresh(); from upload_scanner.large_fixture_probe import run; run(); import sys, unittest; sys.path.insert(0,"/app/tests"); suite=unittest.defaultTestLoader.loadTestsFromNames(["test_quarantine_gate_transport.TransportTests.test_real_engine_through_existing_gate","test_quarantine_greeting_delivery.GreetingDelivery.test_real_signed_engine_route_cold_warm_and_blocked"]); assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()'
 
   postgres-admission:
     runs-on: ubuntu-latest
