@@ -452,7 +452,7 @@ async def send_attachment(
                 },
             )
 
-        await require_path_scan("CIRCLE_ATTACHMENT", temp_path)
+        scan_verified = await require_path_scan("CIRCLE_ATTACHMENT", temp_path)
 
         try:
             validated_content = validate_attachment_content(
@@ -596,6 +596,12 @@ async def send_attachment(
                     ),
                 )
 
+                if scan_verified is True:
+                    cur.execute(
+                        "UPDATE verifyd_voice_attachments SET malware_status='clean' WHERE attachment_id=%s AND sha256=%s",
+                        (attachment_id, sha256),
+                    )
+
                 cur.execute(
                     '''
                     UPDATE verifyd_voice_conversations
@@ -645,7 +651,7 @@ async def send_attachment(
                         "size_bytes": size_bytes,
                         "sha256": sha256,
                         "analysis_status": "not_started",
-                        "malware_status": "not_scanned",
+                        "malware_status": "clean" if scan_verified is True else "not_scanned",
                         "created_at": now,
                     }
                 ),
@@ -731,6 +737,9 @@ def download_attachment(
         attachment_id,
         identity["id"],
     )
+
+    if row.get("malware_status") == "blocked":
+        raise HTTPException(422, detail={"error": "attachment_security_blocked"})
 
     if not _storage_configured():
         raise HTTPException(
