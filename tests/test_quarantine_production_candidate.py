@@ -57,6 +57,11 @@ class ProductionCandidateTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Rejected):prod.scan_for_flow(flow,b"benign",transport=transport)
         self.assertEqual(transport.call_count,len(prod.ELIGIBLE_LIMITS))
 
+    def test_direct_circle_attachment_capacity_preserves_default_limit(self):
+        self.assertGreaterEqual(prod.ELIGIBLE_LIMITS["CIRCLE_ATTACHMENT"],25*1024*1024)
+        self.assertEqual(prod.ELIGIBLE_LIMITS["CIRCLE_ATTACHMENT"],prod.ENGINE_LIMIT)
+        self.assertEqual(prod.ENGINE_LIMIT,gate.MAX_BYTES)
+
     def test_cleanup_deletes_only_exact_production_copy_keys(self):
         from unittest.mock import call
         store=object.__new__(R2ProductionStore)
