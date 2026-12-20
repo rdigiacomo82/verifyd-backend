@@ -69,6 +69,12 @@ def _config():
 
 async def _remote(payload: bytes):
     # The disabled path must not require or import the optional transport.
+    mode = os.getenv("VERIFYD_UPLOAD_SCANNER_TRANSPORT", "https").strip()
+    if mode == "r2_validation":
+        from upload_scanner.quarantine_gate_transport import scan_payload
+        return await asyncio.to_thread(scan_payload, payload)
+    if mode != "https":
+        raise _error("upload_scan_configuration_invalid", 503)
     import httpx
     url, token, context = _config()
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/octet-stream",

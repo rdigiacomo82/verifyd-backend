@@ -151,3 +151,34 @@ actual route-specific auth, clean fixtures, controlled scanner failure and
 harmless antivirus fixture rejection. No antivirus test file is to be sent
 to a live route that still bypasses the scanner. This inventory is a review
 starting point, not proof that every possible alternate path is covered.
+
+## Existing upload gate transport integration
+The already-reviewed 14 opt-in upload flags in `upload_scan_gate.py` now
+have a **validation-only** mailbox transport option. The original HTTPS
+transport remains the default; disabled flags still perform zero transport
+I/O. Set `VERIFYD_UPLOAD_SCANNER_TRANSPORT=r2_validation` and
+`VERIFYD_RUN_R2_VALIDATION_TRANSPORT=1` only in the named synthetic
+producer/scanner services. Every request must match an exact known benign,
+EICAR or fixture archive byte sequence. Production service names and
+arbitrary content are rejected. There is no production mode.
+
+For an independently started synthetic scanner worker, run
+`VERIFYD_RUN_R2_VALIDATION_WORKER=1 python -m upload_scanner.quarantine_validation_runner`
+in the isolated scanner service only, after installing boto3 with compatible
+conditional R2 puts and providing staging credentials and two independent
+32-byte random hex signing keys via secret manager. The producer and scanner
+credentials are separately scoped to the validation bucket. Both roles need
+matching request/result signing keys; never reuse production or unrelated
+authentication secrets. The gate polls a signed digest-bound verdict with
+bounded waiting, rejects arbitrary content and times out closed. The worker
+does not release data. The validation bucket's existing 24-hour lifecycle
+cleans up partial/abandoned requests; no production retention changes.
+
+Local tests exercise the real gate and worker protocol at all 14 feature
+switches with a disposable store and mocked verdict engine; CI additionally
+runs real ClamAV through the gate with the benign and EICAR fixtures.
+This is not a live application upload or authorized production gate mode.
+The existing draft route placement checks remain separate. Public certificate
+verification, inbound mail imports, provider recording paths and large
+entitlements need further work. Neither a 32 MiB size limit nor changes to the
+existing success response may be applied to production routes globally.
