@@ -747,39 +747,43 @@ def download_attachment(
             detail={"error": "attachment_storage_unavailable"},
         )
 
-    try:
-        obj = _get_attachment_client().get_object(
-            Bucket=TRUST_VOICE_BUCKET,
-            Key=row["storage_key"],
-        )
-    except Exception:
-        raise HTTPException(
-            status_code=404,
-            detail={"error": "attachment_file_not_found"},
-        )
-
-    body = obj["Body"]
+    from upload_scan_gate import enabled as delivery_scan_enabled
+    if delivery_scan_enabled("CIRCLE_ATTACHMENT"):
+        from upload_scanner.private_delivery import verified_payload, same_record, stream as verified_stream
+        data = verified_payload(_get_attachment_client(), TRUST_VOICE_BUCKET, row, "CIRCLE_ATTACHMENT")
+        try:
+            same_record(row, _require_attachment_member(attachment_id, identity["id"]), "malware_status")
+        except BaseException:
+            data.close()
+            raise
+        chunks = verified_stream(data)
+    else:
+        try:
+            obj = _get_attachment_client().get_object(
+                Bucket=TRUST_VOICE_BUCKET,
+                Key=row["storage_key"],
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "attachment_file_not_found"},
+            )
+    
+        body = obj["Body"]
+        def stream():
+            try:
+                yield from body.iter_chunks(chunk_size=1024*1024)
+            finally:
+                body.close()
+        chunks = stream()
     filename = row.get("filename") or "attachment"
     media_type = (
         row.get("content_type")
         or "application/octet-stream"
     )
 
-    def stream():
-        try:
-            for chunk in body.iter_chunks(
-                chunk_size=1024 * 1024
-            ):
-                if chunk:
-                    yield chunk
-        finally:
-            try:
-                body.close()
-            except Exception:
-                pass
-
     return StreamingResponse(
-        stream(),
+        chunks,
         media_type=media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',

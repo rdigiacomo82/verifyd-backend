@@ -663,10 +663,30 @@ def download_file(file_id:str,authorization:Optional[str]=Header(default=None),
     if r.get('source')=='external' and r.get('scan_status')!='clean' and not acknowledge_unscanned:
         fail('attachment_confirmation_required',
              'External attachment is not malware scanned. Confirm before downloading.',409)
-    try:resp=_get_attachment_client().get_object(Bucket=TRUST_VOICE_BUCKET,Key=r['storage_key'])
-    except Exception:fail('file_unavailable','Attachment unavailable.',503)
+    from upload_scan_gate import enabled as scan_enabled
+    if scan_enabled("CIRCLE_EMAIL"):
+        from upload_scanner.private_delivery import verified_payload, same_record, stream as verified_stream
+        data=verified_payload(_get_attachment_client(),TRUST_VOICE_BUCKET,r,"CIRCLE_EMAIL")
+        try:
+            with get_db() as db:
+                c=db.cursor()
+                c.execute("""SELECT f.* FROM verifyd_circle_email_files f
+                    LEFT JOIN verifyd_circle_email_messages m ON f.mail_id=m.mail_id
+                    WHERE f.file_id=%s AND (f.owner_id=%s OR m.owner_id=%s) LIMIT 1""",(file_id,uid,uid))
+                current=c.fetchone()
+            if not current:fail('file_not_found','Attachment not found.',404)
+            same_record(r,dict(current),"scan_status")
+        except BaseException:
+            data.close()
+            raise
+        chunks=verified_stream(data)
+        r['scan_status']='clean'
+    else:
+        try:resp=_get_attachment_client().get_object(Bucket=TRUST_VOICE_BUCKET,Key=r['storage_key'])
+        except Exception:fail('file_unavailable','Attachment unavailable.',503)
+        chunks=resp['Body'].iter_chunks(chunk_size=65536)
     safe=re.sub(r'[^A-Za-z0-9_. -]','_',r['filename']).replace('"','_')
-    return StreamingResponse(resp['Body'].iter_chunks(chunk_size=65536),media_type='application/octet-stream',headers={
+    return StreamingResponse(chunks,media_type='application/octet-stream',headers={
        'Content-Disposition':f'attachment; filename="{safe}"','Cache-Control':'private, no-store',
        'X-Content-Type-Options':'nosniff','X-VeriFYD-Malware-Scanned':('true' if r.get('scan_status')=='clean' else 'false')})
 
