@@ -7,6 +7,7 @@ without trying an alternative storage path on policy or lookup failure.
 """
 from __future__ import annotations
 import os
+import re
 from fastapi import HTTPException
 from upload_scanner.legacy_r2_audit import eligible, key_hash
 
@@ -33,20 +34,44 @@ def _is_blocked(bucket, key, etag, size, connect=None):
             )
             return cursor.fetchone() is not None
 
-def guarded_get_object(client, bucket, key, *, connect=None):
+def _full_length(obj, requested_range):
+    length = obj.get("ContentLength")
+    if type(length) is not int or length < 0:
+        raise _unavailable()
+    content_range = obj.get("ContentRange")
+    if requested_range is None and content_range is None:
+        return length
+    if not isinstance(content_range, str) or len(content_range) > 90:
+        raise _unavailable()
+    match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})", content_range)
+    if match is None:
+        raise _unavailable()
+    first, last, total = map(int, match.groups())
+    if not 0 <= first <= last < total or last-first+1 != length:
+        raise _unavailable()
+    return total
+
+def guarded_get_object(client, bucket, key, *, connect=None, requested_range=None):
     """Inspect the actual GET metadata, not a potentially stale HEAD result."""
+    args = {"Bucket": bucket, "Key": key}
+    if requested_range is not None:
+        args["Range"] = requested_range
     if not eligible(bucket, key):
-        return client.get_object(Bucket=bucket, Key=key)
+        return client.get_object(**args)
     flag = os.getenv(FLAG, "0")
     if flag not in ("0", "1"):
         raise _unavailable()
-    obj = client.get_object(Bucket=bucket, Key=key)
+    obj = client.get_object(**args)
     if flag == "0":
         return obj
     try:
-        etag, size = obj.get("ETag"), obj.get("ContentLength")
-        if not isinstance(etag, str) or not etag or type(size) is not int or size < 0:
+        etag = obj.get("ETag")
+        if not isinstance(etag, str) or not etag:
             raise _unavailable()
+        # A partial response must be checked against the complete object size
+        # from R2 metadata; otherwise a flagged recording could be streamed
+        # using a byte range that does not match the full ledger size.
+        size = _full_length(obj, requested_range)
         try:
             blocked = _is_blocked(bucket, key, etag, size, connect)
         except Exception:

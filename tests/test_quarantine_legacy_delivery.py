@@ -63,6 +63,45 @@ class LegacyDeliveryGuard(unittest.TestCase):
         self.assertIs(self.get(),self.obj)
         self.connect.assert_not_called()
 
+    def test_range_checks_full_recorded_size(self):
+        self.bucket="verifyd-trust-voice-private"
+        self.key="trust-voice/group-video-recordings/synthetic.mp4"
+        self.obj.update(ContentRange="bytes 0-9/100", ContentLength=10)
+        self.cursor.fetchone.return_value=(1,)
+        with self.assertRaises(HTTPException) as exc:
+            guard.guarded_get_object(self.client,self.bucket,self.key,
+                connect=self.connect,requested_range="bytes=0-9")
+        self.assertEqual(exc.exception.status_code,422)
+        self.assertEqual(self.cursor.execute.call_args.args[1][-1],100)
+        self.client.get_object.assert_called_once_with(Bucket=self.bucket,Key=self.key,Range="bytes=0-9")
+        self.body.close.assert_called_once()
+
+    def test_invalid_range_metadata_never_delivers(self):
+        self.obj["ContentRange"]="bytes 0-5/100"
+        with self.assertRaises(HTTPException) as exc:
+            guard.guarded_get_object(self.client,self.bucket,self.key,
+                connect=self.connect,requested_range="bytes=0-9")
+        self.assertEqual(exc.exception.status_code,503)
+        self.connect.assert_not_called()
+        self.body.close.assert_called_once()
+
+    def test_missing_range_metadata_never_delivers(self):
+        with self.assertRaises(HTTPException) as exc:
+            guard.guarded_get_object(self.client,self.bucket,self.key,
+                connect=self.connect,requested_range="bytes=0-9")
+        self.assertEqual(exc.exception.status_code,503)
+        self.body.close.assert_called_once()
+
+    def test_recording_route_membership_precedes_open(self):
+        import ast
+        from pathlib import Path
+        root=Path(__file__).resolve().parents[1]
+        tree=ast.parse((root/"trust_voice_group_video_recording.py").read_text())
+        for name in ("stream_recording","download_recording"):
+            func=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name==name)
+            body=ast.unparse(func)
+            self.assertLess(body.index("_require_recording_member("),body.index("_stream_private_recording("))
+
     def test_stream_closed_on_completion(self):
         self.body.iter_chunks.return_value=iter([b"fixture"])
         self.assertEqual(list(guard.stream_body(self.body)),[b"fixture"])

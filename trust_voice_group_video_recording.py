@@ -2697,9 +2697,13 @@ def _stream_private_recording(
         )
 
     try:
-        obj = _r2_client().get_object(
-            **args
+        from upload_scanner.legacy_delivery_guard import guarded_get_object
+        obj = guarded_get_object(
+            _r2_client(), args["Bucket"], args["Key"],
+            requested_range=args.get("Range"),
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         log.exception(
             "Unable to open private group video recording"
