@@ -49,9 +49,39 @@ def validate_engine():
             raise Rejected("detection readiness failed")
 
 def main():
-    mailbox=_mailbox("scanner")
-    check_scope(mailbox)
-    validate_engine()
+    from botocore.exceptions import ClientError
+    try:
+        mailbox=_mailbox("scanner")
+    except Rejected as exc:
+        # Only fixed, known messages: never print exception content, keys,
+        # response bodies, user paths, or account identifiers.
+        reasons={
+            "production mailbox not explicitly configured":"not_enabled",
+            "production service identity mismatch":"identity_mismatch",
+            "other role credential configured":"opposite_role_present",
+            "validation credential configured in production":"validation_role_present",
+            "invalid production signing configuration":"signing_key_format",
+            "separate mailbox keys required":"signing_keys_equal",
+            "invalid fixed storage configuration":"storage_configuration",
+        }
+        print("VERIFYD_PRODUCTION_SCANNER_CONFIG_REJECTED",reasons.get(str(exc),"unknown_configuration"),flush=True)
+        raise
+    print("VERIFYD_PRODUCTION_SCANNER_CONFIG_PASS",flush=True)
+    try:
+        check_scope(mailbox)
+    except ClientError as exc:
+        status=exc.response.get("ResponseMetadata",{}).get("HTTPStatusCode")
+        print("VERIFYD_PRODUCTION_SCANNER_STORAGE_HTTP",status if type(status) is int else "unknown",flush=True)
+        raise
+    except Rejected:
+        print("VERIFYD_PRODUCTION_SCANNER_SCOPE_REJECTED",flush=True)
+        raise
+    print("VERIFYD_PRODUCTION_SCANNER_SCOPE_PASS",flush=True)
+    try:
+        validate_engine()
+    except Rejected:
+        print("VERIFYD_PRODUCTION_SCANNER_ENGINE_REJECTED",flush=True)
+        raise
     poller=_fixed_r2_poller(mailbox,scan_file,scanner_limit=ENGINE_LIMIT)
     threading.Thread(target=refresh_loop,daemon=True).start()
     # Background worker is preferred. A private service can use this

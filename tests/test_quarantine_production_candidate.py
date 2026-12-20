@@ -23,8 +23,30 @@ class ProductionCandidateTests(unittest.IsolatedAsyncioTestCase):
             with patch.dict(os.environ,{"RENDER_SERVICE_NAME":name}):
                 with self.assertRaises(Rejected): prod._mailbox("producer")
         with patch.dict(os.environ,{"RENDER_SERVICE_NAME":"verifyd-backend",
+             "RENDER_SERVICE_ID":"srv-d6346v1r0fns73ec6ll0",
              "VERIFYD_PRODUCTION_MAILBOX_ENABLED":"1","VERIFYD_PRODUCTION_SCANNER_ACCESS_KEY":"not-a-secret"}):
             with self.assertRaises(Rejected): prod._mailbox("producer")
+
+    def test_converted_scanner_accepts_preserved_name_only_with_exact_service_id(self):
+        config={"RENDER_SERVICE_ID":"srv-dcjhdh2fngtc73drfca0",
+                "VERIFYD_PRODUCTION_MAILBOX_ENABLED":"1",
+                "VERIFYD_PRODUCTION_MAILBOX_REQUEST_KEY_HEX":"a"*64,
+                "VERIFYD_PRODUCTION_MAILBOX_RESULT_KEY_HEX":"b"*64,
+                "VERIFYD_PRODUCTION_R2_ACCOUNT_ID":"c"*32,
+                "VERIFYD_PRODUCTION_SCANNER_ACCESS_KEY":"test-only-key",
+                "VERIFYD_PRODUCTION_SCANNER_SECRET_KEY":"test-only-secret"}
+        with patch.dict(os.environ,config), patch.object(prod,"R2ProductionStore",return_value=Mock()) as factory:
+            for name in ("verifyd-upload-scanner-production","verifyd-upload-scanner-staging"):
+                with patch.dict(os.environ,{"RENDER_SERVICE_NAME":name}):
+                    self.assertTrue(prod._mailbox("scanner"))
+                    for bad in ({"RENDER_SERVICE_ID":"wrong-service"},
+                                {"VERIFYD_PRODUCTION_MAILBOX_ENABLED":"0"},
+                                {"VERIFYD_VALIDATION_SCANNER_ACCESS_KEY":"test-only"},
+                                {"VERIFYD_PRODUCTION_PRODUCER_ACCESS_KEY":"test-only"},
+                                {"VERIFYD_PRODUCTION_MAILBOX_RESULT_KEY_HEX":"a"*64}):
+                        with patch.dict(os.environ,bad):
+                            with self.assertRaises(Rejected): prod._mailbox("scanner")
+            self.assertEqual(factory.call_count,2)
 
     def test_only_reviewed_lanes_and_existing_maxima(self):
         transport=Mock(return_value={"status":"no_detection"})

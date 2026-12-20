@@ -24,6 +24,15 @@ ELIGIBLE_LIMITS = {
 }
 ENGINE_LIMIT=32*MIB
 
+# Render preserves a service's internal DNS/name on rename. The converted
+# private scanner is recognized only by its immutable service ID AND one of
+# its two observed names. Other staging services are never eligible.
+IDENTITIES = {
+    "producer": ("srv-d6346v1r0fns73ec6ll0", frozenset({"verifyd-backend"})),
+    "scanner": ("srv-dcjhdh2fngtc73drfca0", frozenset({
+        "verifyd-upload-scanner-production", "verifyd-upload-scanner-staging"})),
+}
+
 def _key(name):
     key=os.getenv(name,"")
     if not re.fullmatch(r"[0-9a-fA-F]{64}",key):
@@ -31,21 +40,27 @@ def _key(name):
     return bytes.fromhex(key)
 
 def _mailbox(role):
-    identities={"producer":"verifyd-backend","scanner":"verifyd-upload-scanner-production"}
-    if (role not in identities
-            or os.getenv("VERIFYD_PRODUCTION_MAILBOX_ENABLED")!="1"
-            or os.getenv("RENDER_SERVICE_NAME")!=identities[role]):
+    if role not in IDENTITIES or os.getenv("VERIFYD_PRODUCTION_MAILBOX_ENABLED")!="1":
         raise Rejected("production mailbox not explicitly configured")
+    expected_id, names = IDENTITIES[role]
+    if (os.getenv("RENDER_SERVICE_ID") != expected_id
+            or os.getenv("RENDER_SERVICE_NAME") not in names):
+        raise Rejected("production service identity mismatch")
+    if any(k.startswith("VERIFYD_VALIDATION_") and v for k,v in os.environ.items()):
+        raise Rejected("validation credential configured in production")
     other="scanner" if role=="producer" else "producer"
     if any(os.getenv("VERIFYD_PRODUCTION_"+other.upper()+"_"+name)
            for name in ("ACCESS_KEY","SECRET_KEY")):
         raise Rejected("other role credential configured")
     prefix="VERIFYD_PRODUCTION_"+role.upper()
+    request_key=_key("VERIFYD_PRODUCTION_MAILBOX_REQUEST_KEY_HEX")
+    result_key=_key("VERIFYD_PRODUCTION_MAILBOX_RESULT_KEY_HEX")
+    if request_key==result_key:
+        raise Rejected("separate mailbox keys required")
     store=R2ProductionStore(os.getenv("VERIFYD_PRODUCTION_R2_ACCOUNT_ID",""),
                            os.getenv(prefix+"_ACCESS_KEY",""),
                            os.getenv(prefix+"_SECRET_KEY",""))
-    return Mailbox(store,_key("VERIFYD_PRODUCTION_MAILBOX_REQUEST_KEY_HEX"),
-                        _key("VERIFYD_PRODUCTION_MAILBOX_RESULT_KEY_HEX"))
+    return Mailbox(store,request_key,result_key)
 
 def scan_for_flow(flow,payload,*,mailbox_factory=_mailbox,transport=_scan_fixed_payload):
     limit=ELIGIBLE_LIMITS.get(flow)
