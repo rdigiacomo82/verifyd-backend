@@ -1,7 +1,10 @@
 """Synthetic greeting delivery route tests; no database, live accounts or network."""
 import ast
 import asyncio
+import hashlib
 import os
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 from unittest import TestCase
@@ -21,7 +24,13 @@ class GreetingDelivery(TestCase):
         self.scan=AsyncMock(return_value=True)
         self.auth=MagicMock(return_value=({"id":"caller"},{"id":"owner"}))
         self.read=MagicMock(return_value=self.row)
+        self.clock=MagicMock(return_value=100.0)
+        self.enabled=MagicMock(return_value=True)
+        self.cache=OrderedDict()
         env=dict(globals(), MAX_AUDIO_BYTES=3*1024*1024, TRUST_VOICE_BUCKET="fixture",
+                 monotonic=self.clock, enabled=self.enabled,
+                 _GREETING_VERDICTS=self.cache, _GREETING_VERDICTS_LOCK=threading.Lock(),
+                 _GREETING_VERDICT_TTL=60, _GREETING_VERDICT_MAX=2,
                  _get_attachment_client=lambda:self.client,_storage_configured=lambda:True,
                  _caller_and_target=self.auth,_owner=lambda a:{"id":"owner"},
                  _read=self.read,require_bytes_scan=self.scan)
@@ -33,7 +42,9 @@ class GreetingDelivery(TestCase):
         exec(compile(ast.Module(body=nodes,type_ignores=[]),"greetings","exec"),env)
         self.caller=lambda:env["play_caller_greeting_audio"]("owner","fixture")
         self.owner=lambda:env["play_my_greeting_audio"]("fixture")
-        p=patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_DELIVERY_SCAN":"1"})
+        p=patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_DELIVERY_SCAN":"1",
+                                "VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE":"0",
+                                "VERIFYD_UPLOAD_SCANNER_TRANSPORT":"r2_production"})
         p.start();self.addCleanup(p.stop)
 
     def test_exact_bytes_owner_and_caller(self):
@@ -89,3 +100,43 @@ class GreetingDelivery(TestCase):
         self.assertEqual(asyncio.run(collect()),b"test")
         self.scan.assert_not_awaited()
         self.body.close.assert_called_once()
+
+    def test_cache_is_exact_fixed_expiry_and_reauthorizes(self):
+        with patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE":"1"}):
+            self.assertEqual(self.caller().body,b"test")
+            self.clock.return_value=159.0
+            self.assertEqual(self.caller().body,b"test")
+            self.scan.assert_awaited_once()
+            self.assertEqual(self.auth.call_count,4)
+            self.clock.return_value=160.0
+            self.assertEqual(self.caller().body,b"test")
+            self.assertEqual(self.scan.await_count,2)
+            self.body.read.return_value=b"evil"
+            self.scan.side_effect=HTTPException(422)
+            with self.assertRaises(HTTPException) as err:self.caller()
+            self.assertEqual(err.exception.status_code,422)
+            self.assertEqual(self.scan.await_count,3)
+            self.assertEqual(len(self.cache),1)
+
+    def test_cache_hit_never_bypasses_revocation_or_disabled_gate(self):
+        with patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE":"1"}):
+            self.caller()
+            self.auth.side_effect=[({"id":"caller"},{"id":"owner"}),HTTPException(403)]
+            with self.assertRaises(HTTPException) as err:self.caller()
+            self.assertEqual(err.exception.status_code,403)
+            self.auth.side_effect=None
+            self.enabled.return_value=False
+            with self.assertRaises(HTTPException) as err:self.caller()
+            self.assertEqual(err.exception.status_code,503)
+            self.scan.assert_awaited_once()
+
+    def test_cache_bounded_and_changed_version_rescanned(self):
+        with patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE":"1"}):
+            for index in range(3):
+                self.row["updated_at"]=str(index)
+                self.caller()
+            self.assertEqual(self.scan.await_count,3)
+            self.assertEqual(len(self.cache),2)
+            self.row["updated_at"]="0"
+            self.caller()
+            self.assertEqual(self.scan.await_count,4)

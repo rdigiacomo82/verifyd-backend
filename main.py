@@ -573,6 +573,8 @@ app.include_router(trust_voice_classrooms_router)
 app.include_router(trust_voice_classroom_library_router)
 app.include_router(trust_voice_classroom_invitations_router)
 app.include_router(trust_voice_classroom_quarantine_router)
+from trust_voice_classroom_files import router as classroom_files_router
+app.include_router(classroom_files_router)
 app.include_router(trust_voice_personal_coursework_router)
 app.include_router(trust_voice_classroom_tools_router)
 app.include_router(trust_voice_therapy_practice_router)
@@ -1245,6 +1247,10 @@ async def download_photo(cid: str):
     from upload_scanner.legacy_delivery_guard import guarded_get_object
 
     # Try R2 first
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, media="photo")
     try:
         from storage import _get_client, BUCKET
         client = _get_client()
@@ -1554,6 +1560,10 @@ async def download_audio(cid: str):
     }
 
     # R2 first. Look directly across plan folders and extensions.
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, media="audio")
     try:
         from storage import _get_client, BUCKET, PUBLIC_URL, CERT_URL_TTL, r2_available
 
@@ -2085,6 +2095,8 @@ def download_trust_desk_package(cid: str):
         url = get_trust_desk_download_url(cid)
         log.info("download-trust-desk: R2 hit job=%s", cid)
         return RedirectResponse(url)
+    except HTTPException:
+        raise
     except Exception as exc:
         log.warning("download-trust-desk failed for %s: %s", cid, exc)
         return JSONResponse({"error": "Unable to prepare Trust Desk package download."}, status_code=500)
@@ -3917,11 +3929,16 @@ def download(cid: str):
     fname = f"VeriFYD_Certified_{cid[:8]}.mp4"
 
     # ── Try R2 first ──────────────────────────────────────────
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    check_certified_delivery(delivery_bucket, cid, media="video")
     try:
         from storage import get_download_url, certified_exists, r2_available
         if r2_available() and certified_exists(cid):
             url = get_download_url(cid)
             return RedirectResponse(url=url, status_code=302)
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 download lookup failed for %s: %s", cid, e)
 
@@ -4010,11 +4027,16 @@ def pro_download(cid: str, email: str = ""):
     increment_downloads(cid)
     fname = f"VeriFYD_Certified_{cid[:8]}.mp4"
 
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    check_certified_delivery(delivery_bucket, cid, media="video")
     try:
         from storage import get_download_url, certified_exists, r2_available
         if r2_available() and certified_exists(cid):
             url = get_download_url(cid)
             return RedirectResponse(url=url, status_code=302)
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 pro-download lookup failed for %s: %s", cid, e)
 

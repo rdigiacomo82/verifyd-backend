@@ -5,16 +5,19 @@ No changes to active call signaling, Web Push, or existing voicemail uploads.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import tempfile
 import threading
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
+from time import monotonic
 from pathlib import Path
 from typing import Optional
 
-from upload_scan_gate import require_bytes_scan
+from upload_scan_gate import enabled, require_bytes_scan
 from fastapi import APIRouter, File, Header, HTTPException, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -35,6 +38,11 @@ log = logging.getLogger("verifyd.trust_voice.voicemail_greetings")
 _schema_lock = threading.Lock()
 _schema_ready = False
 MAX_AUDIO_BYTES = 3 * 1024 * 1024
+# Optional process-local cache; hashes and fixed expiry only, no audio/credentials.
+_GREETING_VERDICTS = OrderedDict()
+_GREETING_VERDICTS_LOCK = threading.Lock()
+_GREETING_VERDICT_TTL = 60
+_GREETING_VERDICT_MAX = 256
 MAX_TEXT_CHARS = 400
 AUDIO_EXTENSIONS = {".webm", ".m4a", ".mp3", ".ogg", ".wav"}
 DEFAULT_GREETING = "Hi, I can't answer right now. Please leave a message when you're ready."
@@ -266,10 +274,36 @@ def _verified_greeting(obj, row, reauthorize):
         raise HTTPException(503, detail={"error": "greeting_security_unavailable"}) from None
     finally:
         body.close()
-    if asyncio.run(require_bytes_scan("VOICEMAIL_GREETING", payload)) is not True:
+    # Off by default. A hit binds to the exact bytes and greeting version;
+    # never extend a verdict on reuse or cache blocked/unavailable results.
+    cache_flag = os.getenv("VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE", "0")
+    if cache_flag not in {"0", "1"}:
         raise HTTPException(503, detail={"error": "greeting_security_unavailable"})
+    cache_key = None
+    hit = False
+    if cache_flag == "1":
+        if (not enabled("VOICEMAIL_GREETING")
+                or os.getenv("VERIFYD_UPLOAD_SCANNER_TRANSPORT") != "r2_production"):
+            raise HTTPException(503, detail={"error": "greeting_security_unavailable"})
+        version = hashlib.sha256(repr((row.get("storage_key"), row.get("updated_at"))).encode()).digest()
+        cache_key = (version, hashlib.sha256(payload).digest(), size)
+        with _GREETING_VERDICTS_LOCK:
+            hit = _GREETING_VERDICTS.get(cache_key, 0) > monotonic()
+    expires = None
+    if not hit:
+        if asyncio.run(require_bytes_scan("VOICEMAIL_GREETING", payload)) is not True:
+            raise HTTPException(503, detail={"error": "greeting_security_unavailable"})
+        expires = monotonic() + _GREETING_VERDICT_TTL if cache_key is not None else None
+    # Repeat authorization even for a cache hit; neither a scan nor a cache
+    # entry confers permission to receive audio.
     if reauthorize is None or reauthorize() != row:
         raise HTTPException(409, detail={"error": "greeting_changed"})
+    if cache_key is not None and expires is not None:
+        with _GREETING_VERDICTS_LOCK:
+            _GREETING_VERDICTS[cache_key] = expires
+            _GREETING_VERDICTS.move_to_end(cache_key)
+            while len(_GREETING_VERDICTS) > _GREETING_VERDICT_MAX:
+                _GREETING_VERDICTS.popitem(last=False)
     return Response(payload, media_type=row.get("content_type") or "audio/webm", headers={
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
         "Content-Disposition": 'inline; filename="VeriFYD_Greeting"',
