@@ -13,7 +13,7 @@
 # ============================================================
 
 from upload_scan_gate import require_path_scan
-from fastapi import FastAPI, UploadFile, File, Form, Request, Depends, Header, Query
+from fastapi import HTTPException, FastAPI, UploadFile, File, Form, Request, Depends, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -2127,6 +2127,11 @@ async def download_document(cid: str):
     """
     from fastapi.responses import Response, StreamingResponse
 
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    from storage import BUCKET as delivery_bucket
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, package=False)
+
     fname = f"VeriFYD_Certified_Document_{cid[:8]}.pdf"
 
     # Try R2 first by looking directly in each plan folder.
@@ -2191,6 +2196,11 @@ async def download_certified_file_package(cid: str):
     summary PDF plus individually certified reports for supported internal files.
     """
     from fastapi.responses import Response, StreamingResponse
+
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    from storage import BUCKET as delivery_bucket
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, package=True)
 
     fname = f"VeriFYD_Certified_File_Package_{cid[:8]}.zip"
 
@@ -7000,9 +7010,13 @@ async def send_certified_email_endpoint(request: Request):
             if size and size > max_bytes:
                 attachment_status.append({"filename": filename, "status": f"not attached; file is larger than {max_mb:g} MB, link included instead"})
                 return
-            obj = client.get_object(Bucket=BUCKET, Key=key)
-            body = obj.get("Body")
-            raw = body.read() if body is not None else b""
+            from upload_scanner.legacy_delivery_guard import guarded_get_object
+            obj = guarded_get_object(client, BUCKET, key)
+            body = obj["Body"]
+            try:
+                raw = body.read()
+            finally:
+                body.close()
             if not raw:
                 attachment_status.append({"filename": filename, "status": "not attached; empty object, link included instead"})
                 return

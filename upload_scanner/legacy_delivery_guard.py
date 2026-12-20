@@ -91,3 +91,39 @@ def stream_body(body):
         yield from body.iter_chunks(chunk_size=1024*1024)
     finally:
         body.close()
+
+
+def check_certified_delivery(bucket, cid, *, package=False, connect=None):
+    """Refuse mutable links and fallback copies for a policy-blocked key.
+
+    Redirects cannot bind a client to a particular ETag. Hold the same
+    certificate across plan folders until review even after replacement.
+    """
+    flag = os.getenv(FLAG, "0")
+    if flag == "0":
+        return
+    if flag != "1" or not isinstance(cid, str) or not cid or any(
+        part in cid for part in ("/", "\\", "%", "?", "#", "\r", "\n", "\t")
+    ):
+        raise _unavailable()
+    prefix, suffix = ("certified-files", ".zip") if package else ("certified-documents", ".pdf")
+    keys = [f"{prefix}/{plan}/{cid}{suffix}" for plan in ("pro", "creator", "enterprise", "free")]
+    if not all(eligible(bucket, key) for key in keys):
+        raise _unavailable()
+    try:
+        if connect is None:
+            from database import get_db
+            connect = get_db
+        with connect() as db:
+            with db.cursor() as cursor:
+                cursor.execute(
+                    """SELECT 1 FROM verifyd_legacy_r2_scan_audit_v1
+                    WHERE bucket=%s AND object_key_sha256=ANY(%s)
+                    AND scan_verdict='blocked_by_policy' LIMIT 1""",
+                    (bucket, [key_hash(key) for key in keys]),
+                )
+                blocked = cursor.fetchone() is not None
+    except Exception:
+        raise _unavailable() from None
+    if blocked:
+        raise _blocked()

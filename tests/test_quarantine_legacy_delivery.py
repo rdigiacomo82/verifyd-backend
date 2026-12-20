@@ -102,6 +102,44 @@ class LegacyDeliveryGuard(unittest.TestCase):
             body=ast.unparse(func)
             self.assertLess(body.index("_require_recording_member("),body.index("_stream_private_recording("))
 
+    def test_certified_link_and_fallback_hold(self):
+        for package, path in [(False, "certified-documents/free/example.pdf"),
+                              (True, "certified-files/pro/example.zip")]:
+            self.cursor.fetchone.return_value=(1,)
+            with self.assertRaises(HTTPException) as exc:
+                guard.check_certified_delivery("verifyd-videos", "example", package=package, connect=self.connect)
+            self.assertEqual(exc.exception.status_code, 422)
+            self.assertIn(guard.key_hash(path), self.cursor.execute.call_args.args[1][1])
+            self.cursor.fetchone.return_value=None
+            guard.check_certified_delivery("verifyd-videos", "example", package=package, connect=self.connect)
+
+    def test_certified_lookup_failure(self):
+        self.cursor.execute.side_effect=RuntimeError()
+        with self.assertRaises(HTTPException) as exc:
+            guard.check_certified_delivery("verifyd-videos", "example", connect=self.connect)
+        self.assertEqual(exc.exception.status_code, 503)
+
+    def test_certified_route_denial_precedes_storage(self):
+        import asyncio, ast, sys
+        from pathlib import Path
+        tree=ast.parse((Path(__file__).resolve().parents[1]/"main.py").read_text())
+        self.assertTrue(any(isinstance(n,ast.ImportFrom) and n.module=="fastapi" and
+                            any(a.name=="HTTPException" for a in n.names) for n in tree.body))
+        storage=MagicMock(BUCKET="verifyd-videos")
+        database=MagicMock(get_db=self.connect)
+        self.cursor.fetchone.return_value=(1,)
+        with patch.dict(sys.modules, {"database":database, "storage":storage}):
+            for name in ("download_document", "download_certified_file_package"):
+                fn=next(n for n in tree.body if getattr(n,"name",None)==name)
+                fn.decorator_list=[]
+                env={"_get_redis":MagicMock()}
+                exec(compile(ast.Module(body=[fn],type_ignores=[]),"main.py","exec"),env)
+                with self.assertRaises(HTTPException) as exc:
+                    asyncio.run(env[name]("example"))
+                self.assertEqual(exc.exception.status_code,422)
+                storage._get_client.assert_not_called()
+                env["_get_redis"].assert_not_called()
+
     def test_stream_closed_on_completion(self):
         self.body.iter_chunks.return_value=iter([b"fixture"])
         self.assertEqual(list(guard.stream_body(self.body)),[b"fixture"])
