@@ -206,7 +206,9 @@ def files_for(db,mail_ids:list[str]):
         target=item.pop('visible_mail_id')
         item['malware_scanned']=item.pop('scan_status','not_scanned')=='clean'
         item['security_notice']=('External attachment has not been malware scanned. Download only if you trust the sender.'
-                                 if item.get('source')=='external' and not item['malware_scanned'] else '')
+                                 if item.get('source')=='external' and not item['malware_scanned'] else
+                                 'External attachment passed point-in-time malware inspection; this is not a safety guarantee.'
+                                 if item.get('source')=='external' and item['malware_scanned'] else '')
         out.setdefault(target,[]).append(item)
     return out
 
@@ -220,7 +222,8 @@ def email_health():
       'inbound_attachment_recovery':_storage_configured() and enabled('VERIFYD_CIRCLE_EMAIL_INBOUND_ENABLED') and enabled('VERIFYD_CIRCLE_EMAIL_INBOUND_ATTACHMENT_RECOVERY_ENABLED'),
       'public_handle_email':'dynamic_all_verified_accounts_gated',
       'apex_public_reply_to_enabled':enabled('VERIFYD_CIRCLE_EMAIL_PUBLIC_HANDLE_ENABLED') and enabled('VERIFYD_CIRCLE_EMAIL_APEX_ADVERTISE_ENABLED'),
-      'risk_classification':'rule_signals_not_ai_certification','attachment_malware_scanning':'not_available'}
+      'risk_classification':'rule_signals_not_ai_certification','attachment_malware_scanning':'not_available',
+      'recovered_attachment_scan_enforced':os.getenv('VERIFYD_CIRCLE_EMAIL_RECOVERY_SCAN_ENFORCED','0').strip()=='1'}
 
 @router.get('/circle-email/my-address')
 def my_address(authorization:Optional[str]=Header(default=None)):
@@ -448,7 +451,13 @@ def recover_inbound_attachments(
     from trust_voice_circle_email_transport import (
         fetch_inbound_attachment_files, persist_inbound_attachments
     )
-    fetched,omitted=fetch_inbound_attachment_files(provider_id,[{'recover':True}])
+    recovery_scan = os.getenv('VERIFYD_CIRCLE_EMAIL_RECOVERY_SCAN_ENFORCED', '0').strip()
+    if recovery_scan not in ('0','1'):
+        fail('inbound_attachment_scan_unavailable','Security inspection is temporarily unavailable.',503)
+    if recovery_scan == '1':
+        fetched,omitted=fetch_inbound_attachment_files(provider_id,[{'recover':True}],scan_recovery=True)
+    else:
+        fetched,omitted=fetch_inbound_attachment_files(provider_id,[{'recover':True}])
     if not fetched:
         return {'ok':True,'status':'none_available','omitted':omitted,'attachments':[]}
     created_keys=[]
@@ -470,9 +479,14 @@ def recover_inbound_attachments(
             if files_for(db,[mail_id]).get(mail_id,[]):
                 return {'ok':True,'status':'already_available',
                         'attachments':files_for(db,[mail_id]).get(mail_id,[])}
-            created_keys=persist_inbound_attachments(
-                db,files=fetched,owner_id=uid,mail_id=mail_id,stamp=utc()
-            )
+            if recovery_scan == '1':
+                created_keys=persist_inbound_attachments(
+                    db,files=fetched,owner_id=uid,mail_id=mail_id,stamp=utc(),require_scanned=True
+                )
+            else:
+                created_keys=persist_inbound_attachments(
+                    db,files=fetched,owner_id=uid,mail_id=mail_id,stamp=utc()
+                )
             # The existing body remains immutable. The UI suppresses the old
             # withholding banner when attachments are now present.
     except Exception:
