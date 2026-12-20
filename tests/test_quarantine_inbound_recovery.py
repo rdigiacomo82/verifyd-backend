@@ -56,7 +56,7 @@ class RecoveryTransportTests(unittest.TestCase):
         self.assertEqual((omitted,files[0]["_verified_scan_sha256"]),(0,hashlib.sha256(self.body).hexdigest()))
         self.persist(self.db,files=files,owner_id="owner-a",mail_id="mail-a",stamp="synthetic",require_scanned=True)
         self.assertEqual(self.client.put_object.call_args.kwargs["Body"],self.body)
-        self.assertEqual(self.db.cursor.return_value.execute.call_args.args[1][-1],"clean")
+        self.assertIn("'external','clean'",self.db.cursor.return_value.execute.call_args.args[0])
 
     def test_detected_attachment_omitted_and_never_parsed(self):
         with patch("upload_scan_gate.require_bytes_scan",side_effect=HTTPException(422)):
