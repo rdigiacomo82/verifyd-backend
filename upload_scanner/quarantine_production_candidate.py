@@ -24,6 +24,7 @@ ELIGIBLE_LIMITS = {
     # Existing direct messaging defaults to 25 MiB. Operators must not
     # activate this lane if the configured application maximum exceeds 32 MiB.
     "CIRCLE_ATTACHMENT":32*MIB,
+    "LEGACY_R2_AUDIT":32*MIB,
 }
 ENGINE_LIMIT=32*MIB
 
