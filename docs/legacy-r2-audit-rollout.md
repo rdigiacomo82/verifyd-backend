@@ -40,3 +40,26 @@ appropriate app routes before claiming legacy download enforcement. Old
 signed URLs, Redis fallback, profile-media database blobs, externally fetched
 files, and provider recordings still require specific checks; no original
 storage ACLs are changed by this candidate.
+
+
+## Large archive inspection (32–500 MiB; candidate)
+
+The separate `--large-only` mode streams one immutable object snapshot at a
+time through private disk scratch and the existing signed quarantine mailbox.
+It never loads a whole large file into application RAM. It is operator-only,
+requires the existing audit flag plus a process-local explicit
+`VERIFYD_UPLOAD_SCAN_LEGACY_R2_LARGE=1`, and records a definitive result only
+when the signed result matches exact bytes and the source version is unchanged.
+An advisory session lock prevents concurrent maintenance batches across API
+instances. Timeout/inconclusive results do not become a clean verdict.
+No source object is deleted or changed; temporary mailbox objects are cleaned
+after a verified result or expire via existing lifecycle.
+
+After verifying live scanner large mode, low traffic and available disk:
+
+    python -m upload_scanner.legacy_r2_audit --bucket verifyd-trust-voice-private --large-only
+    VERIFYD_UPLOAD_SCAN_LEGACY_R2_LARGE=1 python -m upload_scanner.legacy_r2_audit --bucket verifyd-trust-voice-private --large-only --inspect
+
+Do not run multiple batches in parallel or activate new application upload
+lanes based on archive tests. Files above 500 MiB, unreviewed paths, and the
+existing 2 GiB upload capability remain outside the verified envelope.
