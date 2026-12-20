@@ -160,6 +160,9 @@ async def require_path_scan(flow: str, path, *, discard_on_error=False) -> bool:
     acquired = False
     try:
         if not enabled(flow):
+            from upload_scanner.extended_path_gate import selected, require
+            if selected(flow):
+                return await asyncio.to_thread(require, flow, path)
             return False
         if not _BUSY.acquire(blocking=False):
             raise _error("upload_scan_unavailable", 503)

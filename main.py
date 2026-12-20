@@ -432,11 +432,27 @@ async def lifespan(app: FastAPI):
                 log.warning("Test School live media lifecycle unavailable (%s)",type(exc).__name__)
             _test_media_stop.wait(5)
     _threading.Thread(target=_test_media_lifecycle,daemon=True,name="school-test-live-media").start()
+    # Optional low-priority, version-bound archival maintenance. Separate
+    # process, no application startup dependency or new service. The database
+    # advisory lock prevents overlapping scans across replicas/redeploys.
+    _legacy_sweep = None
+    if os.getenv("VERIFYD_UPLOAD_SCAN_LEGACY_R2_SWEEP") == "1" and os.getenv("RENDER_SERVICE_ID") == "srv-d6346v1r0fns73ec6ll0":
+        try:
+            import subprocess as _subprocess
+            import sys as _sys
+            _legacy_sweep = _subprocess.Popen([_sys.executable, "-m", "upload_scanner.legacy_r2_sweep"], stdin=_subprocess.DEVNULL)
+        except Exception as exc:
+            log.warning("Legacy archive maintenance unavailable (%s)", type(exc).__name__)
     try:
         yield
     finally:
         _test_media_stop.set()
         _broadcast_stop.set()
+        if _legacy_sweep is not None and _legacy_sweep.poll() is None:
+            try:
+                _legacy_sweep.terminate()
+            except OSError:
+                pass
 
 # Disable native OpenTelemetry logs: incompatible logger APIs can fail every ASGI request.
 # Keep standard Python/Uvicorn logs and existing health checks intact.
