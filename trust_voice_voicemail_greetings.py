@@ -4,6 +4,7 @@ No changes to active call signaling, Web Push, or existing voicemail uploads.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import tempfile
@@ -15,7 +16,7 @@ from typing import Optional
 
 from upload_scan_gate import require_bytes_scan
 from fastapi import APIRouter, File, Header, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 from database import get_db
 from trust_voice_signaling import (
@@ -232,16 +233,50 @@ def get_caller_greeting(handle: str, authorization: Optional[str] = Header(defau
 @router.get("/voicemail-greetings/me/audio")
 def play_my_greeting_audio(authorization: Optional[str] = Header(default=None)):
     owner = _owner(authorization)
-    return _stream_audio(_read(str(owner["id"])))
+    def current():
+        verified = _owner(authorization)
+        if verified["id"] != owner["id"]:
+            raise HTTPException(403, detail={"error": "greeting_access_changed"})
+        return _read(str(verified["id"]))
+    return _stream_audio(_read(str(owner["id"])), reauthorize=current)
 
 
 @router.get("/voicemail-greetings/for/{handle}/audio")
 def play_caller_greeting_audio(handle: str, authorization: Optional[str] = Header(default=None)):
     _caller, target = _caller_and_target(handle, authorization)
-    return _stream_audio(_read(str(target["id"])))
+    def current():
+        caller_now, target_now = _caller_and_target(handle, authorization)
+        if caller_now["id"] != _caller["id"] or target_now["id"] != target["id"]:
+            raise HTTPException(403, detail={"error": "greeting_access_changed"})
+        return _read(str(target_now["id"]))
+    return _stream_audio(_read(str(target["id"])), reauthorize=current)
 
 
-def _stream_audio(row):
+def _verified_greeting(obj, row, reauthorize):
+    """Scan the exact bounded response bytes and repeat the original ACL check."""
+    body = obj["Body"]
+    try:
+        size = obj.get("ContentLength")
+        if type(size) is not int or not 0 < size <= MAX_AUDIO_BYTES:
+            raise ValueError("greeting size")
+        payload = body.read(size + 1)
+        if type(payload) is not bytes or len(payload) != size:
+            raise ValueError("greeting size changed")
+    except Exception:
+        raise HTTPException(503, detail={"error": "greeting_security_unavailable"}) from None
+    finally:
+        body.close()
+    if asyncio.run(require_bytes_scan("VOICEMAIL_GREETING", payload)) is not True:
+        raise HTTPException(503, detail={"error": "greeting_security_unavailable"})
+    if reauthorize is None or reauthorize() != row:
+        raise HTTPException(409, detail={"error": "greeting_changed"})
+    return Response(payload, media_type=row.get("content_type") or "audio/webm", headers={
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": 'inline; filename="VeriFYD_Greeting"',
+    })
+
+
+def _stream_audio(row, *, reauthorize=None):
     if row.get("mode") != "audio" or not row.get("storage_key"):
         raise HTTPException(status_code=404, detail={"error": "recording_not_found"})
     if not _storage_configured():
@@ -251,6 +286,13 @@ def _stream_audio(row):
     except Exception:
         log.warning("Private voicemail greeting file unavailable")
         raise HTTPException(status_code=404, detail={"error": "recording_not_found"})
+    # Disabled until isolated route and playback latency tests are complete.
+    flag = os.getenv("VERIFYD_VOICEMAIL_GREETING_DELIVERY_SCAN", "0")
+    if flag == "1":
+        return _verified_greeting(obj, row, reauthorize)
+    if flag != "0":
+        obj["Body"].close()
+        raise HTTPException(503, detail={"error": "greeting_security_unavailable"})
     body = obj["Body"]
 
     def stream():
