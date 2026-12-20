@@ -111,3 +111,43 @@ validated, and existing entitlements are preserved. Provision independent
 bucket-only S3 credentials for each role. Never copy staging credentials or
 existing app-wide storage tokens. The current transport remains validation-
 bucket-only by design. Do not insert secrets into this repository.
+
+## Validation polling worker candidate
+The bounded `quarantine_worker_candidate.py` is a single-tick building
+block for a private worker. It lists only the fixed signed-request prefix,
+processes at most 16 jobs serially, checks existing results, skips malformed
+IDs, advances the pagination cursor even on rejected requests, and emits
+only summary counts. The R2 adapter explicitly accepts only the validation
+store and validation bucket. It is not a process supervisor or a running
+service; retry/backoff, freshness checks and capacity metrics still need
+hosted cross-service testing. Existing production paths remain unchanged.
+
+## Route inventory from main as of December 19, 2026
+- Circle: `trust_voice_attachments.py` send, metadata and download;
+  `trust_voice_circle_email.py` file upload/download; 
+  `trust_voice_circle_email_transport.py` inbound attachment fetch/persist;
+  `trust_voice_circle_email_apex_gateway.py` alternate inbound storage;
+  `trust_voice_voicemail_greetings.py` audio; shared profile media.
+- Safety: shared profile media and attachment services, school roster
+  document/managed roster and incident chat paths; verify role-specific
+  access separately, preserve safety communications and roster text flow.
+- Docs: `main.py` document, Trust Desk ZIP/bulk, Trust Mail, seal and
+  certificate verification; existing public certificate verification
+  contracts must not be accidentally converted to account-only.
+- Video: `main.py` video/audio/photo and widget ingress, link retrieved
+  media, existing async workers and private group video recording streams.
+- Classroom: `trust_voice_classroom_quarantine.py` assignment uploads and
+  shared attachment components. Its health response explicitly states
+  malware scanner inactive and file download unavailable. Preserve those
+  protections and classroom text workflows.
+- Therapy and Handle: inspected dedicated library, practice, registration,
+  certificate and app modules do not show direct multipart file ingress;
+  shared profile/communication attachment and alternate endpoints require
+  route and role-specific review. Do not equate absence of a direct
+  multipart handler with proven whole-application coverage.
+
+A seven-app endpoint test matrix still requires two isolated test identities,
+actual route-specific auth, clean fixtures, controlled scanner failure and
+harmless antivirus fixture rejection. No antivirus test file is to be sent
+to a live route that still bypasses the scanner. This inventory is a review
+starting point, not proof that every possible alternate path is covered.
