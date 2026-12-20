@@ -378,6 +378,9 @@ def _deliver(school, call_id):
                     logging.getLogger(__name__).info("safety_call_trace call_id=%s transport=%s provider_accepted=true",
                         str(call_id), device["transport"])
                 else:
+                    if device["transport"] != "fcm":
+                        from trust_voice_native_calls import apns_rejection_reason
+                        logging.getLogger(__name__).warning("Safety APNs call rejection reason=%s", apns_rejection_reason(response))
                     logging.getLogger(__name__).warning("safety_call_trace call_id=%s transport=%s provider_accepted=false status=%s", str(call_id), device["transport"], response.status_code)
                     if device["transport"] == "fcm":
                         logging.getLogger(__name__).warning(
