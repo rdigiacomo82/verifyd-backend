@@ -31,7 +31,7 @@ from botocore.config import Config
 from datetime import datetime, timezone
 from typing import Optional
 
-from upload_scan_gate import require_path_scan
+from upload_scan_gate import require_path_scan, enabled as scan_enabled, MAX_BYTES as SCAN_MAX_BYTES
 from fastapi import APIRouter, BackgroundTasks, File, Header, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
@@ -348,7 +348,8 @@ def attachments_health():
         "max_attachment_bytes": _max_attachment_bytes(),
         "content_validation": "signature_and_container_v1",
         "authenticity_analysis": "not_enabled",
-        "malware_scanning": "not_enabled",
+        "malware_scanning": ("enforced_pre_release" if scan_enabled("CIRCLE_ATTACHMENT")
+                             else "not_enabled"),
     }
 
 
@@ -401,6 +402,11 @@ async def send_attachment(
         )
 
     max_bytes = _max_attachment_bytes()
+    # Do not silently reduce an operator-configured attachment limit. The
+    # rollout is only supported while the full existing limit fits the engine.
+    if scan_enabled("CIRCLE_ATTACHMENT") and max_bytes > SCAN_MAX_BYTES:
+        raise HTTPException(503, detail={"error": "upload_scan_configuration_invalid",
+            "message": "Security inspection is temporarily unavailable."})
 
     attachment_id = "tvatt_" + uuid.uuid4().hex
     message_id = "tvmsg_" + uuid.uuid4().hex
