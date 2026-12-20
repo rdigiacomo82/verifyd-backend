@@ -66,6 +66,10 @@ def scan_payload(payload, *, mailbox_factory=validation_mailbox,
     malformed, tampered or unavailable result is never accepted.
     """
     _fixture_only(payload)
+    return _scan_fixed_payload(payload,mailbox_factory=mailbox_factory,clock=clock,sleep=sleep)
+
+def _scan_fixed_payload(payload, *, mailbox_factory, clock=time.monotonic, sleep=time.sleep):
+    """Internal fixed-store transport; callers must enforce role and size policy."""
     if not _LOCK.acquire(blocking=False):
         raise Rejected("validation scanner busy")
     try:

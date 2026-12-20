@@ -50,9 +50,16 @@ def r2_poller(mailbox, scan, *, scanner_limit):
     from upload_scanner.quarantine_mailbox import R2ValidationStore, BUCKET
     if type(mailbox.store) is not R2ValidationStore:
         raise Rejected("validation store required")
+    return _fixed_r2_poller(mailbox,scan,scanner_limit=scanner_limit)
+
+def _fixed_r2_poller(mailbox,scan,*,scanner_limit):
+    from upload_scanner.quarantine_mailbox import R2ValidationStore, R2ProductionStore
+    if type(mailbox.store) not in (R2ValidationStore,R2ProductionStore):
+        raise Rejected("fixed mailbox storage required")
     client = mailbox.store.client
+    bucket = mailbox.store.bucket
     def list_page(cursor, limit):
-        args={"Bucket":BUCKET,"Prefix":PREFIX+"request/","MaxKeys":limit}
+        args={"Bucket":bucket,"Prefix":PREFIX+"request/","MaxKeys":limit}
         if cursor is not None:
             args["ContinuationToken"]=cursor
         page=client.list_objects_v2(**args)
@@ -62,7 +69,7 @@ def r2_poller(mailbox, scan, *, scanner_limit):
     def exists(key):
         from botocore.exceptions import ClientError
         try:
-            client.head_object(Bucket=BUCKET,Key=mailbox.store._key(key))
+            client.head_object(Bucket=bucket,Key=mailbox.store._key(key))
             return True
         except ClientError as err:
             if err.response.get("Error",{}).get("Code") in ("404","NotFound","NoSuchKey"):

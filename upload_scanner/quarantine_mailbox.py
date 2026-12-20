@@ -1,8 +1,8 @@
-"""Staging-only, outbound R2 mailbox protocol. Not a production admission hook.
+"""Fixed-bucket outbound R2 mailbox protocol. Not itself an admission hook.
 
 No URLs, filenames, account IDs, provider IDs, or storage paths from users are
 accepted. Caller must durably bind a returned Job to an authorized owner/action.
-The scanner has only the validation bucket's scoped credentials and no app DB.
+The scanner role must have only its dedicated environment bucket credentials and no app DB.
 A verified result does NOT publish anything or assert that a file is safe.
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ import tempfile
 import time
 
 BUCKET = "verifyd-upload-quarantine-validation"
+PRODUCTION_BUCKET = "verifyd-upload-quarantine-production"
 PREFIX = "mailbox-v1/"
 CHUNK = 1024 * 1024
 MAX_TRANSPORT_BYTES = 2048 * CHUNK  # transport only, NOT scanner support
@@ -232,14 +233,14 @@ class Mailbox:
                 target.seek(0)
                 yield target
 
-class R2ValidationStore:
-    """Explicitly scoped S3 endpoint and existing SYNTHETIC-ONLY bucket.
-    No production bucket can be configured in this candidate.
-    """
+class _R2FixedStore:
+    """Fixed bucket selected by a concrete deployment-only role class."""
+    bucket = None
     def __init__(self, account_id, access_key, secret_key):
         if (not isinstance(account_id, str) or not _HEX32.fullmatch(account_id)
-                or not access_key or not secret_key):
-            raise Rejected("invalid staging storage configuration")
+                or not access_key or not secret_key
+                or self.bucket not in (BUCKET, PRODUCTION_BUCKET)):
+            raise Rejected("invalid fixed storage configuration")
         import boto3
         from botocore.config import Config
         self.client = boto3.session.Session().client("s3",
@@ -257,14 +258,14 @@ class R2ValidationStore:
             raise Rejected("invalid storage address")
         return key
     def create_once(self, key, stream, count):
-        self.client.put_object(Bucket=BUCKET, Key=self._key(key), Body=stream,
+        self.client.put_object(Bucket=self.bucket, Key=self._key(key), Body=stream,
                                ContentLength=count, ContentType="application/octet-stream",
                                IfNoneMatch="*")
     @contextmanager
     def open(self, key):
         from botocore.exceptions import ClientError
         try:
-            obj = self.client.get_object(Bucket=BUCKET, Key=self._key(key))
+            obj = self.client.get_object(Bucket=self.bucket, Key=self._key(key))
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
                 raise FileNotFoundError() from None
@@ -273,3 +274,11 @@ class R2ValidationStore:
             yield obj["Body"], obj["ContentLength"]
         finally:
             obj["Body"].close()
+
+class R2ValidationStore(_R2FixedStore):
+    """Only the synthetic validation bucket."""
+    bucket = BUCKET
+
+class R2ProductionStore(_R2FixedStore):
+    """Only the dedicated production quarantine; not shared app storage."""
+    bucket = PRODUCTION_BUCKET

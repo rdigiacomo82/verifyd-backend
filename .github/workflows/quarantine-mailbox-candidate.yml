@@ -4,6 +4,8 @@ on:
     paths:
       - 'upload_scan_gate.py'
       - 'upload_scanner/quarantine_*.py'
+      - 'upload_scanner/Dockerfile.production-worker'
+      - 'upload_scanner/Dockerfile.staging'
       - 'upload_scanner/sql/quarantine_admission_candidate.sql'
       - 'upload_scanner/large_fixture_probe.py'
       - 'tests/test_quarantine_*.py'
@@ -61,3 +63,20 @@ jobs:
         run: python -m pip install 'psycopg2-binary>=2.9,<3'
       - name: Test PostgreSQL admission and once-only consumption
         run: VERIFYD_TEST_DISPOSABLE_PG=1 python -m unittest discover -s tests -p 'test_quarantine_admission_pg.py' -v
+
+  production-image-no-activation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build dormant isolated production worker
+        run: docker build -f upload_scanner/Dockerfile.production-worker -t verifyd-quarantine-production-candidate .
+      - name: Confirm no environment or credential means no scanner startup
+        shell: bash
+        run: |
+          set +e
+          output="$(docker run --rm --network none --cap-drop=ALL --security-opt no-new-privileges:true verifyd-quarantine-production-candidate 2>&1)"
+          code="$?"
+          set -e
+          test "$code" -ne 0
+          grep -q "VERIFYD_PRODUCTION_SCANNER_STARTUP_FAILED Rejected" <<< "$output"

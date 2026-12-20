@@ -101,7 +101,11 @@ async def _inspect(payload: bytes, flow: str):
     _check_size(len(payload))
     try:
         async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
-            verdict = await _remote(payload)
+            if os.getenv("VERIFYD_UPLOAD_SCANNER_TRANSPORT", "https").strip() == "r2_production":
+                from upload_scanner.quarantine_production_candidate import scan_for_flow
+                verdict = await asyncio.to_thread(scan_for_flow, flow, payload)
+            else:
+                verdict = await _remote(payload)
         if (not isinstance(verdict, dict) or type(verdict.get("byte_size")) is not int
                 or verdict["byte_size"] != len(payload)
                 or verdict.get("sha256") != hashlib.sha256(payload).hexdigest()):

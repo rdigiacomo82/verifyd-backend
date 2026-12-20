@@ -192,3 +192,62 @@ gate flows using synthetic fixtures. It deletes only exact completed
 synthetic keys. No persistent signing keys are created, no customer data is
 read, no public gateway is used, and no production service is redeployed.
 Two processes in one staging container are not independent hosted services.
+
+## Dormant bounded production transport candidate
+A separate fixed `R2ProductionStore` targets only
+`verifyd-upload-quarantine-production`. It is never used by the synthetic
+staging adapter. The production candidate uses the existing service identity
+`verifyd-backend` for the producer and the **future** service name
+`verifyd-upload-scanner-production` for the scanner. On either service,
+`VERIFYD_PRODUCTION_MAILBOX_ENABLED=1` is required; absence, invalid mode, or
+credentials for the opposite role fail closed. The following secrets must be
+set through the authorized secret manager after scoped credential creation:
+`VERIFYD_PRODUCTION_R2_ACCOUNT_ID`,
+`VERIFYD_PRODUCTION_PRODUCER_ACCESS_KEY` and `VERIFYD_PRODUCTION_PRODUCER_SECRET_KEY`
+**on backend only**; `VERIFYD_PRODUCTION_SCANNER_ACCESS_KEY` and
+`VERIFYD_PRODUCTION_SCANNER_SECRET_KEY` **on scanner only**. Both roles need
+matching, independently random 32-byte hex
+`VERIFYD_PRODUCTION_MAILBOX_REQUEST_KEY_HEX` and
+`VERIFYD_PRODUCTION_MAILBOX_RESULT_KEY_HEX`. Never put the actual values in
+Git, chat, or logs. No credentials have been created or placed by this change.
+
+The producer supports `VERIFYD_UPLOAD_SCANNER_TRANSPORT=r2_production` only
+for the five reviewed bounded lanes with existing caps: PROFILE_MEDIA
+(3 MiB), VOICEMAIL_GREETING (3 MiB), CLASSROOM_QUARANTINE (8 MiB),
+SAFETY_ROSTER_DOCUMENT (3,000,000 bytes), and direct CIRCLE_EMAIL (8 MiB).
+Each existing lane flag defaults OFF; all other flows are deliberately
+ineligible. No smaller limits are imposed on any existing disabled lane.
+This does not cover inbound email or allow Classroom attachment downloads.
+The production runtime image candidate is
+`upload_scanner/Dockerfile.production-worker`. It verifies the bucket scope,
+current definitions and benign/test-signature readiness before polling.
+It never opens an upload endpoint; optional private liveness is health-only.
+The 24-hour lifecycle on the dedicated temporary mailbox-copy prefix is a
+fallback for failed or abandoned jobs; the protocol job lifetime is one
+hour. No canonical app storage is covered by that lifecycle.
+
+Do not deploy or activate this candidate until the distinct scoped
+credentials, real cross-service proof, per-route auth/latency testing, safe
+capacity and rollback behavior have been validated. A new permanent worker
+or deliberate conversion of the existing private staging scanner requires
+a reviewed cutover plan; no additional paid service is created here.
+Large synchronous requests still need a separate durable asynchronous
+integration to preserve existing 100 MiB attachments and 2 GiB video limits.
+
+### Hosted validation evidence, December 19, 2026 (New York)
+Staging commit `731dfcea2b46b6fee620e102cfe588a9bbe367c0` was deployed to
+`verifyd-upload-scanner-staging` as `dep-dcjjllgm7kps73afmor0` (instance
+`5zczx`). All four candidate CI workflows passed. Render shell emitted:
+- VERIFYD_HOSTED_GATE_SCANNER_SCOPE_PASS
+- VERIFYD_HOSTED_GATE_PRODUCER_SCOPE_PASS
+- VERIFYD_HOSTED_GATE_FLOW_PASS CIRCLE_ATTACHMENT
+- VERIFYD_HOSTED_GATE_FLOW_PASS CLASSROOM_QUARANTINE
+- VERIFYD_HOSTED_GATE_FLOW_PASS SAFETY_ROSTER_DOCUMENT
+- VERIFYD_HOSTED_GATE_CLEANUP PASS
+- VERIFYD_HOSTED_GATE_ROUNDTRIP_PASS
+
+The hosted program used separate credential environments in child processes
+within one private scanner container; the scanner evaluated six synthetic
+files with real ClamAV. Both tokens were denied access to the three existing
+app buckets and the production quarantine bucket. No real endpoint, account
+or customer file was used. No production deploy or enforcement flag change.
