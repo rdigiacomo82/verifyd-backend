@@ -1,0 +1,84 @@
+# Durable quarantine transport — isolated staging candidate
+
+This branch does NOT enable production scanning, change frontends, alter existing
+routes, change upload limits, or migrate the database. No real account or file
+may be used in the existing synthetic-only validation bucket.
+
+## Proposed permanent transport
+1. Backend authorizes the upload/source, retains existing per-plan limits,
+   snapshots exact bytes, and submits a random-ID payload to a dedicated private
+   R2 bucket with conditional create. It publishes a signed, expiring job
+   descriptor only after complete payload commit. No user names, paths, email
+   addresses, storage credentials or provider IDs in mailbox objects.
+2. Independently hosted scanner pulls jobs over authenticated S3 HTTPS from
+   that dedicated bucket; no inbound public scanner port, production access
+   token, database credentials, mail credentials, or other storage buckets.
+3. Scanner downloads once into private bounded scratch, checks size/digest,
+   scans the ENTIRE file, then conditionally creates a digest-bound signed
+   verdict. The backend checks descriptor, verdict, expiry, authorization and
+   exact byte hash before using a new private snapshot. Unknown, expired,
+   altered, missing or blocked verdict cannot release bytes.
+4. Production must separately introduce owner-bound PostgreSQL job/outbox
+   records, once-only delivery/processing, crash recovery, quota/backpressure,
+   result freshness and retry policy, queue polling fairness, bounded resource
+   consumption, monitoring, lifecycle cleanup and retention. The test Registry
+   uses SQLite; it is not a production migration or endpoint.
+
+## Security boundary
+- Only the validation bucket is hardcoded into R2ValidationStore. Use
+  Object Read & Write tokens limited to that exact bucket and different
+  credentials for producer and scanner. Prove other buckets denied using
+  non-sensitive test objects (no customer content). Existing staging bucket's
+  r2.dev/public custom domains are disabled; its lifecycle is 24 hours.
+- HMAC request and result keys must be distinct, random and secret. Generate
+  separately for each environment. For permanent worker consider asymmetric
+  signing (producer and scanner sign with independent private keys; each
+  receives only the other's verification key) and separate request/result
+  buckets with read-only/write scope as appropriate.
+- No public presigned quarantine URLs, previews, provider filenames, shared
+  private bucket credentials, scanner-side delivery, or false "safe" labels.
+  Scanner processes remain non-root with restricted subprocess network and
+  file access; service-level outbound policy must be independently verified.
+- No automatic deletion of production or legacy files. A positive scan result
+  is a point-in-time no-detection verdict, not a safety guarantee.
+
+## Larger uploads
+Actual existing entitlements (main.py): Video 50/150/500/2048 MiB, widget video
+2048 MiB, Photo 10/25/50/200 MiB, Audio 25/75/150/500 MiB, Docs/Trust Desk/
+Trust Mail up to 250 MiB, seal verification up to 150 MiB. Circle external
+mail caps are 8 MiB each/16 MiB total/3 files. Keep all limits unchanged.
+The mailbox supports transport up to 2048 MiB; this does NOT prove scan coverage.
+The existing deployed engine gate is 32 MiB. CI large engine probe tests whole
+synthetic WAVs at 33/200/250/500 MiB and a stored ZIP with a harmless test
+signature after a 33 MiB WAV. The 512 MiB test configuration is NOT approved
+for all file types or real traffic. ClamAV has a 2 GiB internal limit and
+resource constraints; exact 2 GiB entitlement and bounded archive processing
+need an independently verified capacity/engine policy. Never treat separate
+chunk scans as complete whole-object coverage. Maintain existing production
+behavior until supported limits and latency are verified.
+
+## Source-specific integration (not wired in this prototype)
+- Resend and Hostinger inbound: persist an owner-bound deferred attachment
+  record after validated provider/envelope checks, fetch bytes with existing
+  allowlist and size checks OUTSIDE long-lived DB transactions, then hold
+  in quarantine prior to complex content parsing. After verified verdict,
+  recheck ownership and provider ID/idempotency; publish through existing
+  storage path. Existing unscanned warnings remain until validated. No
+  download of blocked/pending content. Do not break body delivery or retries.
+- Legacy files: enumerate from authorized DB records only; copy exact object
+  version to a separate quarantine job with digest and owner/action binding.
+  Never bulk-delete existing files. Decide handling on mismatch or detection
+  after dry-run inventory; recheck access on every request; do not reset
+  previous signed evidence or claim old files already scanned.
+- Alternate paths: inspect link-fetched media, provider recordings, Lens,
+  widget, installer/admin paths, upload/worker queues and any presigned
+  direct-to-storage writers. Preserve legitimate fetch constraints; stage
+  bytes before parsing and before a public URL or job is issued. Direct
+  storage uploads must target quarantine only, never served buckets.
+- Therapy's structured library text is not a file upload; inspect local
+  imports and shared attachment routes instead of scanning text needlessly.
+
+The Registry tests source-scoped ownership at the protocol level only.
+Provider jobs, production API endpoints, database role/membership ACLs, user
+interface, authentication, and mobile-device end-to-end flows still require
+real staging tests. No tests here use user data or production credentials.
