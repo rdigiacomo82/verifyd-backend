@@ -93,7 +93,7 @@ def stream_body(body):
         body.close()
 
 
-def check_certified_delivery(bucket, cid, *, package=False, connect=None):
+def check_certified_delivery(bucket, cid, *, package=False, connect=None, media=None):
     """Refuse mutable links and fallback copies for a policy-blocked key.
 
     Redirects cannot bind a client to a particular ETag. Hold the same
@@ -107,7 +107,20 @@ def check_certified_delivery(bucket, cid, *, package=False, connect=None):
     ):
         raise _unavailable()
     prefix, suffix = ("certified-files", ".zip") if package else ("certified-documents", ".pdf")
-    keys = [f"{prefix}/{plan}/{cid}{suffix}" for plan in ("pro", "creator", "enterprise", "free")]
+    formats = {
+        "video": ("certified", (".mp4",)),
+        "audio": ("certified-audio", (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".webm")),
+        "photo": ("certified-photos", (".jpg", ".png", ".webp")),
+        "desk": ("trust-desk", (".zip",)),
+    }
+    if media is None:
+        extensions = (suffix,)
+    elif media in formats and not package:
+        prefix, extensions = formats[media]
+    else:
+        raise _unavailable()
+    keys = [f"{prefix}/{plan}/{cid}{extension}"
+            for plan in ("pro", "creator", "enterprise", "free") for extension in extensions]
     if not all(eligible(bucket, key) for key in keys):
         raise _unavailable()
     try:
