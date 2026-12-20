@@ -135,6 +135,32 @@ def _enqueue_file_job(
         selected_queue,
     )
 
+    # Opt-in candidate: the current authorized upload goes only to isolated
+    # quarantine until a background consumer verifies its signed whole-file
+    # verdict. Existing queue/storage behavior remains unchanged by default.
+    from upload_scanner.quarantine_queue_candidate import (selected, process_quarantine_upload_job,
+        delegation_enabled, create_delegated_descriptor, descriptor_key, DELEGATED_MARKER)
+    flow = selected(getattr(worker_func, "__name__", ""))
+    if flow is not None:
+        from upload_scanner.quarantine_production_candidate import _mailbox
+        try:
+            # Never fall back to permanent consumer credentials or raw storage
+            # after a selected flow fails. Default-disabled flows are unchanged.
+            from upload_scanner.quarantine_mailbox import TTL,Rejected
+            if not delegation_enabled():
+                raise Rejected("delegated quarantine not enabled")
+            blob=create_delegated_descriptor(_mailbox("producer"),raw_path,
+                flow=flow,job_id=job_id,owner=email,filename=filename,suppress_email=suppress_email)
+            key=descriptor_key(job_id)
+            if not r.set(key,blob,nx=True,ex=TTL):
+                raise Rejected("duplicate delegated descriptor")
+            descriptor=DELEGATED_MARKER
+            return q.enqueue(process_quarantine_upload_job, descriptor, filename,
+                email, suppress_email, job_id=job_id,
+                job_timeout=job_timeout + 420, result_ttl=RESULT_TTL_SECONDS)
+        finally:
+            _safe_remove(raw_path)
+
     r2_key = _try_store_file_in_r2(job_id, raw_path, filename)
     if r2_key:
         _safe_remove(raw_path)
@@ -463,3 +489,4 @@ def enqueue_web_capture(job_id: str, url: str, email: str):
         job_timeout=900,
         result_ttl=RESULT_TTL_SECONDS,
     )
+
