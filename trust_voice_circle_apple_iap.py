@@ -86,7 +86,17 @@ def _verifier(environment: str):
     from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
     key = (environment, tuple(_roots()))
     if key not in _verifiers:
-        certificates = [Path(p).read_bytes() for p in _roots()]
+        # Accept the packaged Apple G3 certificate as PEM, retaining configured DER roots.
+        from ssl import PEM_cert_to_DER_cert
+        from hashlib import sha256
+        certificates = []
+        for p in _roots():
+            cert = Path(p).read_bytes()
+            if cert.startswith(b"-----BEGIN CERTIFICATE-----"):
+                cert = PEM_cert_to_DER_cert(cert.decode("ascii"))
+                if sha256(cert).hexdigest() != "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179":
+                    raise ValueError("invalid_apple_root")
+            certificates.append(cert)
         _verifiers[key] = SignedDataVerifier(
             certificates, True,
             Environment.PRODUCTION if environment == "Production" else Environment.SANDBOX,
