@@ -47,4 +47,8 @@ def test_private_status_and_download_route_contract():
     assert funcs["job_status"].index("require_access(job_id, authorization)") < funcs["job_status"].index("trust_desk_package_exists(job_id)")
     download=funcs["docs_bulk_download"]
     assert "get_job_result" not in download
-    assert download.index("require_access(job_id, authorization)") < download.index("client.get_object")
+    # Authorization must precede the actual guarded storage read. A direct
+    # read here would bypass the exact-version malware containment policy.
+    assert download.index("require_access(job_id, authorization)") < download.index("guarded_get_object(client, bucket,")
+    assert "client.get_object" not in download
+    assert "except HTTPException:\n        raise" in download

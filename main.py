@@ -13,7 +13,7 @@
 # ============================================================
 
 from upload_scan_gate import require_path_scan
-from fastapi import FastAPI, UploadFile, File, Form, Request, Depends, Header, Query
+from fastapi import HTTPException, FastAPI, UploadFile, File, Form, Request, Depends, Header, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -483,6 +483,8 @@ app.include_router(trust_voice_messages_router)
 # Apple IAP routes: disabled until signed verifier, sandbox tests and notifications are configured.
 app.include_router(trust_voice_circle_apple_iap_router)
 app.include_router(trust_voice_circle_google_iap_router)
+from circle_web_billing import router as circle_web_router, PLAN as circle_web_plan
+app.include_router(circle_web_router)
 app.include_router(trust_voice_therapy_apple_iap_router)
 app.include_router(trust_voice_therapy_google_iap_router)
 
@@ -571,6 +573,8 @@ app.include_router(trust_voice_classrooms_router)
 app.include_router(trust_voice_classroom_library_router)
 app.include_router(trust_voice_classroom_invitations_router)
 app.include_router(trust_voice_classroom_quarantine_router)
+from trust_voice_classroom_files import router as classroom_files_router
+app.include_router(classroom_files_router)
 app.include_router(trust_voice_personal_coursework_router)
 app.include_router(trust_voice_classroom_tools_router)
 app.include_router(trust_voice_therapy_practice_router)
@@ -1240,8 +1244,13 @@ async def download_photo(cid: str):
     Mirrors /download/{cid} for videos.
     """
     from fastapi.responses import Response
+    from upload_scanner.legacy_delivery_guard import guarded_get_object
 
     # Try R2 first
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, media="photo")
     try:
         from storage import _get_client, BUCKET
         client = _get_client()
@@ -1249,8 +1258,11 @@ async def download_photo(cid: str):
             for ext in (".jpg", ".png", ".webp"):
                 key = f"certified-photos/{plan}/{cid}{ext}"
                 try:
-                    obj = client.get_object(Bucket=BUCKET, Key=key)
-                    data = obj["Body"].read()
+                    obj = guarded_get_object(client, BUCKET, key)
+                    try:
+                        data = obj["Body"].read()
+                    finally:
+                        obj["Body"].close()
                     content_type = {
                         ".jpg": "image/jpeg",
                         ".png": "image/png",
@@ -1264,8 +1276,12 @@ async def download_photo(cid: str):
                             "Cache-Control": "private, max-age=3600",
                         }
                     )
+                except HTTPException:
+                    raise
                 except Exception:
                     continue
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 photo download lookup failed for %s: %s", cid, e)
 
@@ -1528,6 +1544,7 @@ async def download_audio(cid: str):
         return JSONResponse({"error": "Private Docs artifact; use verified package retrieval."}, status_code=404)
     """Serve certified audio — checks R2 first, falls back to Redis."""
     from fastapi.responses import Response, StreamingResponse
+    from upload_scanner.legacy_delivery_guard import guarded_get_object, stream_body
 
     audio_exts = (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".oga", ".opus", ".webm")
     content_types = {
@@ -1543,6 +1560,10 @@ async def download_audio(cid: str):
     }
 
     # R2 first. Look directly across plan folders and extensions.
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, media="audio")
     try:
         from storage import _get_client, BUCKET, PUBLIC_URL, CERT_URL_TTL, r2_available
 
@@ -1557,20 +1578,24 @@ async def download_audio(cid: str):
                         # instead of opening an inline audio player. This also works
                         # when PUBLIC_URL is configured and cannot carry response
                         # header overrides.
-                        obj = client.get_object(Bucket=BUCKET, Key=key)
+                        obj = guarded_get_object(client, BUCKET, key)
                         media_type = content_types.get(ext.lower(), "application/octet-stream")
                         filename = f"VeriFYD_Certified_Audio_{cid[:8]}{ext}"
                         log.info("download-audio: R2 hit job=%s key=%s", cid, key)
                         return StreamingResponse(
-                            obj["Body"].iter_chunks(chunk_size=1024 * 1024),
+                            stream_body(obj["Body"]),
                             media_type=media_type,
                             headers={
                                 "Content-Disposition": f'attachment; filename="{filename}"',
                                 "Cache-Control": "private, max-age=3600",
                             },
                         )
+                    except HTTPException:
+                        raise
                     except Exception:
                         continue
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 audio download lookup failed for %s: %s", cid, e)
 
@@ -2070,6 +2095,8 @@ def download_trust_desk_package(cid: str):
         url = get_trust_desk_download_url(cid)
         log.info("download-trust-desk: R2 hit job=%s", cid)
         return RedirectResponse(url)
+    except HTTPException:
+        raise
     except Exception as exc:
         log.warning("download-trust-desk failed for %s: %s", cid, exc)
         return JSONResponse({"error": "Unable to prepare Trust Desk package download."}, status_code=500)
@@ -2080,10 +2107,13 @@ def docs_bulk_download(job_id: str, authorization: str = Header(default="")):
     from docs_bulk_auth import require_access
     from storage import docs_storage_target, get_trust_desk_package_key
     from fastapi.responses import StreamingResponse
+    from upload_scanner.legacy_delivery_guard import guarded_get_object
     require_access(job_id, authorization)
     try:
         client, bucket = docs_storage_target(job_id)
-        obj = client.get_object(Bucket=bucket, Key=get_trust_desk_package_key(job_id))
+        obj = guarded_get_object(client, bucket, get_trust_desk_package_key(job_id))
+    except HTTPException:
+        raise
     except Exception:
         return JSONResponse({"error": "Package unavailable."}, status_code=404)
     body = obj["Body"]
@@ -2108,6 +2138,11 @@ async def download_document(cid: str):
     certificates, more reliable immediately after upload.
     """
     from fastapi.responses import Response, StreamingResponse
+
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    from storage import BUCKET as delivery_bucket
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, package=False)
 
     fname = f"VeriFYD_Certified_Document_{cid[:8]}.pdf"
 
@@ -2173,6 +2208,11 @@ async def download_certified_file_package(cid: str):
     summary PDF plus individually certified reports for supported internal files.
     """
     from fastapi.responses import Response, StreamingResponse
+
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    from storage import BUCKET as delivery_bucket
+    import asyncio
+    await asyncio.to_thread(check_certified_delivery, delivery_bucket, cid, package=True)
 
     fname = f"VeriFYD_Certified_File_Package_{cid[:8]}.zip"
 
@@ -3889,11 +3929,16 @@ def download(cid: str):
     fname = f"VeriFYD_Certified_{cid[:8]}.mp4"
 
     # ── Try R2 first ──────────────────────────────────────────
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    check_certified_delivery(delivery_bucket, cid, media="video")
     try:
         from storage import get_download_url, certified_exists, r2_available
         if r2_available() and certified_exists(cid):
             url = get_download_url(cid)
             return RedirectResponse(url=url, status_code=302)
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 download lookup failed for %s: %s", cid, e)
 
@@ -3982,11 +4027,16 @@ def pro_download(cid: str, email: str = ""):
     increment_downloads(cid)
     fname = f"VeriFYD_Certified_{cid[:8]}.mp4"
 
+    from storage import BUCKET as delivery_bucket
+    from upload_scanner.legacy_delivery_guard import check_certified_delivery
+    check_certified_delivery(delivery_bucket, cid, media="video")
     try:
         from storage import get_download_url, certified_exists, r2_available
         if r2_available() and certified_exists(cid):
             url = get_download_url(cid)
             return RedirectResponse(url=url, status_code=302)
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning("R2 pro-download lookup failed for %s: %s", cid, e)
 
@@ -5106,6 +5156,9 @@ async def paypal_webhook(request: Request):
         plan_id    = resource.get("plan_id", "")
         sub_id     = resource.get("id", "")
 
+        # Circle uses linked-account verification. Never change a separate product by email.
+        if plan_id == circle_web_plan or (event_type.startswith("BILLING.SUBSCRIPTION.") and not plan_id):
+            return JSONResponse({"status": "outside legacy billing"}, status_code=200)
         # Extract subscriber email
         subscriber = resource.get("subscriber", {})
         email      = subscriber.get("email_address", "")
@@ -7016,9 +7069,13 @@ async def send_certified_email_endpoint(request: Request):
             if size and size > max_bytes:
                 attachment_status.append({"filename": filename, "status": f"not attached; file is larger than {max_mb:g} MB, link included instead"})
                 return
-            obj = client.get_object(Bucket=BUCKET, Key=key)
-            body = obj.get("Body")
-            raw = body.read() if body is not None else b""
+            from upload_scanner.legacy_delivery_guard import guarded_get_object
+            obj = guarded_get_object(client, BUCKET, key)
+            body = obj["Body"]
+            try:
+                raw = body.read()
+            finally:
+                body.close()
             if not raw:
                 attachment_status.append({"filename": filename, "status": "not attached; empty object, link included instead"})
                 return

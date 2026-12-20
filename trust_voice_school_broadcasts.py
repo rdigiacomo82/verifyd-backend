@@ -410,6 +410,31 @@ def read_for(school_id,aid):
             "readiness":readiness,"extensions_enabled":extensions_enabled(),
             "classrooms":groups,"backup_policy":backup}
 
+@router.get("/schools/{school_id}/emergency-handoff-status")
+def emergency_handoff_status(school_id: str, authorization: Optional[str] = Header(default=None)):
+    """Authorize manual phone actions only. Never initiate a call, text or alert."""
+    from fastapi.responses import JSONResponse
+    from trust_voice_school_incident_chat import _live_allowed_in_cursor
+    actor_id = str(_actor(authorization)["id"])
+    schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        kind, _ = role(cur, school_id, actor_id)
+        if kind not in SENDER_ROLES:
+            fail(403, "school_personnel_required")
+        state = _readiness(cur, school_id)
+        # Preserve existing owner-activated live schools. For other schools,
+        # require current staff and schoolwide authorization. Neither path
+        # depends on push availability or changes a notification permission.
+        allowed = bool(state["approved"] and not state["suspended"] and (
+            _live_allowed_in_cursor(cur, school_id) or
+            (state["acknowledged"] and acknowledged(cur, school_id))
+        ))
+    return JSONResponse({"ok": True, "school_id": school_id, "role": kind,
+                         "manual_handoff_allowed": allowed, "emergency_services_connected": False},
+                        headers={"Cache-Control": "no-store"})
+
+
 @router.get("/schools/{school_id}/broadcasts")
 def read(school_id:str,authorization:Optional[str]=Header(default=None)):
     return read_for(school_id,str(_actor(authorization)["id"]))

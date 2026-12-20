@@ -292,7 +292,8 @@ async def remove_participant(room, identity):
 
 
 @router.post("/schools/{school}/calls/{call_id}/media/connection")
-def media_connection(school: str, call_id: UUID, identity: str = Depends(call_actor)):
+def media_connection(school: str, call_id: UUID, identity: str = Depends(call_actor),
+                     screen_share: bool = False):
     from database import get_db
     from fastapi.responses import JSONResponse
     from livekit import api
@@ -314,13 +315,22 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
         room_name = media_room_name(school,call_id,row["response_room_id"])
         participant = media_identity(room_name,identity)
         sources = ["microphone", "camera"] if row["media"] == "video" else ["microphone"]
+        # check_participants above validates the activated school, both current
+        # administrators and any block before issuing this room-bound grant.
+        # Only direct video clients may request the additional video source.
+        # Keep legacy clients, audio, emergency rooms and screen audio unchanged.
+        if screen_share and row["media"] == "video" and row["response_room_id"] is None:
+            sources.append("screen_share")
         grants = api.VideoGrants(room_join=True, room=room_name, can_subscribe=True,
                                  can_publish=True, can_publish_data=False, can_publish_sources=sources)
         token = (api.AccessToken(_livekit_key(), _livekit_secret())
                  .with_identity(participant).with_grants(grants)
                  .with_ttl(timedelta(seconds=30)).to_jwt())
-        return JSONResponse({"server_url": _livekit_url(), "participant_token": token},
-                            headers={"Cache-Control": "no-store"})
+        result = {"server_url": _livekit_url(), "participant_token": token}
+        if screen_share:
+            result["permissions"] = {"can_publish": True, "can_publish_sources": sources,
+                                     "can_subscribe": True, "can_publish_data": False}
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/schools/{school}/calls/incoming")
