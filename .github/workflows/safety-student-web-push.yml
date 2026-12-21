@@ -9,7 +9,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install fastapi pydantic psycopg2-binary requests pywebpush cryptography python-multipart python-dotenv httpx pyjwt
