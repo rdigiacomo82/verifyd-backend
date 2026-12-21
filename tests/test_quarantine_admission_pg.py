@@ -154,6 +154,11 @@ class GreetingLedgerPostgresTests(unittest.TestCase):
             self.assertFalse(check(etag='"different-version"'))
             self.assertFalse(check(path=GREETING_PREFIX + "other/greeting.wav"))
 
+            # Refresh candidates are stale for maintenance before playback expires.
+            with conn.cursor() as cur:
+                cur.execute("UPDATE verifyd_legacy_r2_scan_audit_v1 SET scanned_at=now()-interval '19 hours'")
+            self.assertFalse(ledger.seen(bucket, key, version, len(payload)))
+            self.assertTrue(check())
             with conn.cursor() as cur:
                 cur.execute("UPDATE verifyd_legacy_r2_scan_audit_v1 SET scanned_at=now()-interval '25 hours'")
             self.assertFalse(ledger.seen(bucket, key, version, len(payload)))

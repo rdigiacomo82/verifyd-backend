@@ -36,6 +36,8 @@ def key_hash(value):
 GREETING_BUCKET = "verifyd-trust-voice-private"
 GREETING_PREFIX = "trust-voice/voicemail-greetings/"
 GREETING_VERDICT_MAX_AGE_HOURS = 24
+# Refresh before playback's stricter expiry; never extend a clean verdict.
+GREETING_REFRESH_AGE_HOURS = 18
 
 def active_prefixes(bucket):
     prefixes = PREFIXES.get(bucket, ())
@@ -140,7 +142,7 @@ class Ledger:
                    PRIMARY KEY(bucket,object_key_sha256,object_version_sha256,size_bytes))""")
     def seen(self,bucket,key,etag,size):
         # Match playback freshness without changing other archives or permanent holds.
-        hours = (GREETING_VERDICT_MAX_AGE_HOURS
+        hours = (GREETING_REFRESH_AGE_HOURS
                  if bucket == GREETING_BUCKET and key.startswith(GREETING_PREFIX)
                  else 30 * 24)
         with self.connect() as c:
