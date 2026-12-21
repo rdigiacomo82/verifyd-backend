@@ -35,6 +35,7 @@ def key_hash(value):
 
 GREETING_BUCKET = "verifyd-trust-voice-private"
 GREETING_PREFIX = "trust-voice/voicemail-greetings/"
+GREETING_VERDICT_MAX_AGE_HOURS = 24
 
 def active_prefixes(bucket):
     prefixes = PREFIXES.get(bucket, ())
@@ -138,12 +139,16 @@ class Ledger:
                    scanned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                    PRIMARY KEY(bucket,object_key_sha256,object_version_sha256,size_bytes))""")
     def seen(self,bucket,key,etag,size):
+        # Match playback freshness without changing other archives or permanent holds.
+        hours = (GREETING_VERDICT_MAX_AGE_HOURS
+                 if bucket == GREETING_BUCKET and key.startswith(GREETING_PREFIX)
+                 else 30 * 24)
         with self.connect() as c:
             q=c.cursor()
             q.execute("""SELECT scan_verdict FROM verifyd_legacy_r2_scan_audit_v1
                 WHERE bucket=%s AND object_key_sha256=%s AND object_version_sha256=%s AND size_bytes=%s
-                AND (scan_verdict='blocked_by_policy' OR scanned_at>now()-interval '30 days')""",
-                (bucket,key_hash(key),key_hash(etag),size))
+                AND (scan_verdict='blocked_by_policy' OR scanned_at>now()-make_interval(hours => %s))""",
+                (bucket,key_hash(key),key_hash(etag),size,hours))
             return q.fetchone() is not None
     def save(self,bucket,key,etag,size,digest,verdict):
         if verdict not in {"no_detection","blocked_by_policy"} or not digest:

@@ -579,7 +579,9 @@ app.include_router(trust_voice_personal_coursework_router)
 app.include_router(trust_voice_classroom_tools_router)
 app.include_router(trust_voice_therapy_practice_router)
 from trust_voice_assignment_drafts import router as assignment_drafts_router
+from trust_voice_study_studio import router as study_studio_router
 app.include_router(assignment_drafts_router)
+app.include_router(study_studio_router)
 app.include_router(trust_voice_therapy_professionals_router)
 app.include_router(trust_voice_therapy_library_router)
 app.include_router(trust_voice_therapy_achievements_router)

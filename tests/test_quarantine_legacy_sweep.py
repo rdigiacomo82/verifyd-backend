@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from upload_scanner import legacy_r2_sweep as sweep
 from upload_scanner import legacy_r2_audit as audit
 
@@ -9,6 +9,20 @@ class Ledger:
     def save(self,b,k,e,s,d,v): self.records[b,k,e,s]=(d,v)
 
 class Sweep(unittest.TestCase):
+    def test_sweep_refreshes_greetings_at_playback_freshness_boundary(self):
+        connect = MagicMock()
+        cursor = connect.return_value.__enter__.return_value.cursor.return_value
+        ledger = audit.Ledger(connect)
+        cursor.fetchone.return_value = None
+        self.assertFalse(ledger.seen(audit.GREETING_BUCKET, audit.GREETING_PREFIX+"synthetic", "v", 4))
+        query, args = cursor.execute.call_args.args
+        self.assertIn("scan_verdict='blocked_by_policy' OR", query)
+        self.assertEqual(args[-1], 24)
+        cursor.fetchone.return_value = ("blocked_by_policy",)
+        self.assertTrue(ledger.seen(audit.GREETING_BUCKET, audit.GREETING_PREFIX+"synthetic", "v", 4))
+        ledger.seen("verifyd-videos", "uploads/synthetic", "v", 4)
+        self.assertEqual(cursor.execute.call_args.args[1][-1], 720)
+
     def test_greeting_prefix_opt_in_only(self):
         import os
         bucket="verifyd-trust-voice-private"

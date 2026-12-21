@@ -263,7 +263,7 @@ class GreetingLedger(TestCase):
             cursor.fetchone.return_value=row
             return exact_greeting_verdict(bucket,key,"version",payload,connect=connect)
         self.assertTrue(check(dict(scan_verdict="no_detection",content_sha256=digest,fresh=True)))
-        self.assertEqual(cursor.execute.call_args.args[1],(bucket,key_hash(key),key_hash("version"),len(payload)))
+        self.assertEqual(cursor.execute.call_args.args[1],(24,bucket,key_hash(key),key_hash("version"),len(payload)))
         self.assertFalse(check(None))
         self.assertFalse(check(dict(scan_verdict="no_detection",content_sha256="other",fresh=True)))
         self.assertFalse(check(dict(scan_verdict="no_detection",content_sha256=digest,fresh=False)))

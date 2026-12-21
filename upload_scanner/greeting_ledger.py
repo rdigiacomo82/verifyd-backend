@@ -1,7 +1,8 @@
 """Read-only optional greeting preverification, not an authorization mechanism."""
 import hashlib
 from fastapi import HTTPException
-from upload_scanner.legacy_r2_audit import GREETING_BUCKET, GREETING_PREFIX, key_hash
+from upload_scanner.legacy_r2_audit import (GREETING_BUCKET, GREETING_PREFIX,
+                                          GREETING_VERDICT_MAX_AGE_HOURS, key_hash)
 
 def exact_greeting_verdict(bucket, key, etag, payload, *, connect=None):
     """Only a recent signed-scan ledger record for exact bytes can skip scanning.
@@ -20,11 +21,11 @@ def exact_greeting_verdict(bucket, key, etag, payload, *, connect=None):
         with connect() as db:
             with db.cursor() as cur:
                 cur.execute("""SELECT scan_verdict, content_sha256,
-                    scanned_at > now() - interval '24 hours' AS fresh
+                    scanned_at > now() - make_interval(hours => %s) AS fresh
                     FROM verifyd_legacy_r2_scan_audit_v1
                     WHERE bucket=%s AND object_key_sha256=%s
                     AND object_version_sha256=%s AND size_bytes=%s""",
-                    (bucket, key_hash(key), key_hash(etag), len(payload)))
+                    (GREETING_VERDICT_MAX_AGE_HOURS, bucket, key_hash(key), key_hash(etag), len(payload)))
                 row = cur.fetchone()
     except Exception:
         raise HTTPException(503, detail={"error": "greeting_security_unavailable"}) from None
