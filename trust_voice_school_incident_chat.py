@@ -91,8 +91,13 @@ def _schema():
         )""")
         cur.execute("""CREATE INDEX IF NOT EXISTS safety_incident_lifecycle_lookup
             ON verifyd_safety_incident_lifecycle_events(report_id,created_at,event_type)""")
-        cur.execute("""ALTER TABLE verifyd_safety_incident_outbox
-            ADD COLUMN IF NOT EXISTS escalation_level INTEGER NOT NULL DEFAULT 0""")
+        # This runs on inbox polls. Even a no-op ALTER takes an exclusive lock.
+        cur.execute("""SELECT 1 FROM pg_catalog.pg_attribute
+            WHERE attrelid='verifyd_safety_incident_outbox'::regclass
+              AND attname='escalation_level' AND attnum>0 AND NOT attisdropped""")
+        if not cur.fetchone():
+            cur.execute("""ALTER TABLE verifyd_safety_incident_outbox
+                ADD COLUMN IF NOT EXISTS escalation_level INTEGER NOT NULL DEFAULT 0""")
         # Observer assignments are separate from incident recipients and never grant chat access.
         cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_school_initial_notices (
             report_id TEXT NOT NULL REFERENCES verifyd_safety_training_reports(report_id),
@@ -294,7 +299,22 @@ def close_student_family_report(report_id,student_id,school_id,note):
 
 @router.get("/alerts/student-closures")
 def student_closures(authorization:Optional[str]=Header(default=None)):
-    aid=str(_actor(authorization)["id"]);_schema()
+    from psycopg2.errors import DeadlockDetected
+
+    # Retry only this read, after get_db has rolled back the entire attempt.
+    # Recheck the actor and every recipient even if some rows were already read.
+    for attempt in range(2):
+        aid = str(_actor(authorization)["id"])
+        try:
+            _schema()
+            return _read_student_closures(aid)
+        except DeadlockDetected as exc:
+            if attempt:
+                raise HTTPException(503, detail={"error": "student_closures_busy"},
+                                    headers={"Retry-After": "1"}) from exc
+
+
+def _read_student_closures(aid):
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT n.report_id,n.acknowledged_at,r.category,r.closed_at,v.handle AS student_handle
