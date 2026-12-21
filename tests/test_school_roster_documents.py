@@ -76,6 +76,23 @@ class SchoolRosterDocumentParserTests(unittest.TestCase):
         first=[["Student ID","First Name","Last Name"],["REG001","Alex","Lee"]]
         with self.assertRaisesRegex(ValueError,"Word table 2, row 1 .*header"):
             roster_documents._docx_rows(self.word(first,[["REG002","",""]]))
+        with self.assertRaisesRegex(ValueError,"Word table 2, row 1 .*header"):
+            roster_documents._docx_rows(self.word(first,[["REG002","Jay"]]))
+
+    def test_mixed_pdf_cannot_lose_an_image_only_page(self):
+        from PIL import Image
+        from reportlab.lib.utils import ImageReader
+        out=io.BytesIO()
+        doc=canvas.Canvas(out)
+        doc.drawString(40,750,"Student ID | First Name | Last Name")
+        doc.drawString(40,730,"REG001 | Alex | Lee")
+        doc.showPage()
+        doc.drawImage(ImageReader(Image.new("RGB",(4,4),"black")),40,600,200,100)
+        doc.drawString(40,30,"Page 2 of 2")
+        doc.showPage()
+        doc.save()
+        with self.assertRaisesRegex(ValueError,"PDF page 2 .*image"):
+            roster_documents._pdf_rows(out.getvalue())
 
     def test_pdf_csv_and_layout_columns_preserve_names(self):
         for header,data in [("Student ID, First Name, Last Name",'REG001, Alex, "Lee, Jr."'),

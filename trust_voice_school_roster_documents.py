@@ -100,7 +100,7 @@ def _collect_rows(table_rows, *, source="Roster", locations=None, separators=Non
         if not header:
             # Permit a title above the table, but do not discard a possible
             # student record that precedes a header or sits in a second table.
-            if (len(cells)>=3 and len(set(cells))>1) or any("@" in cell for cell in cells):
+            if len(set(cells))>1 or any("@" in cell for cell in cells):
                 raise ValueError(f"{location} needs a roster header above it. Include student ID, first name and last name.")
             continue
         if len(cells)!=width:
@@ -155,6 +155,7 @@ def _pdf_rows(raw):
         lines=[line.strip(" ") for line in text.splitlines() if line.strip()]
         # PDF extraction loses the cell grid. Only import confidently
         # separated text columns; image/scanned pages fail closed.
+        before=len(table)
         for line_number,line in enumerate(lines,1):
             location=f"PDF page {number}, row {line_number}"
             if re.fullmatch(r"page\s+\d+(?:\s*(?:of|/)\s*\d+)?",line,re.IGNORECASE):
@@ -179,6 +180,8 @@ def _pdf_rows(raw):
             table.append(cells)
             locations.append(location)
             separators.append(separator)
+        if len(table)==before and len(page.images):
+            raise ValueError(f"PDF page {number} has an image without readable roster text. Export the roster to CSV.")
     return _collect_rows(table,locations=locations,separators=separators)
 
 
