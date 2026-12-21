@@ -16,6 +16,9 @@ on:
       - 'trust_voice_school_incident_chat.py'
       - 'tests/test_school_staff_response_thread.py'
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   school-response-privacy:
     runs-on: ubuntu-latest
