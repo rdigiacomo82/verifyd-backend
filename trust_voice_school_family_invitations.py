@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
+from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from database import get_db, create_otp, verify_otp, is_valid_email
@@ -39,13 +40,13 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _enabled(school_id: str):
-    _require_enrollment_enabled(school_id)
+def _enabled(school_id: str, cur=None):
+    _require_enrollment_enabled(school_id, cur)
     if os.getenv("VERIFYD_SAFETY_FAMILY_INVITES_ENABLED", "0").strip().lower() not in ("1", "true", "yes", "on"):
         raise HTTPException(404, detail={"error": "family_invitations_not_enabled_for_school"})
     schools = {part.strip() for part in os.getenv(
         "VERIFYD_SAFETY_FAMILY_INVITE_SCHOOL_IDS", "").split(",") if part.strip()}
-    if school_id not in schools:
+    if not in_enrollment_scope(school_id, schools, cur):
         raise HTTPException(404, detail={"error": "family_invitations_not_enabled_for_school"})
 
 
@@ -184,7 +185,7 @@ def _invite_locked(cur, code: str):
     if not row:
         raise HTTPException(403, detail={"error":"invalid_or_expired_invitation"})
     item = dict(row)
-    _enabled(item["school_id"])
+    _enabled(item["school_id"], cur)
     if (item["revoked_at"] or item["claimed_at"]
         or item["expires_at"] <= datetime.now(timezone.utc)
         or item["enrollment_status"] != "school_approved"):
@@ -426,7 +427,7 @@ def confirm_family_claim(payload: ConfirmFamily):
             or invite["expires_at"]<=datetime.now(timezone.utc)
             or invite["claimed_at"] or invite["revoked_at"]):
             raise HTTPException(403,detail={"error":"family_claim_session_invalid_or_expired"})
-        _enabled(invite["school_id"])
+        _enabled(invite["school_id"], cur)
         email = invite["recipient_email"]
         if optional_backup and optional_backup[1]==email:
             raise HTTPException(422,detail={"error":"backup_guardian_requires_different_email"})

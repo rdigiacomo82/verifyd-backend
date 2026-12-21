@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from database import get_db, is_valid_email
 from trust_voice_school_safety_training import (
@@ -61,6 +61,11 @@ def _application_schema():
             )""")
             cur.execute("""ALTER TABLE verifyd_safety_school_applications
                 ADD COLUMN IF NOT EXISTS emergency_callback TEXT NOT NULL DEFAULT ''""")
+            cur.execute("""ALTER TABLE verifyd_safety_school_applications
+                ADD COLUMN IF NOT EXISTS enrollment_activated_at TIMESTAMPTZ""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS safety_activated_enrollment_school
+                ON verifyd_safety_school_applications(school_id)
+                WHERE enrollment_activated_at IS NOT NULL""")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_admin_callbacks(
                 school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
                 identity_id TEXT NOT NULL REFERENCES verifyd_identities(id),
@@ -143,7 +148,15 @@ class ReviewDecision(BaseModel):
     decision: Literal["approve", "reject"]
     verified_official_authority: bool = False
     internal_test_school: bool = False
+    activate_enrollment: StrictBool = False
     review_note: str = Field(min_length=12, max_length=1000)
+
+
+def _activate_on_approval(payload: ReviewDecision, school_name: str) -> bool:
+    """Called only by the owner review transaction, after the self-approval check."""
+    return (payload.decision == "approve" and payload.activate_enrollment is True
+            and payload.verified_official_authority is True and not payload.internal_test_school
+            and not school_name.strip().upper().endswith("TEST ONLY"))
 
 
 def _approval_verified(payload: ReviewDecision, school_name: str) -> bool:
@@ -462,7 +475,8 @@ def owner_school_applications(authorization: Optional[str] = Header(default=None
         cur.execute("""SELECT a.application_id,a.applicant_id,i.handle AS applicant_handle,
             a.school_name,a.district_name,a.school_address,a.school_website,
             a.official_email,a.principal_name,a.requested_backup_handle,
-            a.application_reason,a.status,a.submitted_at,a.reviewed_at,a.review_note,a.school_id
+            a.application_reason,a.status,a.submitted_at,a.reviewed_at,a.review_note,a.school_id,
+            (a.enrollment_activated_at IS NOT NULL) AS enrollment_activated
             FROM verifyd_safety_school_applications a JOIN verifyd_identities i ON i.id=a.applicant_id
             ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END,a.submitted_at DESC LIMIT 150""")
         apps = [dict(r) for r in cur.fetchall()]
@@ -505,10 +519,14 @@ def review_school_application(application_id: str, payload: ReviewDecision,
                (school_id,identity_id,role,verified_by) VALUES(%s,%s,'principal',%s)""",
                (school_id,str(app["applicant_id"]),owner_id))
             _audit(cur,school_id,owner_id,"principal_application_approved",str(app["applicant_id"]))
+        activate = _activate_on_approval(payload, app["school_name"])
         cur.execute("""UPDATE verifyd_safety_school_applications SET status=%s,
-          reviewed_by=%s,review_note=%s,school_id=%s,reviewed_at=NOW() WHERE application_id=%s""",
+          reviewed_by=%s,review_note=%s,school_id=%s,reviewed_at=NOW(),
+          enrollment_activated_at=CASE WHEN %s THEN NOW() END WHERE application_id=%s""",
           ("approved" if payload.decision=="approve" else "rejected",
-           owner_id,payload.review_note.strip(),school_id,application_id))
+           owner_id,payload.review_note.strip(),school_id,activate,application_id))
+        if activate:
+            _audit(cur,school_id,owner_id,"school_enrollment_activated",application_id)
         _audit(cur,school_id or "application_review",owner_id,
                "school_application_"+payload.decision,application_id)
         cur.execute("""INSERT INTO verifyd_safety_school_decision_notifications(application_id,decision)
@@ -519,6 +537,7 @@ def review_school_application(application_id: str, payload: ReviewDecision,
     except Exception:
         _notification_log.warning("school_principal_decision_notification_unavailable")
     return {"ok": True, "status": payload.decision, "school_id": school_id,
+            "enrollment_activated": activate,
             "emergency_alerts_active": False, "backup_admin_approved": False}
 
 

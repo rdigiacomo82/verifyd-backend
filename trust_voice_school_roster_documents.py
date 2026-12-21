@@ -29,6 +29,7 @@ _MAX_PAGES=50
 _MAX_STUDENTS=5000
 FIELDS={
  "localref":"local_ref","studentref":"local_ref","studentreference":"local_ref",
+ "schoolref":"local_ref","rosterreference":"local_ref",
  "studentid":"local_ref","studentnumber":"local_ref","studentidentifier":"local_ref",
  "schoolid":"local_ref","osis":"local_ref","osisnumber":"local_ref",
  "firstname":"first_name","givenname":"first_name","studentfirstname":"first_name",
@@ -37,16 +38,19 @@ FIELDS={
  "ackmethod":"ack_method","acknowledgmentmethod":"ack_method",
  "guardianname":"guardian_name","signedby":"guardian_name",
  "signeddate":"signed_date","signaturedate":"signed_date",
- "evidenceref":"evidence_ref","evidencereference":"evidence_ref",
- "authorityreference":"authority_reference",
+ "evidenceref":"evidence_ref","evidencereference":"evidence_ref","formreference":"evidence_ref",
+ "authorityreference":"authority_reference","districtpolicyref":"authority_reference",
  "primaryguardianname":"primary_guardian_name","primaryparentname":"primary_guardian_name",
  "primaryguardianemail":"primary_guardian_email","primaryparentemail":"primary_guardian_email",
  "backupguardianname":"backup_guardian_name","secondguardianname":"backup_guardian_name",
+ "backupparentname":"backup_guardian_name","secondparentname":"backup_guardian_name",
  "backupguardianemail":"backup_guardian_email","secondguardianemail":"backup_guardian_email",
+ "backupparentemail":"backup_guardian_email","secondparentemail":"backup_guardian_email",
  "studentemail":"student_email","schoolstudentemail":"student_email",
  "studentphone":"student_phone","studentmobile":"student_phone",
  "primaryguardianphone":"primary_guardian_phone","primaryparentphone":"primary_guardian_phone",
  "backupguardianphone":"backup_guardian_phone","secondguardianphone":"backup_guardian_phone",
+ "backupparentphone":"backup_guardian_phone","secondparentphone":"backup_guardian_phone",
 }
 REQUIRED={"local_ref","first_name","last_name"}
 SAFE_REF=re.compile(r"^[A-Za-z0-9_-]{3,64}$")
@@ -64,38 +68,54 @@ def _key(value):
     return re.sub(r"[^a-z0-9]","",folded.lower())
 
 
-def _map_header(values):
+def _map_header(values, location="Roster header"):
     result={}
     for index,value in enumerate(values):
         canonical=FIELDS.get(_key(value))
         if canonical and canonical in result:
-            raise ValueError("repeated_roster_column")
+            label="student ID" if canonical=="local_ref" else canonical.replace("_"," ")
+            raise ValueError(f"{location} has repeated columns for {label}. Keep only one.")
         if canonical:
             result[canonical]=index
     return result if REQUIRED.issubset(result) else None
 
 
-def _collect_rows(table_rows):
+def _collect_rows(table_rows, *, source="Roster", locations=None, separators=None):
     header=None
     parsed=[]
-    for cells in table_rows:
+    for number,cells in enumerate(table_rows,1):
+        location=locations[number-1] if locations is not None else f"{source}, row {number}"
         cells=[str(cell or "").replace("\x00","").strip() for cell in cells]
         if not any(cells):
             continue
-        possible=_map_header(cells)
+        possible=_map_header(cells,location)
         if possible:
             header=possible
+            width=len(cells)
+            separator=separators[number-1] if separators else None
             continue
+        mapped={FIELDS.get(_key(cell)) for cell in cells}
+        if len(mapped & REQUIRED)>=2:
+            raise ValueError(f"{location} has an incomplete header. Include student ID, first name and last name.")
         if not header:
+            # Permit a title above the table, but do not discard a possible
+            # student record that precedes a header or sits in a second table.
+            if len(set(cells))>1 or any("@" in cell for cell in cells):
+                raise ValueError(f"{location} needs a roster header above it. Include student ID, first name and last name.")
             continue
-        row={name:cells[idx] if idx<len(cells) else "" for name,idx in header.items()}
-        if not all(row.get(k) for k in REQUIRED):
-            # Footers and incomplete lines are not automatically interpreted.
-            continue
+        if len(cells)!=width:
+            raise ValueError(f"{location} has {len(cells)} columns. Expected {width}. Check alignment or export to CSV.")
+        if separators and separator!=separators[number-1]:
+            raise ValueError(f"{location} uses different column separators. Match the header or export to CSV.")
+        row={name:cells[idx] for name,idx in header.items()}
+        missing=[label for field,label in (("local_ref","student ID"),("first_name","first name"),
+                                            ("last_name","last name")) if not row[field]]
+        if missing:
+            raise ValueError(f"{location} is missing {', '.join(missing)}. Complete the row or remove it.")
         if not SAFE_REF.fullmatch(row["local_ref"]):
-            raise ValueError("invalid_school_student_reference")
+            raise ValueError(f"{location} has an invalid student ID. Use 3–64 letters, numbers, underscores or hyphens.")
         if any(len(row[k])>80 for k in ("first_name","last_name")):
-            raise ValueError("invalid_student_name_length")
+            raise ValueError(f"{location} has a student name longer than 80 characters.")
         parsed.append({field:row.get(field,"") for field in COLUMNS})
         if len(parsed)>_MAX_STUDENTS:
             raise ValueError("roster_too_large_split_into_files")
@@ -109,8 +129,9 @@ def _docx_rows(raw):
     document=Document(io.BytesIO(raw))
     rows=[]
     # Use actual Word table boundaries rather than flattening arbitrary prose.
-    for table in document.tables:
-        parsed=_collect_rows([[cell.text for cell in row.cells] for row in table.rows])
+    for number,table in enumerate(document.tables,1):
+        parsed=_collect_rows(([cell.text for cell in row.cells] for row in table.rows),
+                             source=f"Word table {number}")
         rows.extend(parsed)
     return rows
 
@@ -121,30 +142,47 @@ def _pdf_rows(raw):
         raise ValueError("password_protected_pdf_not_supported")
     if len(reader.pages)>_MAX_PAGES:
         raise ValueError("pdf_too_many_pages_export_to_csv")
-    result=[]
-    for page in reader.pages:
+    # Retain the last header across page breaks. A repeated header can
+    # re-establish the mapping, including a different column order.
+    table=[]
+    locations=[]
+    separators=[]
+    for number,page in enumerate(reader.pages,1):
         try:
             text=page.extract_text(extraction_mode="layout") or ""
         except (TypeError,ValueError):
             text=page.extract_text() or ""
-        lines=[line.strip() for line in text.splitlines() if line.strip()]
+        lines=[line.strip(" ") for line in text.splitlines() if line.strip()]
         # PDF extraction loses the cell grid. Only import confidently
         # separated text columns; image/scanned pages fail closed.
-        table=[]
-        for line in lines:
+        before=len(table)
+        for line_number,line in enumerate(lines,1):
+            location=f"PDF page {number}, row {line_number}"
+            if re.fullmatch(r"page\s+\d+(?:\s*(?:of|/)\s*\d+)?",line,re.IGNORECASE):
+                continue
             if "|" in line:
+                separator="|"
                 cells=[v.strip() for v in line.split("|")]
             elif "\t" in line:
+                separator="\t"
                 cells=[v.strip() for v in line.split("\t")]
-            elif re.search(r" {2,}",line):
-                cells=[v.strip() for v in re.split(r" {2,}",line)]
-            elif "," in line:
-                cells=next(csv.reader([line]))
+            elif "," in line and (line.count(",")>=2 or not re.search(r" {2,}",line)):
+                separator=","
+                try:
+                    cells=next(csv.reader([line],strict=True,skipinitialspace=True))
+                except csv.Error:
+                    raise ValueError(f"{location} has invalid quoting. Check the columns or export to CSV.") from None
             else:
-                continue
+                # Retain even a single undelimited value after the header.
+                # Otherwise a partial row could silently disappear.
+                separator=" "
+                cells=re.split(r" {2,}",line)
             table.append(cells)
-        result.extend(_collect_rows(table))
-    return result
+            locations.append(location)
+            separators.append(separator)
+        if len(table)==before and len(page.images):
+            raise ValueError(f"PDF page {number} has an image without readable roster text. Export the roster to CSV.")
+    return _collect_rows(table,locations=locations,separators=separators)
 
 
 @router.post("/schools/{school_id}/managed-roster/parse-document")
