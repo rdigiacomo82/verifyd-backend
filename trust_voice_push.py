@@ -1134,13 +1134,9 @@ def _student_endpoint(payload):
                    or host.endswith(".notify.windows.com"))
         if not allowed or u.username or u.password or u.port not in (None,443) or u.fragment or not u.path.startswith("/"):
             raise ValueError()
-        def decode(s, n):
-            if not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}",s):raise ValueError()
-            raw=base64.urlsafe_b64decode(s+"="*((-len(s))%4))
-            if len(raw)!=n:raise ValueError()
-            return raw
-        if decode(payload.keys.p256dh,65)[0]!=4:raise ValueError()
-        decode(payload.keys.auth,16)
+        from linear_input_validation import decode_fixed_base64url
+        if decode_fixed_base64url(payload.keys.p256dh,65)[0]!=4:raise ValueError()
+        decode_fixed_base64url(payload.keys.auth,16)
         return endpoint
     except Exception:
         raise HTTPException(422,detail={"error":"invalid_student_push_subscription"})
