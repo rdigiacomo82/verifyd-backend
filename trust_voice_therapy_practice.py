@@ -147,6 +147,8 @@ def _schema():
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY(task_id,client_id)
             )""")
+            cur.execute("""ALTER TABLE verifyd_therapy_tasks ADD COLUMN IF NOT EXISTS
+                rank_points INTEGER NOT NULL DEFAULT 0 CHECK(rank_points BETWEEN 0 AND 5)""")
         _READY = True
 
 
@@ -233,6 +235,7 @@ class AcceptInvite(BaseModel):
     adult_attestation: bool = False
 
 class PracticeTaskCreate(BaseModel):
+    rank_points: int = Field(default=0, ge=0, le=5, strict=True)
     title: str = Field(min_length=3,max_length=160)
     instructions: str = Field(min_length=1,max_length=12000)
     mode: Literal['studio','reflection','choices'] = 'studio'
@@ -496,6 +499,10 @@ def create_task(program_id:str,payload:PracticeTaskCreate,authorization:Optional
         raise HTTPException(422,detail={"error":"invalid_studio_activity"})
     if payload.mode=='studio' and not payload.activities:
         raise HTTPException(422,detail={"error":"studio_activity_required"})
+    if payload.rank_points:
+        from trust_voice_therapy_achievements import enabled as rewards_enabled
+        if not rewards_enabled():
+            raise HTTPException(503,detail={"error":"practice_rewards_unavailable"})
     task_id=str(uuid.uuid4())
     with get_db() as conn:
         cur=conn.cursor()
@@ -511,9 +518,9 @@ def create_task(program_id:str,payload:PracticeTaskCreate,authorization:Optional
         if cur.fetchone()['n'] >= 500:
             raise HTTPException(429,detail={"error":"practice_task_limit"})
         cur.execute("""INSERT INTO verifyd_therapy_tasks
-            (task_id,program_id,author_id,title,instructions,mode,activities,due_at)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
-            (task_id,program_id,user,payload.title.strip(),payload.instructions.strip(),payload.mode,payload.activities,payload.due_at))
+            (task_id,program_id,author_id,title,instructions,mode,activities,due_at,rank_points)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (task_id,program_id,user,payload.title.strip(),payload.instructions.strip(),payload.mode,payload.activities,payload.due_at,payload.rank_points))
         for client_id in payload.recipient_ids:
             cur.execute("INSERT INTO verifyd_therapy_task_recipients(task_id,client_id) VALUES (%s,%s)",(task_id,client_id))
     return {"task_id":task_id,"status":"draft","recipient_count":len(payload.recipient_ids)}
@@ -546,10 +553,10 @@ def list_tasks(program_id:str,authorization:Optional[str]=Header(default=None)):
         cur=conn.cursor()
         member=_membership(cur,program_id,user)
         if member['professional_id']==user:
-            cur.execute("""SELECT task_id,title,instructions,mode,activities,due_at,status,created_at
+            cur.execute("""SELECT task_id,title,instructions,mode,activities,due_at,status,created_at,rank_points
                 FROM verifyd_therapy_tasks WHERE program_id=%s ORDER BY created_at DESC LIMIT 200""",(program_id,))
         else:
-            cur.execute("""SELECT t.task_id,t.title,t.instructions,t.mode,t.activities,t.due_at,t.status,t.created_at
+            cur.execute("""SELECT t.task_id,t.title,t.instructions,t.mode,t.activities,t.due_at,t.status,t.created_at,t.rank_points
                 FROM verifyd_therapy_tasks t JOIN verifyd_therapy_task_recipients r ON r.task_id=t.task_id
                 WHERE t.program_id=%s AND t.status='published' AND r.client_id=%s
                 ORDER BY t.created_at DESC LIMIT 200""",(program_id,user))
@@ -633,6 +640,14 @@ def educational_feedback(program_id:str,task_id:str,client_id:str,payload:Practi
 
 def _return_feedback(program_id,task_id,client_id,payload,user,educational):
     _schema()
+    if not payload.feedback.strip() or user==client_id:
+        raise HTTPException(422,detail={"error":"invalid_practice_review"})
+    from trust_voice_therapy_achievements import enabled as rewards_enabled
+    from trust_voice_ranks import _schema as ensure_rewards
+    available = rewards_enabled()
+    if available:
+        ensure_rewards()
+    added = 0
     with get_db() as conn:
         cur=conn.cursor()
         group = _owner(cur,program_id,user)
@@ -640,6 +655,16 @@ def _return_feedback(program_id,task_id,client_id,payload,user,educational):
             raise HTTPException(403,detail={"error":"group_type_mismatch"})
         if identities_blocked(user,client_id):
             raise HTTPException(403,detail={"error":"recipient_blocked"})
+        _visible_task(cur,program_id,task_id,client_id)
+        cur.execute("""SELECT rank_points FROM verifyd_therapy_tasks
+            WHERE task_id=%s AND program_id=%s AND author_id=%s AND status='published'""",
+            (task_id,program_id,user))
+        task=cur.fetchone()
+        if not task:
+            raise HTTPException(404,detail={"error":"practice_task_unavailable"})
+        points=int(task["rank_points"])
+        if points and not available:
+            raise HTTPException(503,detail={"error":"practice_rewards_unavailable"})
         cur.execute("""UPDATE verifyd_therapy_responses SET status='returned',feedback=%s,
             reviewed_at=NOW(),updated_at=NOW()
             WHERE task_id=%s AND client_id=%s AND status='submitted'
@@ -649,4 +674,14 @@ def _return_feedback(program_id,task_id,client_id,payload,user,educational):
         rec=cur.fetchone()
         if not rec:
             raise HTTPException(409,detail={"error":"submitted_response_not_found"})
-    return {"work":_row(rec),"clinical_grade":False,"trust_rank_awarded":False}
+        if points:
+            # Only opaque identifiers enter the shared participation ledger.
+            cur.execute("""INSERT INTO verifyd_circle_rank_awards
+                (award_id,identity_id,challenge_id,kind,points,evidence_ref)
+                VALUES (%s,%s,%s,'challenge',%s,%s)
+                ON CONFLICT DO NOTHING RETURNING award_id""",
+                (str(uuid.uuid4()),client_id,"therapy:practice:"+task_id,points,
+                 "practice-review:"+task_id+":"+client_id))
+            added=points if cur.fetchone() else 0
+    return {"work":_row(rec),"clinical_grade":False,"trust_rank_awarded":bool(added),
+            "trust_rank_points_added":added}
