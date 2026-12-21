@@ -1,0 +1,199 @@
+"""Exercise the isolated mobile routes with fake providers and a local SQL store."""
+from contextlib import contextmanager
+import os
+import sqlite3
+import sys
+from threading import Lock
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+import trust_voice_safety_practice as service
+
+
+BASE = "/trust-voice/school-safety"
+DEMO = BASE + "/schools/demo-school"
+CCS = BASE + "/schools/ccs-school"
+
+
+class LocalDB:
+    """Use the same DDL, constraints and queries outside PostgreSQL CI."""
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:", check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.lock = Lock()
+
+    @contextmanager
+    def get_db(self):
+        with self.lock, self.db:
+            yield self
+
+    def cursor(self):
+        native = self.db.cursor()
+        def execute(sql, args=()):
+            if "pg_advisory_xact_lock" not in sql:
+                native.execute(sql.replace("%s", "?"), args)
+        return SimpleNamespace(execute=execute, fetchall=native.fetchall, fetchone=native.fetchone)
+
+
+class PracticeTests(unittest.TestCase):
+    def setUp(self):
+        app = FastAPI()
+        app.include_router(service.router)
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        self.db = LocalDB()
+        self.addCleanup(self.db.db.close)
+        key = Fernet.generate_key()
+        self.enterContext(patch.dict(os.environ, VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY=key.decode()))
+        self.enterContext(patch.dict(sys.modules, {
+            "database": self.db, "trust_voice_native_calls": SimpleNamespace(_token_cipher=lambda: Fernet(key)),
+        }))
+        self.enterContext(patch.object(service, "_schema_ready", False))
+        self.now = service.CUTOFF - 86400
+        self.enterContext(patch.object(service, "_now", lambda: self.now))
+        self.post = self.enterContext(patch.object(service.httpx, "post"))
+        self.media = self.enterContext(patch.object(service, "media"))
+        self.media.ready.return_value = self.media.push.return_value = True
+        self.media.connection.return_value = {"participant_token": "mock", "server_url": "wss://example.test"}
+        self.enterContext(patch.object(service, "ALLOWED", {"demo-school": {}, "ccs-school": {}}))
+
+    def login(self, role, base=DEMO):
+        sid = base.rsplit("/", 1)[-1]
+        alias = role + "." + "a"*26 + ("@school-demo.test" if base == DEMO else "@ccs.test")
+        service.ALLOWED[sid][role] = service._digest(alias)
+        token = service.SITES[sid][1] + uuid4().hex + uuid4().hex
+        self.post.return_value = Mock(status_code=200)
+        self.post.return_value.json.return_value = dict(ok=True, expires=(self.now+86400)*1000, token=token)
+        res = self.client.post(BASE+"/practice/app-entry", json={"email": alias})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["expires"], (self.now+43200)*1000)
+        self.assertEqual(res.json()["school_id"], sid)
+        site = service.SITES[sid][0]
+        self.post.assert_called_with(site+"/practice/entry", json={"email": alias},
+                                     headers={"Origin": site}, follow_redirects=False, timeout=6)
+        return {"Authorization": "Bearer " + token}
+
+    def bind(self, role, base=DEMO, transport="fcm"):
+        auth = self.login(role, base)
+        path = base + "/call-devices/" + str(uuid4())
+        body = dict(transport=transport, token=uuid4().hex + uuid4().hex)
+        response = self.client.put(path, headers=auth, json=body)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["registered"])
+        self.assertEqual(response.json(), self.client.put(path, headers=auth, json=body).json())
+        key = response.json()["call_device"]
+        self.assertRegex(key, "^[0-9a-f]{64}$")
+        dbdump = "".join(self.db.db.iterdump())
+        for value in [key, body["token"], auth["Authorization"][7:]]:
+            self.assertNotIn(value, dbdump)
+        return auth, {"X-VeriFYD-Call-Device": key}, path, body
+
+    def call(self, auth, destination, base=DEMO, mode="video", rid=None):
+        return self.client.post(base+"/calls", headers=auth,
+                                json=dict(request_id=rid or str(uuid4()), media=mode, recipient_id=destination))
+
+    def test_bad_alias_declined_locally_and_site_rejection_respected(self):
+        path = BASE + "/practice/app-entry"
+        service.ALLOWED["ccs-school"]["student"] = "f"*64
+        address = "student." + "b"*26 + "@ccs.test"
+        for email in ["person@example.org", address, "someone@ccs.test"]:
+            self.assertEqual(self.client.post(path, json={"email": email}).status_code, 401)
+        self.post.assert_not_called()
+        service.ALLOWED["ccs-school"]["student"] = service._digest(address)
+        self.post.return_value = Mock(status_code=403)
+        self.assertEqual(self.client.post(path, json={"email": address}).status_code, 401)
+        self.assertEqual(self.client.get(BASE+"/schools/actual/calls/readiness").status_code, 404)
+
+    def test_staff_call_native_answer_grant_end_and_replay(self):
+        principal, caller, _, _ = self.bind("principal")
+        self.assertEqual(self.call(principal, "@DemoAdmin").status_code, 409)
+        admin, receiver, _, packet = self.bind("admin", transport="voip-production")
+        ready = self.client.get(DEMO+"/calls/readiness", headers=principal).json()
+        self.assertTrue(ready["available"])
+        self.assertEqual([c["handle"] for c in ready["contacts"]], ["DemoAdmin"])
+        rid = str(uuid4())
+        invite = self.call(principal, "@DemoAdmin", rid=rid).json()
+        self.assertEqual(invite["state"], "ringing")
+        self.assertEqual(self.call(principal, "@DemoAdmin", rid=rid).json(), invite)
+        self.assertEqual(self.call(admin, "@DemoPrincipal").status_code, 409)
+        self.media.push.assert_called_once_with("voip-production", packet["token"], "demo-school",
+                                                 invite["id"], "video", self.now + 30)
+        self.assertEqual(self.client.get(DEMO+"/calls/incoming", headers=admin).json()["invitations"], [invite])
+        path = DEMO + "/calls/" + invite["id"]
+        grant = path + "/media/connection?screen_share=true"
+        self.assertEqual(self.client.post(grant, headers=caller).status_code, 409)
+        self.assertEqual(self.client.post(path+"/accept", headers=caller).status_code, 403)
+        self.assertEqual(self.client.post(path+"/accept", headers=receiver).json()["state"], "accepted")
+        for party in [caller, receiver]:
+            self.assertEqual(self.client.get(path, headers=party).json()["state"], "accepted")
+            self.assertEqual(self.client.post(grant, headers=party).json()["participant_token"], "mock")
+        self.assertEqual(self.client.post(path+"/end", headers=caller).json()["state"], "ended")
+        self.media.close_room.assert_called_once_with("demo-school", invite["id"])
+        self.assertEqual(self.client.post(grant, headers=receiver).status_code, 409)
+
+    def test_family_scoping_revoke_and_mixed_auth(self):
+        guardian, caller, _, _ = self.bind("guardian", CCS, "voip-sandbox")
+        student, receiver, _, _ = self.bind("student", CCS)
+        outsider = self.login("guardian")
+        wrong = self.login("principal", CCS)
+        for value in ["@CCSPrincipal", "@DemoStudent", "@RealContact"]:
+            self.assertEqual(self.call(guardian, value, CCS).status_code, 403)
+        self.media.push.assert_not_called()
+        row = self.call(guardian, "@CCSStudent", CCS, "audio").json()
+        path = CCS + "/calls/" + row["id"]
+        for headers in (outsider, {**student, **receiver}, {"Authorization": "Bearer user"}, {}):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=wrong).status_code, 404)
+        self.assertEqual(self.client.get(path.replace(CCS, DEMO), headers=receiver).status_code, 401)
+        self.assertEqual(self.client.post(path+"/accept", headers=receiver).status_code, 200)
+        self.assertEqual(self.client.post(path+"/media/connection?screen_share=true", headers=caller).status_code, 403)
+        self.assertEqual(self.client.post(BASE+"/practice/logout", headers=student).status_code, 200)
+        for headers in (student, receiver):
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+        self.assertEqual(self.client.get(path, headers=caller).json()["state"], "ended")
+        self.media.close_room.assert_called_once_with("ccs-school", row["id"])
+
+    def test_no_takeover_and_token_change_revokes_old_key(self):
+        auth, original, path, packet = self.bind("admin")
+        second = self.login("admin")
+        self.assertEqual(self.client.put(path, headers=second, json=packet).status_code, 409)
+        packet["token"] = uuid4().hex + uuid4().hex
+        refreshed = self.client.put(path, headers=auth, json=packet)
+        key = {"X-VeriFYD-Call-Device": refreshed.json()["call_device"]}
+        test = DEMO + "/calls/" + str(uuid4())
+        self.assertEqual(self.client.get(test, headers=original).status_code, 401)
+        self.assertEqual(self.client.get(test, headers=key).status_code, 404)
+        self.assertEqual(self.client.delete(path, headers=auth).status_code, 200)
+        self.assertEqual(self.client.get(test, headers=key).status_code, 401)
+        self.assertEqual(self.client.put(path, headers=second, json=packet).status_code, 200)
+
+    def test_expiry_decline_unavailable_push_and_limits(self):
+        principal, _, _, _ = self.bind("principal")
+        _, receiver, _, _ = self.bind("admin")
+        self.media.ready.return_value = False
+        self.assertEqual(self.call(principal, "@DemoAdmin").status_code, 503)
+        self.media.push.assert_not_called()
+        self.media.ready.return_value = True
+        self.media.push.return_value = False
+        self.assertEqual(self.call(principal, "@DemoAdmin").status_code, 503)
+        self.media.push.return_value = True
+        first = self.call(principal, "@DemoAdmin").json()["id"]
+        self.now += 31
+        self.assertEqual(self.client.post(DEMO+"/calls/"+first+"/accept", headers=receiver).status_code, 409)
+        for i in range(4):
+            cid = self.call(principal, "@DemoAdmin").json()["id"]
+            decline = self.client.post(DEMO+"/calls/"+cid+"/decline", headers=receiver)
+            self.assertEqual(decline.json()["state"], "declined")
+        self.assertEqual(self.call(principal, "@DemoAdmin").status_code, 429)
+        self.now += 43200
+        self.assertEqual(self.client.get(DEMO+"/calls/"+first, headers=receiver).status_code, 401)
+        self.now = service.CUTOFF
+        self.assertEqual(self.client.get(DEMO+"/calls/incoming", headers=principal).status_code, 401)
+        self.media.connection.assert_not_called()

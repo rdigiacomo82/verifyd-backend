@@ -1,0 +1,402 @@
+"""Time-limited direct calls between paired devices in two synthetic Safety schools.
+
+Mount before school_live_comms_router. Every school path is literal. No ordinary
+identity, school, enrollment, delivery, messaging or alert table is consulted.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
+import hmac
+import os
+import re
+from time import time
+from typing import Literal
+from uuid import UUID, uuid4
+
+import httpx
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+
+import trust_voice_practice_media as media
+
+router = APIRouter(prefix="/trust-voice/school-safety", include_in_schema=False)
+CUTOFF = int(datetime(2027, 1, 21, 5, tzinfo=timezone.utc).timestamp())
+SITES = {
+    "demo-school": ("https://school-demo.vfvid.com", "schooldemo_", "Demo", "VeriFYD Practice School"),
+    "ccs-school": ("https://ccs-safety.vfvid.com", "ccs_", "CCS", "CCS Practice School"),
+}
+# SHA-256 of the eight randomly generated high-entropy access addresses.
+# The corresponding site's active account and expiry are also mandatory.
+ALLOWED = {'ccs-school': {'admin': '03f167c9aacd1a329accebfab2ee458d7b0e2551afe582aec8571892d0d71443',
+                'guardian': '6f7d6eeff3b1710d049c4788a062a924e6acbca35c18b767e18742d30570ccc3',
+                'principal': 'a5445adc843572a28f831aa08d3e9bd656d5d5fc5c8ba23e47a966fd4931a1bf',
+                'student': 'f73433391d6b1fdf9266465552001986064c003d465b2b93e4231ece21e4f095'},
+ 'demo-school': {'admin': 'f5c48aa4cd9745617cf167759bedd492b7d9371d91f758acaac22fda9b16c562',
+                 'guardian': '9ee113cbadbb371556086e64169d305a63c552152d5afcd149a83cd2755500b4',
+                 'principal': 'f1fb3cc1bb63e9f98954912e9acd3efd0c3641e8067c2129bc66263c74448f97',
+                 'student': '56ed1d820b0788e59a7821bbad19ab3d8c6b25659453cef2ce37a4e475a1553b'}}
+PAIRS = {"principal": "admin", "admin": "principal", "guardian": "student", "student": "guardian"}
+LABEL = {"principal": "Principal", "admin": "Principal Admin", "guardian": "Guardian", "student": "Student"}
+_schema_ready = False
+
+
+def _error(status, reason="practice_access_required"):
+    raise HTTPException(status, detail={"error": reason}, headers={"Cache-Control": "no-store"})
+
+
+def _digest(value):
+    return sha256(value.encode()).hexdigest()
+
+
+def _now():
+    return int(time())
+
+
+def _handle(school, role):
+    return SITES[school][2] + role.title()
+
+
+@contextmanager
+def _db(write=False):
+    from database import get_db
+    global _schema_ready
+    if not _schema_ready:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('safety_practice_schema_v1'))")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_practice_sessions (
+                ref TEXT PRIMARY KEY, school TEXT NOT NULL, member TEXT NOT NULL,
+                issued BIGINT NOT NULL, until_s BIGINT NOT NULL)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_practice_devices (
+                school TEXT NOT NULL, member TEXT NOT NULL, installation TEXT UNIQUE NOT NULL,
+                ref TEXT UNIQUE NOT NULL REFERENCES verifyd_practice_sessions(ref) ON DELETE CASCADE,
+                transport TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, encrypted TEXT NOT NULL,
+                device_hash TEXT UNIQUE NOT NULL, PRIMARY KEY(school,member))""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_practice_calls (
+                id TEXT PRIMARY KEY, school TEXT NOT NULL, owner_role TEXT NOT NULL,
+                src TEXT NOT NULL, dst TEXT NOT NULL, request_id TEXT NOT NULL,
+                media TEXT NOT NULL, state TEXT NOT NULL, created BIGINT NOT NULL,
+                until_s BIGINT NOT NULL, UNIQUE(src,request_id))""")
+        _schema_ready = True
+    with get_db() as conn:
+        cur = conn.cursor()
+        if write:
+            # Tiny bounded population. Serialize changes across replicas, never
+            # holding the lock while contacting a media, push or account service.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('safety_practice_write_v1'))")
+            now = _now()
+            cur.execute("DELETE FROM verifyd_practice_sessions WHERE until_s<=%s", (now,))
+            cur.execute("DELETE FROM verifyd_practice_calls WHERE created<%s", (now-43200,))
+        yield cur
+
+
+def _auth(request, school=None, device=False):
+    values = request.headers.getlist("authorization")
+    keys = request.headers.getlist("x-verifyd-call-device")
+    if _now() >= CUTOFF or request.headers.getlist("x-verifyd-safety-session"):
+        _error(401)
+    if device and not values and len(keys) == 1 and re.fullmatch("[0-9a-f]{64}", keys[0]):
+        return True, _digest(keys[0])
+    if len(values) != 1 or keys:
+        _error(401)
+    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_)"
+    if not re.fullmatch("Bearer " + prefix + "[a-f0-9]{64}", values[0]):
+        _error(401)
+    return False, _digest(values[0][7:])
+
+
+def _session(cur, school, auth):
+    device, digest = auth
+    sql = """SELECT s.ref,s.school,s.member,s.until_s,d.installation,d.transport,d.token_hash
+             FROM verifyd_practice_sessions s LEFT JOIN verifyd_practice_devices d ON d.ref=s.ref
+             WHERE s.until_s>%s AND """
+    cur.execute(sql + ("d.device_hash=%s" if device else "s.ref=%s"), (_now(), digest))
+    person = cur.fetchone()
+    if not person or (school and person["school"] != school) or _now() >= CUTOFF:
+        _error(401)
+    return person
+
+
+def _peer(cur, school, role):
+    cur.execute("""SELECT d.ref,d.transport,d.encrypted,s.until_s FROM verifyd_practice_devices d
+                   JOIN verifyd_practice_sessions s ON d.ref=s.ref
+                   WHERE d.school=%s AND d.member=%s AND s.until_s>%s""", (school, PAIRS[role], _now()))
+    return cur.fetchone()
+
+
+def _stop(cur, ref, tasks):
+    cur.execute("""SELECT school,id FROM verifyd_practice_calls WHERE state='accepted'
+                   AND (src=%s OR dst=%s)""", (ref, ref))
+    for row in cur.fetchall():
+        tasks.add_task(media.close_room, row["school"], row["id"])
+    cur.execute("""UPDATE verifyd_practice_calls SET state='ended',until_s=%s
+                   WHERE (src=%s OR dst=%s) AND state IN ('ringing','accepted')""", (_now(), ref, ref))
+    cur.execute("DELETE FROM verifyd_practice_devices WHERE ref=%s", (ref,))
+
+
+@router.post("/practice/app-entry")
+def app_entry(body: dict, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    address = body.get("email")
+    if not isinstance(address, str) or len(address) > 96 or set(body) != {"email"} or _now() >= CUTOFF:
+        _error(401)
+    address = address.strip().lower()
+    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs)\.test", address)
+    if not match:
+        _error(401)
+    role = match[1]
+    school = "demo-school" if match[2] == "school-demo" else "ccs-school"
+    if not hmac.compare_digest(_digest(address), ALLOWED[school][role]):
+        _error(401)
+    origin, prefix, _, _ = SITES[school]
+    try:
+        result = httpx.post(origin + "/practice/entry", json={"email": address},
+                            headers={"Origin": origin}, follow_redirects=False, timeout=6)
+        if result.status_code in (401, 403):
+            _error(401)
+        data = result.json() if result.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        _error(503, "practice_service_unavailable")
+    if not isinstance(data, dict) or data.get("ok") is not True or type(data.get("expires")) is not int:
+        _error(503, "practice_service_unavailable")
+    token = data.get("token")
+    now = _now()
+    until = min(CUTOFF, now + 43200, data["expires"] // 1000)
+    if not isinstance(token, str) or not re.fullmatch(prefix + "[a-f0-9]{64}", token) or until <= now:
+        _error(401)
+    with _db(True) as cur:
+        cur.execute("""SELECT count(*) AS n FROM verifyd_practice_sessions
+                       WHERE school=%s AND member=%s AND issued>%s""", (school, role, now - 60))
+        if cur.fetchone()["n"] >= 8:
+            _error(429, "practice_sign_in_limit")
+        cur.execute("""INSERT INTO verifyd_practice_sessions(ref,school,member,issued,until_s)
+                       VALUES (%s,%s,%s,%s,%s)""", (_digest(token), school, role, now, until))
+    return {"ok": True, "token": token, "expires": until * 1000, "school_id": school}
+
+
+@router.post("/practice/logout")
+def logout(request: Request, tasks: BackgroundTasks):
+    auth = _auth(request)
+    with _db(True) as cur:
+        _stop(cur, auth[1], tasks)
+        cur.execute("DELETE FROM verifyd_practice_sessions WHERE ref=%s", (auth[1],))
+    return {"ok": True}
+
+
+class Invite(BaseModel, extra="forbid"):
+    request_id: UUID
+    recipient_id: str = Field(min_length=1, max_length=64)
+    media: Literal["audio", "video"]
+    foreground_only: Literal[False] = False
+
+
+def _view(row):
+    school, role = row["school"], row["owner_role"]
+    state = row["state"]
+    if state in ("ringing", "accepted") and row["until_s"] <= _now():
+        state = "ended"
+    return {"id": row["id"], "media": row["media"], "state": state, "response_room_id": None,
+            "foreground_only": False, "caller_name": LABEL[role], "caller_role": LABEL[role],
+            "caller_handle": "@" + _handle(school, role), "caller_school": SITES[school][3],
+            "expires_at": datetime.fromtimestamp(row["until_s"], timezone.utc).isoformat()}
+
+
+def _find(cur, person, call_id):
+    cur.execute("""SELECT * FROM verifyd_practice_calls WHERE school=%s AND id=%s
+                   AND (src=%s OR dst=%s)""", (person["school"], str(call_id), person["ref"], person["ref"]))
+    row = cur.fetchone()
+    if not row:
+        _error(404, "practice_call_not_found")
+    return row
+
+
+def _set_state(cur, row, state, until):
+    cur.execute("UPDATE verifyd_practice_calls SET state=%s,until_s=%s WHERE id=%s", (state, until, row["id"]))
+    return _view(dict(row, state=state, until_s=until))
+
+
+def _device(body):
+    transport, token = body.get("transport"), body.get("token")
+    if (transport not in ("fcm", "voip-production", "voip-sandbox") or not isinstance(token, str)
+            or not re.fullmatch(r"[A-Za-z0-9_:.-]{32,4096}", token)
+            or set(body) - {"transport", "token", "client_build", "background_refresh"}):
+        _error(422, "invalid_practice_device")
+    if transport != "fcm":
+        if not re.fullmatch(r"(?:[a-fA-F0-9]{2}){16,128}", token):
+            _error(422, "invalid_practice_device")
+        token = token.lower()
+    return transport, token
+
+
+def _routes(school):
+    routes = APIRouter(prefix="/schools/" + school)
+
+    @routes.put("/call-devices/{installation}")
+    def register(request: Request, response: Response, installation: UUID, body: dict):
+        from trust_voice_native_calls import _token_cipher
+        response.headers["Cache-Control"] = "no-store"
+        auth = _auth(request, school)
+        transport, token = _device(body)
+        with _db(True) as cur:
+            person = _session(cur, school, auth)
+            ref, role, inst = person["ref"], person["member"], str(installation)
+            token_hash = _digest(token)
+            cur.execute("""SELECT ref,installation FROM verifyd_practice_devices
+                WHERE (school=%s AND member=%s) OR installation=%s OR token_hash=%s""",
+                        (school, role, inst, token_hash))
+            if any(r["ref"] != ref or r["installation"] != inst for r in cur.fetchall()):
+                _error(409, "practice_device_in_use")
+            cipher = _token_cipher()
+            material = "\0".join(("safety-practice-v1", school, role, ref, inst, transport, token_hash))
+            secret = os.environ["VERIFYD_NATIVE_CALL_TOKEN_ENCRYPTION_KEY"].encode()
+            credential = hmac.new(secret, material.encode(), sha256).hexdigest()
+            encrypted = cipher.encrypt(token.encode()).decode()
+            cur.execute("""INSERT INTO verifyd_practice_devices
+                (school,member,installation,ref,transport,token_hash,encrypted,device_hash)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (school,member) DO UPDATE SET transport=excluded.transport,
+                  token_hash=excluded.token_hash,encrypted=excluded.encrypted,device_hash=excluded.device_hash""",
+                        (school, role, inst, ref, transport, token_hash, encrypted, _digest(credential)))
+        return {"ok": True, "registered": True, "call_device": credential}
+
+    @routes.delete("/call-devices/{installation}")
+    def unregister(request: Request, tasks: BackgroundTasks, installation: UUID):
+        auth = _auth(request, school)
+        with _db(True) as cur:
+            person = _session(cur, school, auth)
+            if person["installation"] == str(installation):
+                _stop(cur, person["ref"], tasks)
+        return {"ok": True, "registered": False}
+
+    @routes.get("/calls/readiness")
+    def readiness(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        auth = _auth(request, school)
+        with _db() as cur:
+            person = _session(cur, school, auth)
+            role = person["member"]
+            other = PAIRS[role]
+            peer = _peer(cur, school, role)
+        configured = bool(peer and media.ready(peer["transport"]))
+        local = bool(person["transport"] and media.ready(person["transport"]))
+        return {"ok": True, "school_id": school, "enabled": True, "authorized": True,
+                "provider_configured": {"android": media.ready("fcm"), "ios": media.ready("voip-production")},
+                "self_registered": bool(person["installation"]), "available": local and configured,
+                "media_configured": local, "test_call_scope": True,
+                "contacts": [{"role": other, "handle": _handle(school, other), "label": LABEL[other],
+                              "native_registered": bool(peer), "provider_configuration_present": configured}]}
+
+    @routes.get("/calls/incoming")
+    def incoming(request: Request, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        auth = _auth(request, school)
+        with _db() as cur:
+            person = _session(cur, school, auth)
+            cur.execute("""SELECT * FROM verifyd_practice_calls WHERE school=%s AND dst=%s
+                           AND state='ringing' AND until_s>%s""", (school, person["ref"], _now()))
+            return {"ok": True, "invitations": [_view(row) for row in cur.fetchall()]}
+
+    @routes.post("/calls")
+    def invite(request: Request, body: Invite):
+        from trust_voice_native_calls import _token_cipher
+        auth = _auth(request, school)
+        with _db(True) as cur:
+            person = _session(cur, school, auth)
+            role, ref, now = person["member"], person["ref"], _now()
+            if body.recipient_id != "@" + _handle(school, PAIRS[role]):
+                _error(403, "practice_pair_required")
+            peer = _peer(cur, school, role)
+            if not person["installation"] or not peer:
+                _error(409, "practice_both_devices_required")
+            if not media.ready(person["transport"]) or not media.ready(peer["transport"]):
+                _error(503, "practice_provider_unavailable")
+            rid = str(body.request_id)
+            cur.execute("SELECT * FROM verifyd_practice_calls WHERE src=%s AND request_id=%s", (ref, rid))
+            previous = cur.fetchone()
+            if previous:
+                if previous["media"] != body.media or previous["dst"] != peer["ref"]:
+                    _error(409, "practice_request_conflict")
+                return _view(previous)
+            cur.execute("""SELECT id FROM verifyd_practice_calls WHERE school=%s AND
+                           (src=%s OR dst=%s) AND state IN ('ringing','accepted') AND until_s>%s""",
+                        (school, ref, ref, now))
+            if cur.fetchone():
+                _error(409, "practice_line_busy")
+            cur.execute("""SELECT count(*) AS n FROM verifyd_practice_calls
+                           WHERE school=%s AND owner_role=%s AND created>%s""", (school, role, now-60))
+            if cur.fetchone()["n"] >= 6:
+                _error(429, "practice_call_limit")
+            until = min(now+30, person["until_s"], peer["until_s"])
+            if until <= now + 1:
+                _error(409, "practice_session_expiring")
+            cid = str(uuid4())
+            cur.execute("""INSERT INTO verifyd_practice_calls
+                (id,school,owner_role,src,dst,request_id,media,state,created,until_s)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,'ringing',%s,%s)""",
+                        (cid, school, role, ref, peer["ref"], rid, body.media, now, until))
+            target = _token_cipher().decrypt(peer["encrypted"].encode()).decode()
+        # Publish only after commit so an immediate native answer can succeed.
+        try:
+            delivered = media.push(peer["transport"], target, school, cid, body.media, until)
+        except Exception:
+            delivered = False
+        with _db(True) as cur:
+            row = _find(cur, person, cid)
+            if delivered or row["state"] != "ringing":
+                return _view(row)
+            _set_state(cur, row, "ended", _now())
+        _error(503, "practice_delivery_unconfirmed")
+
+    @routes.get("/calls/{call_id}")
+    def status(request: Request, response: Response, call_id: UUID):
+        response.headers["Cache-Control"] = "no-store"
+        auth = _auth(request, school, device=True)
+        with _db() as cur:
+            return _view(_find(cur, _session(cur, school, auth), call_id))
+
+    @routes.post("/calls/{call_id}/{action}")
+    def change(request: Request, tasks: BackgroundTasks, call_id: UUID,
+               action: Literal["accept", "decline", "end"]):
+        auth = _auth(request, school, device=True)
+        with _db(True) as cur:
+            person = _session(cur, school, auth)
+            row = _find(cur, person, call_id)
+            state, now = _view(row)["state"], _now()
+            if action == "end":
+                if state == "accepted":
+                    tasks.add_task(media.close_room, school, row["id"])
+                return _set_state(cur, row, "ended", now)
+            if row["dst"] != person["ref"]:
+                _error(403, "practice_recipient_required")
+            target = "accepted" if action == "accept" else "declined"
+            if state == target:
+                return _view(row)
+            if state != "ringing":
+                _error(409, "practice_not_ringing")
+            peer = _peer(cur, school, person["member"])
+            if not peer or peer["ref"] != row["src"]:
+                _error(409, "practice_both_devices_required")
+            until = min(now+1800, person["until_s"], peer["until_s"]) if action == "accept" else now
+            return _set_state(cur, row, target, until)
+
+    @routes.post("/calls/{call_id}/media/connection")
+    def connect(request: Request, response: Response, call_id: UUID, screen_share: bool = False):
+        response.headers["Cache-Control"] = "no-store"
+        auth = _auth(request, school, device=True)
+        with _db() as cur:
+            person = _session(cur, school, auth)
+            row = _find(cur, person, call_id)
+            if _view(row)["state"] != "accepted":
+                _error(409, "practice_answer_required")
+            if screen_share and row["media"] != "video":
+                _error(403, "practice_video_required")
+        try:
+            return media.connection(school, row["id"], person["member"], row["media"], screen_share)
+        except (ValueError, RuntimeError):
+            _error(503, "practice_media_unavailable")
+
+    return routes
+
+
+for _school in SITES:
+    router.include_router(_routes(_school))
