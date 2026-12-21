@@ -1,0 +1,48 @@
+name: Circle and Safety native calling
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  native-calling:
+    name: Circle and Safety native call regression
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-native-calls.txt 'pydantic>=2,<3'
+      - name: Verify production route wiring and dispatch
+        env:
+          PYTHONPATH: .:tests
+        run: python -m unittest -v test_native_call_routes_guard.NativeCallRoutes
+      - name: Exercise provider payloads, access controls, ringing, answer and media
+        env:
+          PYTHONPATH: .:tests
+        run: |
+          python -m unittest -v \
+            test_native_call_contract \
+            test_native_call_delivery.SignalingDispatch \
+            test_native_call_delivery.NativeAPI \
+            test_native_call_delivery.APNs \
+            test_native_call_delivery.CallState \
+            test_native_call_android.AndroidPilotTests \
+            test_native_call_android_media.AndroidMediaTests \
+            test_native_call_android_media.MediaOwnershipTests \
+            test_circle_native_cross_instance.CircleNativeMediaOwnershipTests \
+            test_circle_native_cross_instance.CircleCrossWorkerOfferTests \
+            test_school_call_invites.SchoolCalls \
+            test_school_call_delivery.SchoolCallDeliveryTests
+      - name: Verify urgent and all-clear delivery through both native providers
+        env:
+          PYTHONPATH: .:tests
+        run: python -m unittest -v test_safety_broadcast_native_guard.NativeBroadcastDelivery
