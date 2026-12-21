@@ -729,7 +729,8 @@ def _audio_ai_signals(video_path: str) -> dict:
         result["dur_mismatch"] = dur_mismatch
 
         # Extract stereo audio as PCM
-        tmp_wav = _tempfile.mktemp(suffix=".wav")
+        with _tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as _wav_file:
+            tmp_wav = _wav_file.name
         try:
             subprocess.run([
                 "ffmpeg", "-y", "-i", video_path,

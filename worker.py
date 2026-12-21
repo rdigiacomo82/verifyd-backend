@@ -852,7 +852,8 @@ def process_photo_upload_job(file_key: str, filename: str, email: str, suppress_
                 import subprocess as _sp
                 import tempfile as _tf
 
-                _jpg_tmp = _tf.mktemp(suffix=".jpg")
+                with _tf.NamedTemporaryFile(suffix=".jpg", delete=False) as _jpg_file:
+                    _jpg_tmp = _heic_converted = _jpg_file.name
                 _converted_ok = False
 
                 try:
