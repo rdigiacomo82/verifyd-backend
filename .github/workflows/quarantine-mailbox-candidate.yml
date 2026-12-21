@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
       - name: Install disposable test-only PostgreSQL adapter
-        run: python -m pip install 'psycopg2-binary>=2.9,<3'
+        run: python -m pip install 'psycopg2-binary>=2.9,<3' 'fastapi==0.165.1'
       - name: Test PostgreSQL admission and once-only consumption
         run: VERIFYD_TEST_DISPOSABLE_PG=1 python -m unittest discover -s tests -p 'test_quarantine_admission_pg.py' -v
 

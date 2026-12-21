@@ -106,3 +106,70 @@ class AdmissionTests(unittest.TestCase):
         with self.transaction() as cur:
             cur.execute("SELECT count(*) FROM candidate_delivery")
             self.assertEqual(cur.fetchone()[0],1)
+
+
+@unittest.skipUnless(os.getenv("VERIFYD_TEST_DISPOSABLE_PG") == "1", "CI disposable database only")
+class GreetingLedgerPostgresTests(unittest.TestCase):
+    def test_real_schema_exact_version_freshness_and_permanent_hold(self):
+        import hashlib
+        import uuid
+        import psycopg2
+        from psycopg2 import sql
+        from psycopg2.extras import RealDictCursor
+        from fastapi import HTTPException
+        from upload_scanner.legacy_r2_audit import Ledger, GREETING_BUCKET, GREETING_PREFIX
+        from upload_scanner.greeting_ledger import exact_greeting_verdict
+
+        # Fixed local disposable CI database; never accept a deployment DSN.
+        conn = psycopg2.connect(host="127.0.0.1", port=5432, dbname="quarantine_candidate",
+                                user="candidate", password="candidate-ci-only",
+                                connect_timeout=3, cursor_factory=RealDictCursor)
+        try:
+            schema = sql.Identifier("greeting_fixture_" + uuid.uuid4().hex)
+            with conn.cursor() as cur:
+                cur.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+                cur.execute(sql.SQL("SET LOCAL search_path TO {}").format(schema))
+
+            @contextmanager
+            def connect():
+                # All writes stay in one disposable transaction and roll back.
+                yield conn
+
+            ledger = Ledger(connect)
+            ledger.initialize()
+            bucket = GREETING_BUCKET
+            key = GREETING_PREFIX + "synthetic/greeting.wav"
+            payload = b"synthetic greeting bytes"
+            version = '"synthetic-version"'
+            digest = hashlib.sha256(payload).hexdigest()
+
+            def check(data=payload, etag=version, path=key):
+                return exact_greeting_verdict(bucket, path, etag, data, connect=connect)
+
+            self.assertFalse(check())
+            ledger.save(bucket, key, version, len(payload), digest, "no_detection")
+            self.assertTrue(ledger.seen(bucket, key, version, len(payload)))
+            self.assertTrue(check())
+            self.assertFalse(check(data=b"x" * len(payload)))
+            self.assertFalse(check(etag='"different-version"'))
+            self.assertFalse(check(path=GREETING_PREFIX + "other/greeting.wav"))
+
+            with conn.cursor() as cur:
+                cur.execute("UPDATE verifyd_legacy_r2_scan_audit_v1 SET scanned_at=now()-interval '25 hours'")
+            self.assertFalse(ledger.seen(bucket, key, version, len(payload)))
+            self.assertFalse(check())
+            ledger.save(bucket, key, version, len(payload), digest, "no_detection")
+            self.assertTrue(check())
+            ledger.save(bucket, key, version, len(payload), digest, "blocked_by_policy")
+            with conn.cursor() as cur:
+                cur.execute("UPDATE verifyd_legacy_r2_scan_audit_v1 SET scanned_at=now()-interval '40 days'")
+            # Neither age nor a later clean write can remove a held version.
+            ledger.save(bucket, key, version, len(payload), digest, "no_detection")
+            self.assertTrue(ledger.seen(bucket, key, version, len(payload)))
+            with self.assertRaises(HTTPException) as err:
+                check(data=b"x" * len(payload))
+            self.assertEqual(err.exception.status_code, 422)
+            self.assertFalse(check(etag='"different-version"'))
+        finally:
+            conn.rollback()
+            conn.close()
