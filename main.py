@@ -4280,6 +4280,29 @@ def user_status(email: str = ""):
     return status
 
 
+def _public_analyze_link_error(error: Exception) -> str:
+    """Return only static user guidance for known downloader failures."""
+    # The source exception text is used only as a lookup key. Values
+    # come exclusively from this fixed table, not the exception or URL.
+    known = {
+        "Enter a valid public HTTP or HTTPS video URL.": "Enter a valid public HTTP or HTTPS video URL.",
+        "The video server's HTTPS certificate could not be verified.": "The video server's HTTPS certificate could not be verified.",
+        "Could not connect to the public video server.": "Could not connect to the public video server.",
+        "The video URL redirected too many times.": "The video URL redirected too many times.",
+        "The video server redirected to an unencrypted connection.": "The video server redirected to an unencrypted connection.",
+        "The URL returned a webpage, not a video file. Paste a direct video link or use a supported social platform.": "The URL returned a webpage, not a video file. Paste a direct video link or use a supported social platform.",
+        "The video server returned unsupported content encoding.": "The video server returned unsupported content encoding.",
+        "The video exceeds your file size limit.": "The video exceeds your file size limit.",
+        "The public video download was interrupted. Please try again.": "The public video download was interrupted. Please try again.",
+        "This video is private and cannot be analyzed.": "This video is private and cannot be analyzed.",
+        "This video requires a login and cannot be accessed.": "This video requires a login and cannot be accessed.",
+        "This video is unavailable or has been removed.": "This video is unavailable or has been removed.",
+        "This URL is not supported. Please try a direct video file link or a URL from YouTube, TikTok, Instagram, Twitter/X, or Reddit.": "This URL is not supported. Please try a direct video file link or a URL from YouTube, TikTok, Instagram, Twitter/X, or Reddit.",
+        "File does not appear to be a valid video. Please try a direct supported video file link or a URL from a supported platform.": "File does not appear to be a valid video. Please try a direct supported video file link or a URL from a supported platform.",
+    }
+    return known.get(str(error), "Could not process this video. Check that the link is public and try again.")
+
+
 @app.get("/analyze-link/", response_class=HTMLResponse)
 def analyze_link(request: Request, video_url: str, email: str = ""):
     from public_media_download import resolve_public_target, matches_platform, download_public_media
@@ -4379,17 +4402,16 @@ def analyze_link(request: Request, video_url: str, email: str = ""):
         """
         return HTMLResponse(html)
 
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
+        # Downloader and parser exceptions may contain URLs, credentials,
+        # local paths or upstream diagnostics. Only fixed, known public
+        # messages may be returned; never return the exception itself.
+        message = _public_analyze_link_error(e)
+        log.warning("analyze-link rejected (%s)", type(e).__name__)
         accept = request.headers.get("accept", "")
         if "application/json" in accept or "text/html" not in accept:
-            return JSONResponse({"error": str(e)}, status_code=400)
-        return HTMLResponse(_error_html(str(e)), status_code=400)
-
-    except ValueError as e:
-        accept = request.headers.get("accept", "")
-        if "application/json" in accept or "text/html" not in accept:
-            return JSONResponse({"error": str(e)}, status_code=400)
-        return HTMLResponse(_error_html(str(e)), status_code=400)
+            return JSONResponse({"error": message}, status_code=400)
+        return HTMLResponse(_error_html(message), status_code=400)
 
     except Exception as e:
         log.error("analyze-link failed (%s)", type(e).__name__)
