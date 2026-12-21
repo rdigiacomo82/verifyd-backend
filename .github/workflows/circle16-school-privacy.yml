@@ -13,6 +13,9 @@ on:
       - 'trust_voice_school_safety_training.py'
       - 'tests/test_school_circle16_header_directory.py'
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   school-address-and-role-privacy:
     runs-on: ubuntu-latest

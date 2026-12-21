@@ -11,6 +11,9 @@ on:
       - "trust_voice_messages.py"
       - "main.py"
       - "tests/test_circle_security_regressions.py"
+permissions:
+  contents: read
+
 jobs:
   compile-python:
     runs-on: ubuntu-latest
