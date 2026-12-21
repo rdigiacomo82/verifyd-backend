@@ -197,14 +197,14 @@ def device_student_roster(school_id: str, authorization: Optional[str] = Header(
         cur = conn.cursor()
         _school_admin(cur, school_id, str(actor["id"]))
         cur.execute("""SELECT m.identity_id,i.handle,i.display_name,
-                CASE WHEN i.email_lower LIKE '%@child.verifyd.invalid' THEN i.email_lower ELSE NULL END AS managed_account_address,
+                CASE WHEN i.email_lower LIKE %s THEN i.email_lower ELSE NULL END AS managed_account_address,
                 EXISTS (SELECT 1 FROM verifyd_safety_student_device_sessions d
                   WHERE d.school_id=m.school_id AND d.student_id=m.identity_id
                     AND d.revoked_at IS NULL AND d.expires_at>NOW()) AS has_current_device_session
             FROM verifyd_safety_training_members m
             JOIN verifyd_identities i ON i.id=m.identity_id
             WHERE m.school_id=%s AND m.role='student' AND i.status='supervised_child'
-            ORDER BY i.handle""", (school_id,))
+            ORDER BY i.handle""", ("%@child.verifyd.invalid", school_id))
         students = []
         for row in cur.fetchall():
             student_id = str(row["identity_id"])

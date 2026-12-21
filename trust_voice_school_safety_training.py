@@ -58,6 +58,30 @@ def _operator(identity):
         raise HTTPException(403, detail={"error": "training_operator_required"})
 
 
+def _training_objects(cur):
+    """Serialize startup across workers before taking any school table locks."""
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_safety_training_schema'))")
+    # IF NOT EXISTS still takes relation locks for ALTER and CREATE INDEX.
+    # Resolve the same schema used by the unqualified CREATE statements.
+    cur.execute("""SELECT c.relname, a.attname, a.attnotnull
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+        LEFT JOIN pg_catalog.pg_attribute a
+          ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+         AND a.attname IN ('staff_accepted_at','response_accepted_at','route_source',
+                           'backup_id','guardian_only','report_mode')
+        WHERE n.nspname=current_schema()
+          AND (starts_with(c.relname::text,'verifyd_safety_')
+            OR starts_with(c.relname::text,'safety_training_'))
+          AND c.relkind IN ('r','p','i','I')""")
+    objects = {}
+    for row in cur.fetchall():
+        columns = objects.setdefault(row["relname"], {})
+        if row["attname"] is not None:
+            columns[row["attname"]] = row["attnotnull"]
+    return objects
+
+
 def _schema():
     """Provision only isolated training tables; never reuse personal distress storage."""
     global _ready
@@ -68,117 +92,138 @@ def _schema():
             return
         with get_db() as conn:
             cur = conn.cursor()
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_schools (
-                school_id TEXT PRIMARY KEY, school_name TEXT NOT NULL,
-                created_by TEXT NOT NULL REFERENCES verifyd_identities(id),
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )""")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_members (
-                school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
-                identity_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
-                role TEXT NOT NULL CHECK(role IN ('student','guardian','principal','responder')),
-                verified_by TEXT NOT NULL REFERENCES verifyd_identities(id),
-                verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY (school_id,identity_id)
-            )""")
-            cur.execute("""ALTER TABLE verifyd_safety_training_members
-                ADD COLUMN IF NOT EXISTS staff_accepted_at TIMESTAMPTZ,
-                ADD COLUMN IF NOT EXISTS response_accepted_at TIMESTAMPTZ""")
-            cur.execute("CREATE INDEX IF NOT EXISTS safety_training_member_identity ON verifyd_safety_training_members(identity_id,school_id)")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_guardians (
-                school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
-                child_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
-                guardian_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
-                verified_by TEXT NOT NULL REFERENCES verifyd_identities(id),
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY(school_id,child_id,guardian_id)
-            )""")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_contacts (
-                school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
-                student_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
-                primary_id TEXT NOT NULL REFERENCES verifyd_identities(id),
-                backup_id TEXT REFERENCES verifyd_identities(id),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY(school_id,student_id),
-                CHECK(primary_id<>backup_id), CHECK(student_id<>primary_id), CHECK(student_id<>backup_id)
-            )""")
-            cur.execute("""ALTER TABLE verifyd_safety_training_contacts
-                ADD COLUMN IF NOT EXISTS route_source TEXT NOT NULL DEFAULT 'manual'""")
+            objects = _training_objects(cur)
+            if "verifyd_safety_training_schools" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_schools (
+                    school_id TEXT PRIMARY KEY, school_name TEXT NOT NULL,
+                    created_by TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )""")
+            if "verifyd_safety_training_members" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_members (
+                    school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
+                    identity_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL CHECK(role IN ('student','guardian','principal','responder')),
+                    verified_by TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (school_id,identity_id)
+                )""")
+            if not {"staff_accepted_at", "response_accepted_at"} <= objects.get("verifyd_safety_training_members", {}).keys():
+                cur.execute("""ALTER TABLE verifyd_safety_training_members
+                    ADD COLUMN IF NOT EXISTS staff_accepted_at TIMESTAMPTZ,
+                    ADD COLUMN IF NOT EXISTS response_accepted_at TIMESTAMPTZ""")
+            if "safety_training_member_identity" not in objects:
+                cur.execute("CREATE INDEX IF NOT EXISTS safety_training_member_identity ON verifyd_safety_training_members(identity_id,school_id)")
+            if "verifyd_safety_training_guardians" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_guardians (
+                    school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
+                    child_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                    guardian_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                    verified_by TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY(school_id,child_id,guardian_id)
+                )""")
+            if "verifyd_safety_training_contacts" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_contacts (
+                    school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
+                    student_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                    primary_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    backup_id TEXT REFERENCES verifyd_identities(id),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY(school_id,student_id),
+                    CHECK(primary_id<>backup_id), CHECK(student_id<>primary_id), CHECK(student_id<>backup_id)
+                )""")
+            if "route_source" not in objects.get("verifyd_safety_training_contacts", {}):
+                cur.execute("""ALTER TABLE verifyd_safety_training_contacts
+                    ADD COLUMN IF NOT EXISTS route_source TEXT NOT NULL DEFAULT 'manual'""")
             # Old TEST routes sometimes stored the Principal as a family Backup.
             # A school response recipient is not a guardian. Preserve Primary,
             # move staff to its separate recipient role, and keep report history.
-            cur.execute("ALTER TABLE verifyd_safety_training_contacts ALTER COLUMN backup_id DROP NOT NULL")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_school_response_team (
-                school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
-                responder_id TEXT NOT NULL REFERENCES verifyd_identities(id),
-                assigned_by TEXT NOT NULL REFERENCES verifyd_identities(id),
-                assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY(school_id,responder_id)
-            )""")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_incidents (
-                incident_id TEXT PRIMARY KEY,
-                school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
-                category TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active'
-                  CHECK(status IN ('active','resolved')),
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                resolved_at TIMESTAMPTZ, resolved_by TEXT, resolution_reason TEXT
-            )""")
-            cur.execute("""ALTER TABLE verifyd_safety_training_incidents
-                ADD COLUMN IF NOT EXISTS guardian_only BOOLEAN NOT NULL DEFAULT FALSE""")
-            cur.execute("CREATE INDEX IF NOT EXISTS safety_training_incident_lookup ON verifyd_safety_training_incidents(school_id,category,status,created_at DESC)")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_reports (
-                report_id TEXT PRIMARY KEY,
-                incident_id TEXT NOT NULL REFERENCES verifyd_safety_training_incidents(incident_id),
-                school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
-                student_id TEXT NOT NULL REFERENCES verifyd_identities(id),
-                client_key TEXT NOT NULL,
-                category TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                student_status TEXT NOT NULL DEFAULT 'need_help',
-                closed_at TIMESTAMPTZ,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                UNIQUE(student_id,client_key)
-            )""")
-            cur.execute("CREATE INDEX IF NOT EXISTS safety_training_report_lookup ON verifyd_safety_training_reports(incident_id,created_at)")
-            cur.execute("ALTER TABLE verifyd_safety_training_reports ADD COLUMN IF NOT EXISTS report_mode TEXT NOT NULL DEFAULT 'test'")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_updates (
-                update_id TEXT PRIMARY KEY, report_id TEXT NOT NULL REFERENCES verifyd_safety_training_reports(report_id),
-                actor_id TEXT NOT NULL REFERENCES verifyd_identities(id),
-                status TEXT NOT NULL CHECK(status IN ('need_help','safe','improved')),
-                message TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )""")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_recipients (
-                report_id TEXT NOT NULL REFERENCES verifyd_safety_training_reports(report_id),
-                recipient_id TEXT NOT NULL REFERENCES verifyd_identities(id),
-                reason TEXT NOT NULL,
-                PRIMARY KEY(report_id,recipient_id)
-            )""")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_audit (
-                audit_id TEXT PRIMARY KEY,
-                school_id TEXT NOT NULL,
-                actor_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                object_id TEXT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )""")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_live_school_activation (
-                school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
-                active BOOLEAN NOT NULL DEFAULT FALSE,
-                activated_by TEXT REFERENCES verifyd_identities(id),
-                activated_at TIMESTAMPTZ,
-                deactivated_by TEXT REFERENCES verifyd_identities(id),
-                deactivated_at TIMESTAMPTZ,
-                activation_note TEXT NOT NULL DEFAULT ''
-            )""")
-            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_incident_escalation_policies(
-                school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
-                enabled BOOLEAN NOT NULL DEFAULT FALSE,
-                delay_seconds INTEGER NOT NULL DEFAULT 300 CHECK(delay_seconds BETWEEN 60 AND 3600),
-                backup_responder_ids TEXT[] NOT NULL DEFAULT '{}',
-                updated_by TEXT REFERENCES verifyd_identities(id),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )""")
+            if objects.get("verifyd_safety_training_contacts", {}).get("backup_id", True):
+                cur.execute("ALTER TABLE verifyd_safety_training_contacts ALTER COLUMN backup_id DROP NOT NULL")
+            if "verifyd_safety_school_response_team" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_school_response_team (
+                    school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
+                    responder_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    assigned_by TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY(school_id,responder_id)
+                )""")
+            if "verifyd_safety_training_incidents" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_incidents (
+                    incident_id TEXT PRIMARY KEY,
+                    school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
+                    category TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active'
+                      CHECK(status IN ('active','resolved')),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    resolved_at TIMESTAMPTZ, resolved_by TEXT, resolution_reason TEXT
+                )""")
+            if "guardian_only" not in objects.get("verifyd_safety_training_incidents", {}):
+                cur.execute("""ALTER TABLE verifyd_safety_training_incidents
+                    ADD COLUMN IF NOT EXISTS guardian_only BOOLEAN NOT NULL DEFAULT FALSE""")
+            if "safety_training_incident_lookup" not in objects:
+                cur.execute("CREATE INDEX IF NOT EXISTS safety_training_incident_lookup ON verifyd_safety_training_incidents(school_id,category,status,created_at DESC)")
+            if "verifyd_safety_training_reports" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_reports (
+                    report_id TEXT PRIMARY KEY,
+                    incident_id TEXT NOT NULL REFERENCES verifyd_safety_training_incidents(incident_id),
+                    school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
+                    student_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    client_key TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    student_status TEXT NOT NULL DEFAULT 'need_help',
+                    closed_at TIMESTAMPTZ,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE(student_id,client_key)
+                )""")
+            if "safety_training_report_lookup" not in objects:
+                cur.execute("CREATE INDEX IF NOT EXISTS safety_training_report_lookup ON verifyd_safety_training_reports(incident_id,created_at)")
+            if "report_mode" not in objects.get("verifyd_safety_training_reports", {}):
+                cur.execute("ALTER TABLE verifyd_safety_training_reports ADD COLUMN IF NOT EXISTS report_mode TEXT NOT NULL DEFAULT 'test'")
+            if "verifyd_safety_training_updates" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_updates (
+                    update_id TEXT PRIMARY KEY, report_id TEXT NOT NULL REFERENCES verifyd_safety_training_reports(report_id),
+                    actor_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    status TEXT NOT NULL CHECK(status IN ('need_help','safe','improved')),
+                    message TEXT NOT NULL DEFAULT '',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )""")
+            if "verifyd_safety_training_recipients" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_recipients (
+                    report_id TEXT NOT NULL REFERENCES verifyd_safety_training_reports(report_id),
+                    recipient_id TEXT NOT NULL REFERENCES verifyd_identities(id),
+                    reason TEXT NOT NULL,
+                    PRIMARY KEY(report_id,recipient_id)
+                )""")
+            if "verifyd_safety_training_audit" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_training_audit (
+                    audit_id TEXT PRIMARY KEY,
+                    school_id TEXT NOT NULL,
+                    actor_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    object_id TEXT,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )""")
+            if "verifyd_safety_live_school_activation" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_live_school_activation (
+                    school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
+                    active BOOLEAN NOT NULL DEFAULT FALSE,
+                    activated_by TEXT REFERENCES verifyd_identities(id),
+                    activated_at TIMESTAMPTZ,
+                    deactivated_by TEXT REFERENCES verifyd_identities(id),
+                    deactivated_at TIMESTAMPTZ,
+                    activation_note TEXT NOT NULL DEFAULT ''
+                )""")
+            if "verifyd_safety_incident_escalation_policies" not in objects:
+                cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_incident_escalation_policies(
+                    school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id) ON DELETE CASCADE,
+                    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                    delay_seconds INTEGER NOT NULL DEFAULT 300 CHECK(delay_seconds BETWEEN 60 AND 3600),
+                    backup_responder_ids TEXT[] NOT NULL DEFAULT '{}',
+                    updated_by TEXT REFERENCES verifyd_identities(id),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )""")
             # One-time conversion of legacy "Principal as backup guardian"
             # assignments. Principal stays in school response, not family.
             cur.execute("""UPDATE verifyd_safety_training_contacts c
@@ -271,7 +316,7 @@ def health():
 def enrollment(authorization: Optional[str] = Header(default=None)):
     identity = _actor(authorization)
     _schema()
-    from trust_voice_school_safety_consents import _consent_schema
+    from trust_voice_school_safety_consents import _consent_schema, POLICY_VERSION
     _consent_schema()
     identity_id = str(identity["id"])
     with get_db() as conn:
@@ -280,33 +325,39 @@ def enrollment(authorization: Optional[str] = Header(default=None)):
             JOIN verifyd_safety_training_schools s ON s.school_id=m.school_id
             WHERE m.identity_id=%s ORDER BY s.school_name""", (identity_id,))
         schools = [dict(x) for x in cur.fetchall()]
-        eligible = []
         for school in schools:
             if school["role"] != "student":
                 continue
-            cur.execute("""SELECT m.identity_id,i.handle,i.display_name,m.role FROM verifyd_safety_training_members m
-              JOIN verifyd_identities i ON i.id=m.identity_id
-              WHERE m.school_id=%s AND m.role='guardian' ORDER BY i.handle""",
-              (school["school_id"],))
-            school["eligible_contacts"] = []
-            for row in cur.fetchall():
-                adult_id = str(row["identity_id"])
-                try:
-                    _verified_training_contact(cur,school["school_id"],identity_id,adult_id)
-                except HTTPException:
-                    continue
-                school["eligible_contacts"].append({"identity_id": adult_id, "handle": row["handle"],
-                    "display_name": row["display_name"], "role": row["role"]})
+            # Apply the membership and consent rules of _verified_training_contact
+            # in one query starting at this student's indexed guardian links.
+            cur.execute("""SELECT m.identity_id,i.handle,i.display_name,m.role
+              FROM verifyd_safety_training_guardians g
+              JOIN verifyd_safety_training_members m
+                ON m.school_id=g.school_id AND m.identity_id=g.guardian_id AND m.role='guardian'
+              JOIN verifyd_identities i ON i.id=g.guardian_id AND i.status='active'
+              JOIN verifyd_safety_training_signoffs x
+                ON x.school_id=g.school_id AND x.actor_id=g.guardian_id
+                AND x.subject_id=g.child_id AND x.kind='guardian'
+                AND x.policy_version=%s AND x.revoked_at IS NULL
+              WHERE g.school_id=%s AND g.child_id=%s AND g.guardian_id<>g.child_id
+              ORDER BY i.handle""", (POLICY_VERSION, school["school_id"], identity_id))
+            school["eligible_contacts"] = [dict(row) for row in cur.fetchall()]
             cur.execute("""SELECT primary_id,backup_id FROM verifyd_safety_training_contacts
                 WHERE school_id=%s AND student_id=%s""", (school["school_id"], identity_id))
             school["contacts"] = dict(cur.fetchone() or {})
             school["student_guardian_only_distress"] = _guardian_only_distress()
-    # Current signed-in identity; never accept a client-supplied role or email.
-    with get_db() as conn:
-        cur = conn.cursor()
+        # Current signed-in identity; never accept a client-supplied role or email.
         cur.execute("SELECT handle FROM verifyd_identities WHERE id=%s AND status='active'", (identity_id,))
         row = cur.fetchone()
         current_user_handle = str(row["handle"]) if row else ""
+    # Blocking can acquire its own pooled connection. Release the roster
+    # transaction first so concurrent student reads cannot exhaust the pool.
+    for school in schools:
+        if school["role"] == "student":
+            school["eligible_contacts"] = [
+                contact for contact in school["eligible_contacts"]
+                if contact["identity_id"] and not identities_blocked(identity_id, contact["identity_id"])
+            ]
     return {"ok": True, "mode": "TRAINING ONLY", "schools": schools,
             "current_user_handle": current_user_handle,
             "is_operator": identity_id in _operators(), "live_emergency_delivery": False}

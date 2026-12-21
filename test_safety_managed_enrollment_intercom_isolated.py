@@ -59,7 +59,9 @@ class ManagedEnrollment(unittest.TestCase):
         self.assertIn("d.school_id=m.school_id",sql)
         self.assertIn("d.revoked_at IS NULL",sql)
         self.assertIn("m.school_id=%s",sql)
-        self.assertEqual(params,("school",))
+        self.assertIn("i.email_lower LIKE %s",sql)
+        self.assertNotIn("@child.verifyd.invalid",sql)
+        self.assertEqual(params,("%@child.verifyd.invalid","school"))
 
     def test_guardian_approval_still_required(self):
         with patch.object(device,"_school_accepted",return_value=True),patch.object(device,"_guardian_count",return_value=0):
