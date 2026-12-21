@@ -337,7 +337,8 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         ui_text, color, _default_certify = LABEL_UI.get(label, ("VIDEO UNDETERMINED", "blue", False))
         certify = bool(certify and _default_certify)
 
-        increment_user_uses(email)
+        if not job_id.startswith("docschild-"):
+            increment_user_uses(email)
         insert_certificate(
             cert_id=job_id,
             email=email,
@@ -516,7 +517,8 @@ def process_audio_upload_job(file_key: str, filename: str, email: str, suppress_
         ui_text, color, _default_certify = AUDIO_LABEL_UI.get(label, ("AUDIO UNDETERMINED", "blue", False))
         certify = bool(certify and _default_certify)
 
-        increment_user_uses(email)
+        if not job_id.startswith("docschild-"):
+            increment_user_uses(email)
         insert_certificate(
             cert_id=job_id,
             email=email,
@@ -796,7 +798,8 @@ def process_photo_upload_job(file_key: str, filename: str, email: str, suppress_
         ui_text, color, _default_certify = LABEL_UI.get(label, ("PHOTO UNDETERMINED", "blue", False))
         certify = bool(certify and _default_certify)
 
-        increment_user_uses(email)
+        if not job_id.startswith("docschild-"):
+            increment_user_uses(email)
         insert_certificate(
             cert_id=job_id,
             email=email,
@@ -1015,7 +1018,8 @@ def process_photo_link_job(job_id: str, image_url: str, email: str) -> dict:
             "AI": ("AI DETECTED", "red", False),
         }
         ui_text, color, certify = LABEL_UI.get(label, ("PHOTO UNDETERMINED", "blue", False))
-        increment_user_uses(email)
+        if not job_id.startswith("docschild-"):
+            increment_user_uses(email)
         insert_certificate(
             cert_id=job_id,
             email=email,
@@ -1482,7 +1486,8 @@ def process_document_upload_job(file_key: str, filename: str, email: str, suppre
         ui_text, color, _default_certify = LABEL_UI.get(label, ("DOCUMENT UNDETERMINED", "blue", False))
         certify = bool(certify and _default_certify)
 
-        increment_user_uses(email)
+        if not job_id.startswith("docschild-"):
+            increment_user_uses(email)
         insert_certificate(
             cert_id=job_id,
             email=email,
@@ -2087,10 +2092,22 @@ def process_trust_desk_zip_job(
         original_zip_sha256 = sha256_file(zip_path)
         log.info("Trust Desk: starting ZIP intake, routing, and final assembly job=%s email=%s file=%s sha256=%s", job_id, email, filename, original_zip_sha256)
 
-        try:
-            increment_user_uses(email)
-        except Exception as use_exc:
-            log.warning("Trust Desk: usage increment failed job=%s: %s", job_id, use_exc)
+        if job_id.startswith("docs-"):
+            import zipfile
+            from trust_desk import classify_file, ZIP_MAX_FILES
+            from docs_bulk_auth import reserve_zip_uses
+            with zipfile.ZipFile(zip_path) as archive:
+                members=archive.infolist()
+                if len(members)>ZIP_MAX_FILES:
+                    raise ValueError("ZIP contains too many entries.")
+                units=1+sum(1 for member in members if not member.is_dir()
+                    and classify_file(member.filename.replace(chr(92),"/").rsplit("/",1)[-1])!="unsupported")
+            reserve_zip_uses(job_id,email,units)
+        else:
+            try:
+                increment_user_uses(email)
+            except Exception as use_exc:
+                log.warning("Trust Desk: usage increment failed job=%s: %s", job_id, use_exc)
 
         # Build initial manifest and enqueue child certification jobs. Child jobs are
         # queued with suppress_email=True so the customer receives one consolidated
