@@ -33,8 +33,20 @@ PREFIXES={
 def key_hash(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
+GREETING_BUCKET = "verifyd-trust-voice-private"
+GREETING_PREFIX = "trust-voice/voicemail-greetings/"
+GREETING_VERDICT_MAX_AGE_HOURS = 24
+# Refresh before playback's stricter expiry; never extend a clean verdict.
+GREETING_REFRESH_AGE_HOURS = 18
+
+def active_prefixes(bucket):
+    prefixes = PREFIXES.get(bucket, ())
+    if bucket == GREETING_BUCKET and os.getenv("VERIFYD_LEGACY_R2_GREETING_SWEEP", "0") == "1":
+        return prefixes + (GREETING_PREFIX,)
+    return prefixes
+
 def eligible(bucket,key):
-    return isinstance(key,str) and any(key.startswith(p) for p in PREFIXES.get(bucket,()))
+    return isinstance(key,str) and any(key.startswith(p) for p in active_prefixes(bucket))
 
 def inspect_object(client,bucket,key,size,etag,scan):
     if not eligible(bucket,key) or not etag or not isinstance(size,int) or not 0<size<=MAX_BYTES:
@@ -129,12 +141,16 @@ class Ledger:
                    scanned_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                    PRIMARY KEY(bucket,object_key_sha256,object_version_sha256,size_bytes))""")
     def seen(self,bucket,key,etag,size):
+        # Match playback freshness without changing other archives or permanent holds.
+        hours = (GREETING_REFRESH_AGE_HOURS
+                 if bucket == GREETING_BUCKET and key.startswith(GREETING_PREFIX)
+                 else 30 * 24)
         with self.connect() as c:
             q=c.cursor()
             q.execute("""SELECT scan_verdict FROM verifyd_legacy_r2_scan_audit_v1
                 WHERE bucket=%s AND object_key_sha256=%s AND object_version_sha256=%s AND size_bytes=%s
-                AND (scan_verdict='blocked_by_policy' OR scanned_at>now()-interval '30 days')""",
-                (bucket,key_hash(key),key_hash(etag),size))
+                AND (scan_verdict='blocked_by_policy' OR scanned_at>now()-make_interval(hours => %s))""",
+                (bucket,key_hash(key),key_hash(etag),size,hours))
             return q.fetchone() is not None
     def save(self,bucket,key,etag,size,digest,verdict):
         if verdict not in {"no_detection","blocked_by_policy"} or not digest:
@@ -152,7 +168,7 @@ class Ledger:
 def batch(client,bucket,*,scan=None,ledger=None,limit=MAX_BATCH,pause=time.sleep,prefix=None,large_only=False,mailbox=None):
     if bucket not in PREFIXES or not 1<=limit<=(1 if large_only else MAX_BATCH):
         raise ValueError("fixed bucket and bounded batch required")
-    if prefix is not None and prefix not in PREFIXES[bucket]:
+    if prefix is not None and prefix not in active_prefixes(bucket):
         raise ValueError("fixed source prefix required")
     if large_only:
         if scan is not None or (mailbox is None)!=(ledger is None):

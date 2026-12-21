@@ -20,13 +20,18 @@ LOCK = 74176203910421
 PAUSE = 20
 MAX_RUNTIME = 12 * 3600
 MAX_PASSES = 3
+GREETING_REFRESH_INTERVAL = 6 * 3600
 
-def entries(client, bucket):
-    for page in client.get_paginator("list_objects_v2").paginate(
-            Bucket=bucket, PaginationConfig={"PageSize":1000,"MaxItems":20000}):
+def entries(client, bucket, *, prefix=None):
+    options = {"Bucket": bucket, "PaginationConfig": {"PageSize": 1000}}
+    if prefix is not None:
+        options["Prefix"] = prefix
+    # Do not silently stop at an arbitrary inventory count. The existing
+    # deadline bounds runtime, and the version ledger bounds repeat scans.
+    for page in client.get_paginator("list_objects_v2").paginate(**options):
         for item in page.get("Contents", []):
             key, size, etag = item.get("Key"), item.get("Size"), item.get("ETag")
-            if not audit.eligible(bucket, key):
+            if not audit.eligible(bucket, key) or (prefix is not None and not key.startswith(prefix)):
                 continue
             yield key, size, etag
 
@@ -69,7 +74,7 @@ def mailbox_idle(mailbox):
     return True
 
 def sweep(sources, ledger, mailbox, scan, *, ready=None, clock=time.monotonic,
-          sleep=time.sleep, deadline=None, emit=None):
+          sleep=time.sleep, deadline=None, emit=None, greetings_only=False):
     """Independent passes; a transient failure never becomes a clean verdict."""
     deadline = clock()+MAX_RUNTIME if deadline is None else deadline
     ready = ready or (lambda size: free_capacity(size) and mailbox_idle(mailbox))
@@ -81,7 +86,11 @@ def sweep(sources, ledger, mailbox, scan, *, ready=None, clock=time.monotonic,
         # Small uploads first; large archives run only once per scan cycle.
         for large in (False,True):
             for client,bucket in sources:
-                for key,size,etag in entries(client,bucket):
+                if greetings_only and bucket != audit.GREETING_BUCKET:
+                    continue
+                listing = (entries(client, bucket, prefix=audit.GREETING_PREFIX)
+                           if greetings_only else entries(client, bucket))
+                for key,size,etag in listing:
                     if clock() >= deadline:
                         result["deadline"] += 1; emit(result); return dict(result)
                     if type(size) is not int or not 0<size<=audit.LARGE_MAX_BYTES or not etag:
@@ -113,6 +122,14 @@ def sweep(sources, ledger, mailbox, scan, *, ready=None, clock=time.monotonic,
         sleep(min(300,max(0,deadline-clock())))
     result["retry_limit"]=1;emit(result);return dict(result)
 
+def run_cycles(run_once, *, refresh_greetings=False, sleep=time.sleep):
+    """Keep the existing startup pass; opt-in subsequent passes are greetings only."""
+    run_once(False)
+    while refresh_greetings:
+        sleep(GREETING_REFRESH_INTERVAL)
+        run_once(True)
+
+
 def run():
     import psycopg2
     import storage
@@ -133,26 +150,30 @@ def run():
         finally: db.close()
     try: os.nice(10)
     except OSError: pass
-    # A single process across all API replicas. Standbys retry the session
-    # lock after a restart so a deployment never resets recorded progress.
-    deadline=time.monotonic()+MAX_RUNTIME
-    while time.monotonic()<deadline:
-        with connect() as lock:
-            cursor=lock.cursor()
-            cursor.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,))
-            acquired=cursor.fetchone()[0]
-            lock.commit()
-            if acquired:
-                docs=storage.docs_storage_target("docs-audit")
-                sources=[(storage._get_client(),storage.BUCKET),docs,
-                         (_get_attachment_client(),TRUST_VOICE_BUCKET)]
-                if [b for _,b in sources]!=["verifyd-videos","verifyd-docs-private","verifyd-trust-voice-private"]:
-                    raise SystemExit("archive bucket configuration mismatch")
-                ledger=audit.Ledger(connect);ledger.initialize()
-                print("VERIFYD_LEGACY_SWEEP_STARTED",flush=True)
-                sweep(sources,ledger,_mailbox("producer"),require_bytes_scan,deadline=deadline)
-                return
-        time.sleep(60)
+    def run_once(greetings_only):
+        # A single process across all API replicas. Standbys retry the session
+        # lock after a restart so a deployment never resets recorded progress.
+        deadline=time.monotonic()+MAX_RUNTIME
+        while time.monotonic()<deadline:
+            with connect() as lock:
+                cursor=lock.cursor()
+                cursor.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,))
+                acquired=cursor.fetchone()[0]
+                lock.commit()
+                if acquired:
+                    docs=storage.docs_storage_target("docs-audit")
+                    sources=[(storage._get_client(),storage.BUCKET),docs,
+                             (_get_attachment_client(),TRUST_VOICE_BUCKET)]
+                    if [b for _,b in sources]!=["verifyd-videos","verifyd-docs-private","verifyd-trust-voice-private"]:
+                        raise SystemExit("archive bucket configuration mismatch")
+                    ledger=audit.Ledger(connect);ledger.initialize()
+                    print("VERIFYD_LEGACY_SWEEP_STARTED",flush=True)
+                    sweep(sources,ledger,_mailbox("producer"),require_bytes_scan,deadline=deadline,
+                          greetings_only=greetings_only)
+                    return
+            time.sleep(60)
+
+    run_cycles(run_once, refresh_greetings=os.getenv("VERIFYD_LEGACY_R2_GREETING_SWEEP", "0") == "1")
 
 if __name__=="__main__":
     try:
