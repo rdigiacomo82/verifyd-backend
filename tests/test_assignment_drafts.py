@@ -50,8 +50,11 @@ class DraftTests(unittest.TestCase):
         self.p._READY=True
         self.data=dict(subject="Math",topic="Fractions",level="Grades 3-5",format="Short answer",
                        support="Plain language",count=3,difficulty="Standard")
-        self.result=dict(title="Sharing fruit",directions="Write each answer.",
-                         items=["What is half of 8?", "What is a quarter of 12?", "What is a third of 9?"])
+        self.result=dict(title="Sharing fruit", discover="Imagine a picnic.", big_idea="Equal pieces.",
+                         figure_title="Sharing", step_a="Whole", step_b="Two equal pieces", step_c="Half",
+                         caption="Share equally.", worked_example="Half of 6 is 3.", directions="Try it.",
+                         remember="Equal parts.", items=[dict(question=q,hint="Draw a strip.") for q in
+                         ["What is half of 8?", "What is a quarter of 12?", "What is a third of 9?"]])
         self.post=self.enterContext(patch.object(self.ai.httpx,"post"))
         self.post.return_value.json.return_value={"choices":[{"finish_reason":"stop",
             "message":{"content":json.dumps(self.result)}}]}
@@ -80,10 +83,30 @@ class DraftTests(unittest.TestCase):
     def test_bad_outputs_and_off_switch(self):
         for change in ({"items":["same"]*3},{"items":[]},{"title":"www.example.org"},
                        {"directions":"<script>"},{"points":5}):
-            self.assertRaises(ValueError,self.ai.render,{**self.result,**change},3)
+            self.assertRaises(ValueError,self.ai.render,{**self.result,**change},self.ai.Criteria(**self.data))
         os.environ["VERIFYD_AI_ASSIGNMENT_DRAFTS_ENABLED"]="0"
         self.assertRaises(HTTPException,self.ai.lesson,"private",self.ai.Criteria(**self.data),Response(),"owner")
         self.post.assert_not_called()
+
+    def test_book(self):
+        for area, subjects in self.ai.SUBJECTS.items():
+            for subject, topics in subjects.items():
+                for topic in topics:
+                    criteria=self.ai.Criteria(**{**self.data,"subject":subject,"topic":topic,
+                        "level":self.ai.LEVELS[area][0],"count":20})
+                    self.ai.validate(area,criteria)
+                    items=[dict(question=f"Choose {i}",hint="Look carefully") for i in range(20)]
+                    text=self.ai.render({**self.result,"items":items},criteria)["instructions"]
+                    self.assertEqual(len(text.split("\n\n")),28)
+                    self.assertIn("20. Choose 19",text)
+                    self.assertEqual(text.count("Hint · "),20)
+                    self.assertIn("Further reading",text)
+                    self.assertIn("Figure 1 · ",text)
+        for n in (1,21,99):
+            self.assertRaises(HTTPException,self.ai.validate,"classroom",self.ai.Criteria(**{**self.data,"count":n}))
+        for bad in ({"hint":"<iframe>","question":"q"},{"question":"q","hint":"www.example.net"},self.result["items"][1]):
+            obj={**self.result,"items":[bad,*self.result["items"][1:]]}
+            self.assertRaises(ValueError,self.ai.render,obj,self.ai.Criteria(**self.data))
 
     def test_limits(self):
         for user in range(5):
