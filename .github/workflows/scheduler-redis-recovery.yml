@@ -29,7 +29,7 @@ jobs:
       VERIFYD_RECOVERY_TEST_ISOLATED: '1'
       DATABASE_URL: postgresql://recovery_ci:disposable_ci_only@127.0.0.1:5432/verifyd_recovery_ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
