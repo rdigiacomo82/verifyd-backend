@@ -16,6 +16,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
@@ -45,11 +46,11 @@ def _enabled():
         raise HTTPException(503, detail={"error": "student_email_test_pilot_not_enabled"})
 
 
-def _allow_email_school(school_id: str):
-    _school_allowed(school_id)
+def _allow_email_school(school_id: str, cur=None):
+    _school_allowed(school_id, cur)
     allowed = {v.strip() for v in
                os.getenv("VERIFYD_SAFETY_STUDENT_EMAIL_SCHOOL_IDS", "").split(",") if v.strip()}
-    if school_id not in allowed:
+    if not in_enrollment_scope(school_id, allowed, cur):
         raise HTTPException(403, detail={"error": "student_email_school_not_authorized"})
 
 
@@ -132,7 +133,7 @@ def _candidate(cur, email: str):
     row = rows[0]
     school_id, student_id = str(row["school_id"]), str(row["student_identity_id"])
     try:
-        _allow_email_school(school_id)
+        _allow_email_school(school_id, cur)
         _supervised(cur, school_id, student_id)
         _guardian_ready(cur, school_id, student_id)
     except HTTPException:

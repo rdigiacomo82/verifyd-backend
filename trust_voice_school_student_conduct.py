@@ -9,6 +9,7 @@ import os
 import threading
 import uuid
 from typing import Literal, Optional
+from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from database import get_db
@@ -29,10 +30,10 @@ CONDUCT_RULES=[
 _lock=threading.Lock()
 _ready=False
 
-def _enabled(school_id:str)->bool:
+def _enabled(school_id: str, cur=None) -> bool:
     on=os.getenv("VERIFYD_SAFETY_STUDENT_CONDUCT_ENABLED","0").lower().strip() in ("1","true","on","yes")
     allowed={s.strip() for s in os.getenv("VERIFYD_SAFETY_STUDENT_CONDUCT_SCHOOL_IDS","").split(",") if s.strip()}
-    return bool(on and school_id in allowed)
+    return bool(on and in_enrollment_scope(school_id, allowed, cur))
 
 def _schema():
     global _ready
@@ -56,7 +57,7 @@ def _schema():
         _ready=True
 
 def _record(cur,school_id:str,student_id:str,version:str):
-    if not _enabled(school_id):
+    if not _enabled(school_id, cur):
         return False
     if version != CONDUCT_POLICY_VERSION:
         raise HTTPException(409,detail={"error":"student_conduct_policy_outdated"})
@@ -77,7 +78,7 @@ def _record(cur,school_id:str,student_id:str,version:str):
     return True
 
 def _status(cur,school_id:str,student_id:str):
-    if not _enabled(school_id):
+    if not _enabled(school_id, cur):
         return {"required":False,"acknowledged":True,"restricted":False}
     _schema()
     cur.execute("""SELECT policy_version,restricted_at,acknowledged_at FROM
@@ -90,7 +91,7 @@ def _status(cur,school_id:str,student_id:str):
             "policy_version":CONDUCT_POLICY_VERSION}
 
 def _require_accepted(cur,school_id:str,student_id:str):
-    if not _enabled(school_id):
+    if not _enabled(school_id, cur):
         return
     state=_status(cur,school_id,student_id)
     if state["restricted"]:

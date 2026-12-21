@@ -5,15 +5,16 @@ be used. Staff manual routing always takes precedence. Never send a report here.
 """
 from __future__ import annotations
 import os
+from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import HTTPException
 from trust_voice_school_safety_training import _verified_training_contact, _audit
 from trust_voice_school_safety_consents import POLICY_VERSION
 
 
-def _enabled(school_id: str) -> bool:
+def _enabled(school_id: str, cur=None) -> bool:
     on=os.getenv("VERIFYD_SAFETY_AUTO_ROUTING_ENABLED","0").strip().lower() in {"1","true","yes","on"}
     allow={x.strip() for x in os.getenv("VERIFYD_SAFETY_AUTO_ROUTING_SCHOOL_IDS","").split(",") if x.strip()}
-    return bool(on and school_id in allow)
+    return bool(on and in_enrollment_scope(school_id, allow, cur))
 
 
 def sync_approved_guardian_route(cur, school_id: str, student_id: str,
@@ -23,7 +24,7 @@ def sync_approved_guardian_route(cur, school_id: str, student_id: str,
     Returns status only. Must be called AFTER the school has added approved
     guardian links and the adult's current versioned acknowledgment.
     """
-    if not _enabled(school_id):
+    if not _enabled(school_id, cur):
         return {"enabled":False,"updated":False}
     cur.execute("""SELECT s.local_ref,s.enrollment_status
         FROM verifyd_safety_managed_students s

@@ -13,6 +13,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Optional, Literal
 
+from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
@@ -57,10 +58,10 @@ def _pilot():
         raise HTTPException(503, detail={"error": "student_device_pilot_not_enabled"})
 
 
-def _school_allowed(school_id):
+def _school_allowed(school_id, cur=None):
     allowed = {s.strip() for s in os.getenv("VERIFYD_SAFETY_STUDENT_DEVICE_SCHOOL_IDS", "").split(",")
                if s.strip()}
-    if school_id not in allowed:
+    if not in_enrollment_scope(school_id, allowed, cur):
         raise HTTPException(403, detail={"error": "student_device_school_not_authorized"})
 
 
@@ -138,7 +139,7 @@ def _session(x_safety_device_session: Optional[str], *, stored_session_hash: Opt
             raise HTTPException(401, detail={"error": "restricted_student_session_expired"})
         school_id = str(row["school_id"])
         student_id = str(row["student_id"])
-        _school_allowed(school_id)
+        _school_allowed(school_id, cur)
         # An owner-revoked backup or removed Principal cannot continue authorizing
         # a child's device merely because its 45-minute token has not expired.
         _school_admin(cur, school_id, str(row["code_issued_by"]))
@@ -282,7 +283,7 @@ def activate_device(payload: ActivateCode):
             raise invalid
         sid = str(row["school_id"])
         student_id = str(row["student_id"])
-        _school_allowed(sid)
+        _school_allowed(sid, cur)
         _school_admin(cur, sid, str(row["issued_by"]))
         if row["used_at"] or row["expires_at"] <= datetime.now(timezone.utc) or row["attempts"] >= 5:
             raise invalid
@@ -395,7 +396,7 @@ def device_student_acknowledgment(payload: StudentAcknowledgment,
     with get_db() as conn:
         cur = conn.cursor()
         from trust_voice_school_student_conduct import _enabled as conduct_enabled, _record as record_conduct, CONDUCT_POLICY_VERSION
-        if conduct_enabled(ctx["school_id"]):
+        if conduct_enabled(ctx["school_id"], cur):
             if (payload.conduct_policy_version != CONDUCT_POLICY_VERSION
                  or not payload.understands_acceptable_use
                  or not payload.understands_school_review_consequences):

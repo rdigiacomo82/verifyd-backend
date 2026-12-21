@@ -16,6 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Literal, Optional
 
+from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from database import get_db, create_otp, verify_otp, is_valid_email
@@ -53,12 +54,12 @@ def _limit(name: str, default: int, ceiling: int) -> int:
         return default
 
 
-def _require_electronic_enabled(school_id: str):
+def _require_electronic_enabled(school_id: str, cur=None):
     """Independent, default-off and school-allowlisted rollout gate."""
-    _invites_enabled(school_id)
+    _invites_enabled(school_id, cur)
     on=os.getenv("VERIFYD_SAFETY_ELECTRONIC_ACK_ENABLED","0").lower() in ("1","true","yes","on")
     allowed={x.strip() for x in os.getenv("VERIFYD_SAFETY_ELECTRONIC_ACK_SCHOOL_IDS","").split(",") if x.strip()}
-    if not on or school_id not in allowed:
+    if not on or not in_enrollment_scope(school_id, allowed, cur):
         raise HTTPException(404,detail={"error":"electronic_school_enrollment_not_enabled_for_school"})
 
 
@@ -182,7 +183,7 @@ def _school_for_code(cur, code: str):
     if not school:
         return None
     try:
-        _require_electronic_enabled(str(school["school_id"]))
+        _require_electronic_enabled(str(school["school_id"]), cur)
     except HTTPException:
         return None
     return str(school["school_id"])
@@ -551,7 +552,7 @@ def acknowledge_schoolwide(payload:ElectronicAccept):
         if not session or not session["active"]:
             raise HTTPException(403,detail={"error":"guardian_email_session_expired"})
         school_id=str(session["school_id"])
-        _require_electronic_enabled(school_id)
+        _require_electronic_enabled(school_id, cur)
         email=str(session["guardian_email"])
         matches=_matches(cur,school_id,email)
         chosen=[row for row in matches if row["local_ref"] in refs]

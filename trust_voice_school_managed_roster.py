@@ -18,6 +18,7 @@ import threading
 import unicodedata
 import uuid
 from typing import Literal, Optional
+from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from database import get_db, is_valid_email
@@ -32,10 +33,10 @@ _CODE = re.compile(r"^[A-Z][A-Z0-9]{1,9}$")
 _REF = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 
 
-def _require_enrollment_enabled(school_id):
+def _require_enrollment_enabled(school_id, cur=None):
     active = os.getenv("VERIFYD_SAFETY_MANAGED_ROSTER_ENABLED", "").lower() in ("1", "true", "yes", "on")
     scopes = {x.strip() for x in os.getenv("VERIFYD_SAFETY_MANAGED_ROSTER_SCHOOL_IDS", "").split(",") if x.strip()}
-    if not active or school_id not in scopes:
+    if not active or not in_enrollment_scope(school_id, scopes, cur):
         raise HTTPException(404, detail={"error": "managed_roster_not_enabled_for_school"})
 
 
