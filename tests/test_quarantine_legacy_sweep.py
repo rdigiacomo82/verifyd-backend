@@ -9,6 +9,18 @@ class Ledger:
     def save(self,b,k,e,s,d,v): self.records[b,k,e,s]=(d,v)
 
 class Sweep(unittest.TestCase):
+    def test_greeting_prefix_opt_in_only(self):
+        import os
+        bucket="verifyd-trust-voice-private"
+        key="trust-voice/voicemail-greetings/synthetic/greeting.wav"
+        with patch.dict(os.environ,{"VERIFYD_LEGACY_R2_GREETING_SWEEP":"0"}):
+            self.assertFalse(audit.eligible(bucket,key))
+            self.assertTrue(audit.eligible(bucket,"trust-voice/group-video-recordings/synthetic"))
+        with patch.dict(os.environ,{"VERIFYD_LEGACY_R2_GREETING_SWEEP":"1"}):
+            self.assertTrue(audit.eligible(bucket,key))
+            self.assertFalse(audit.eligible("verifyd-videos",key))
+            self.assertFalse(audit.eligible(bucket,"trust-voice/other/synthetic"))
+
     def test_resumable_small_large_and_retry(self):
         ledger=Ledger(); bucket="verifyd-videos"; client=object()
         sizes=[("uploads/old",1,"a"),("uploads/small",2,"b"),

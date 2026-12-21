@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from upload_scan_gate import enabled, require_bytes_scan
+from upload_scanner.greeting_ledger import exact_greeting_verdict
 from fastapi import APIRouter, File, Header, HTTPException, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -289,6 +290,18 @@ def _verified_greeting(obj, row, reauthorize):
         cache_key = (version, hashlib.sha256(payload).digest(), size)
         with _GREETING_VERDICTS_LOCK:
             hit = _GREETING_VERDICTS.get(cache_key, 0) > monotonic()
+    # Optional pre-verification, using only a fresh exact digest from the
+    # existing private audit ledger; a recorded hold takes precedence over
+    # the short-lived in-process cache. No bytes or keys are logged.
+    ledger_flag = os.getenv("VERIFYD_VOICEMAIL_GREETING_LEDGER_PRECHECK", "0")
+    if ledger_flag not in {"0", "1"}:
+        raise HTTPException(503, detail={"error": "greeting_security_unavailable"})
+    if ledger_flag == "1":
+        if (not enabled("VOICEMAIL_GREETING")
+                or os.getenv("VERIFYD_UPLOAD_SCANNER_TRANSPORT") != "r2_production"):
+            raise HTTPException(503, detail={"error": "greeting_security_unavailable"})
+        hit = exact_greeting_verdict(TRUST_VOICE_BUCKET, row.get("storage_key"),
+                                     obj.get("ETag"), payload) or hit
     expires = None
     if not hit:
         if asyncio.run(require_bytes_scan("VOICEMAIL_GREETING", payload)) is not True:

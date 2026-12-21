@@ -1,5 +1,6 @@
 """Lock-screen delivery policy for authenticated school Safety events."""
 import hashlib
+import re
 
 
 def notice_class(kind, data):
@@ -47,4 +48,8 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     # the dedicated message notification channel, never the VoIP channel.
     if category in {"message","drill"}:
         android["data"]["notice"] = category
+    # School broadcasts reuse the original ssbc_ parent tag on an authorized
+    # all-clear. Link only that Android alert without changing either push key.
+    if category == "all_clear" and re.fullmatch(r"verifyd-broadcast-ssbc_[0-9a-f]{32}", tag):
+        android["data"]["clears_key"] = hashlib.sha256(tag.encode()).hexdigest()
     return {"aps": aps}, android

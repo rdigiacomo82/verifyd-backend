@@ -33,8 +33,17 @@ PREFIXES={
 def key_hash(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
+GREETING_BUCKET = "verifyd-trust-voice-private"
+GREETING_PREFIX = "trust-voice/voicemail-greetings/"
+
+def active_prefixes(bucket):
+    prefixes = PREFIXES.get(bucket, ())
+    if bucket == GREETING_BUCKET and os.getenv("VERIFYD_LEGACY_R2_GREETING_SWEEP", "0") == "1":
+        return prefixes + (GREETING_PREFIX,)
+    return prefixes
+
 def eligible(bucket,key):
-    return isinstance(key,str) and any(key.startswith(p) for p in PREFIXES.get(bucket,()))
+    return isinstance(key,str) and any(key.startswith(p) for p in active_prefixes(bucket))
 
 def inspect_object(client,bucket,key,size,etag,scan):
     if not eligible(bucket,key) or not etag or not isinstance(size,int) or not 0<size<=MAX_BYTES:
@@ -152,7 +161,7 @@ class Ledger:
 def batch(client,bucket,*,scan=None,ledger=None,limit=MAX_BATCH,pause=time.sleep,prefix=None,large_only=False,mailbox=None):
     if bucket not in PREFIXES or not 1<=limit<=(1 if large_only else MAX_BATCH):
         raise ValueError("fixed bucket and bounded batch required")
-    if prefix is not None and prefix not in PREFIXES[bucket]:
+    if prefix is not None and prefix not in active_prefixes(bucket):
         raise ValueError("fixed source prefix required")
     if large_only:
         if scan is not None or (mailbox is None)!=(ledger is None):

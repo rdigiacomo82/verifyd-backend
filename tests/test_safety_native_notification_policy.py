@@ -66,3 +66,29 @@ class SafetyNotificationTests(unittest.TestCase):
         _, retry = native_payloads("all_clear", "same-broadcast", 120, 901)
         self.assertNotEqual(urgent["data"]["key"], clear["data"]["key"])
         self.assertEqual(clear["data"]["key"], retry["data"]["key"])
+
+    def test_android_all_clear_targets_only_its_original_broadcast(self):
+        parent = "verifyd-broadcast-ssbc_" + "a" * 32
+        _, urgent = native_payloads("urgent", parent, 120, 900)
+        _, other = native_payloads("urgent", "verifyd-broadcast-ssbc_" + "b" * 32, 120, 900)
+        apple, clear = native_payloads("all_clear", parent, 120, 910)
+        _, retry = native_payloads("all_clear", parent, 30, 915)
+        link = clear["data"]["clears_key"]
+        self.assertEqual(link, urgent["data"]["key"])
+        self.assertNotEqual(link, other["data"]["key"])
+        self.assertNotEqual(link, clear["data"]["key"])
+        self.assertEqual(link, retry["data"]["clears_key"])
+        self.assertEqual(set(clear["data"]), {"key", "type", "expires_at", "clears_key"})
+        self.assertNotIn(parent, repr((apple, clear)))
+        self.assertNotIn(link, repr(apple))
+
+    def test_unrelated_notifications_cannot_clear_an_emergency(self):
+        parent = "verifyd-broadcast-ssbc_" + "a" * 32
+        for category in ("urgent", "routine", "message", "drill", "school_media"):
+            with self.subTest(category=category):
+                _, android = native_payloads(category, parent, 120, 900)
+                self.assertNotIn("clears_key", android["data"])
+        for tag in ("", "verifyd-principal-123", parent[:-1], parent + "x", parent + "\n"):
+            with self.subTest(tag=tag):
+                _, android = native_payloads("all_clear", tag, 120, 900)
+                self.assertNotIn("clears_key", android["data"])

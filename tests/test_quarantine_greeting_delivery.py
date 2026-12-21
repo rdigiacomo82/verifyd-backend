@@ -26,6 +26,7 @@ class GreetingDelivery(TestCase):
         self.read=MagicMock(return_value=self.row)
         self.clock=MagicMock(return_value=100.0)
         self.enabled=MagicMock(return_value=True)
+        self.ledger=MagicMock(return_value=False)
         self.cache=OrderedDict()
         env=dict(globals(), MAX_AUDIO_BYTES=3*1024*1024, TRUST_VOICE_BUCKET="fixture",
                  monotonic=self.clock, enabled=self.enabled,
@@ -33,7 +34,7 @@ class GreetingDelivery(TestCase):
                  _GREETING_VERDICT_TTL=60, _GREETING_VERDICT_MAX=2,
                  _get_attachment_client=lambda:self.client,_storage_configured=lambda:True,
                  _caller_and_target=self.auth,_owner=lambda a:{"id":"owner"},
-                 _read=self.read,require_bytes_scan=self.scan)
+                 _read=self.read,require_bytes_scan=self.scan,exact_greeting_verdict=self.ledger)
         tree=ast.parse((ROOT/"trust_voice_voicemail_greetings.py").read_text())
         names={"play_caller_greeting_audio","play_my_greeting_audio","_verified_greeting","_stream_audio"}
         nodes=[n for n in tree.body if getattr(n,"name",None) in names]
@@ -44,6 +45,7 @@ class GreetingDelivery(TestCase):
         self.owner=lambda:env["play_my_greeting_audio"]("fixture")
         p=patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_DELIVERY_SCAN":"1",
                                 "VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE":"0",
+                                "VERIFYD_VOICEMAIL_GREETING_LEDGER_PRECHECK":"0",
                                 "VERIFYD_UPLOAD_SCANNER_TRANSPORT":"r2_production"})
         p.start();self.addCleanup(p.stop)
 
@@ -226,3 +228,50 @@ class GreetingDelivery(TestCase):
             self.row["updated_at"]="0"
             self.caller()
             self.assertEqual(self.scan.await_count,4)
+
+    def test_ledger_preverification_still_reauthorizes_and_hold_wins(self):
+        with patch.dict(os.environ,{"VERIFYD_VOICEMAIL_GREETING_LEDGER_PRECHECK":"1",
+                                    "VERIFYD_VOICEMAIL_GREETING_VERDICT_CACHE":"1"}):
+            self.client.get_object.return_value["ETag"]="fixture-version"
+            self.ledger.return_value=True
+            self.assertEqual(self.caller().body,b"test")
+            self.assertEqual(self.auth.call_count,2)
+            self.ledger.assert_called_once_with("fixture","synthetic","fixture-version",b"test")
+            self.scan.assert_not_awaited()
+            self.ledger.return_value=False
+            self.assertEqual(self.caller().body,b"test")
+            self.scan.assert_awaited_once()
+            self.ledger.side_effect=HTTPException(422)
+            with self.assertRaises(HTTPException) as err:self.caller()
+            self.assertEqual(err.exception.status_code,422)
+            self.ledger.side_effect=HTTPException(503)
+            with self.assertRaises(HTTPException) as err:self.caller()
+            self.assertEqual(err.exception.status_code,503)
+            self.scan.assert_awaited_once()
+
+class GreetingLedger(TestCase):
+    def test_exact_fresh_digest_only_and_fail_closed(self):
+        from upload_scanner.greeting_ledger import exact_greeting_verdict
+        from upload_scanner.legacy_r2_audit import key_hash
+        bucket="verifyd-trust-voice-private"
+        key="trust-voice/voicemail-greetings/synthetic/greeting.wav"
+        payload=b"synthetic"
+        digest=hashlib.sha256(payload).hexdigest()
+        connect=MagicMock()
+        cursor=connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        def check(row):
+            cursor.fetchone.return_value=row
+            return exact_greeting_verdict(bucket,key,"version",payload,connect=connect)
+        self.assertTrue(check(dict(scan_verdict="no_detection",content_sha256=digest,fresh=True)))
+        self.assertEqual(cursor.execute.call_args.args[1],(bucket,key_hash(key),key_hash("version"),len(payload)))
+        self.assertFalse(check(None))
+        self.assertFalse(check(dict(scan_verdict="no_detection",content_sha256="other",fresh=True)))
+        self.assertFalse(check(dict(scan_verdict="no_detection",content_sha256=digest,fresh=False)))
+        with self.assertRaises(HTTPException) as err:
+            check(dict(scan_verdict="blocked_by_policy",content_sha256="other",fresh=False))
+        self.assertEqual(err.exception.status_code,422)
+        connect.side_effect=RuntimeError("fixture database unavailable")
+        with self.assertRaises(HTTPException) as err:
+            exact_greeting_verdict(bucket,key,"version",payload,connect=connect)
+        self.assertEqual(err.exception.status_code,503)
+        self.assertFalse(exact_greeting_verdict(bucket,"unrelated", "version",payload,connect=connect))
