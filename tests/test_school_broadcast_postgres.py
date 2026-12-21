@@ -182,6 +182,42 @@ class Integration(unittest.TestCase):
             self.assertFalse(m.attention_enabled('a','all_clear'))
             self.assertFalse(m.attention_enabled('a','assembly'))
 
+    def test_synthetic_500_recipient_emergency_drain_and_stop(self):
+        """Disposable loopback PostgreSQL; all providers are mocks. Not a live push latency test."""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        self.authorise()
+        self.rows("""INSERT INTO verifyd_identities
+            SELECT 'load-student-'||n,'active',TRUE,'load-student-'||n FROM generate_series(1,496) n;
+            INSERT INTO verifyd_safety_training_members
+            SELECT 'a','load-student-'||n,'student',NULL FROM generate_series(1,496) n;
+            INSERT INTO verifyd_safety_training_signoffs
+            SELECT 'a','load-student-'||n,'load-student-'||n,'student','synthetic',NULL FROM generate_series(1,496) n;""")
+        with patch.dict(os.environ,{"VERIFYD_SAFETY_PERSISTENT_ALERTS_ENABLED":"true",
+                                    "VERIFYD_SAFETY_PERSISTENT_ALERT_SCHOOL_IDS":"a"}):
+            sent=self.send();alert=sent['alert_id'];self.assertEqual(sent['recipient_count'],500)
+            start=time.monotonic()
+            # Force two simultaneous claims from independent transaction connections.
+            # Freeze repeat windows with the test's normal claim cadence; run initial
+            # wave before allowing another slot, even on a slow CI runner.
+            with patch.object(m,'_deliver',wraps=m._deliver):
+                for _ in range(3):
+                    with ThreadPoolExecutor(max_workers=2) as workers:
+                        list(workers.map(lambda _:m.dispatch_pending(alert,limit=100),range(2)))
+            initial=self.rows("SELECT count(*) FILTER(WHERE provider_accepted_at IS NOT NULL) AS accepted,count(*) FILTER(WHERE attempts=0) AS unsent FROM verifyd_safety_broadcast_recipients WHERE alert_id=%s",(alert,))[0]
+            self.assertEqual(initial['accepted'],500);self.assertEqual(initial['unsent'],0)
+            print("Synthetic 500 recipient first wave (mock providers) elapsed seconds:",round(time.monotonic()-start,3),flush=True)
+            self.rows("UPDATE verifyd_safety_broadcast_recipients SET acknowledged_at=NOW() WHERE alert_id=%s AND recipient_id LIKE 'load-student-%%'",(alert,))
+            self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE alert_id=%s",(alert,))
+            m.notify_identity_push.reset_mock()
+            self.assertEqual(m.dispatch_pending(alert)['jobs'],4)
+            self.assertFalse(any(c.args[0].startswith('load-student-') for c in m.notify_identity_push.call_args_list))
+            m.close('a',alert,m.Confirm(confirmed=True),'p')
+            self.rows("UPDATE verifyd_safety_broadcast_recipients SET next_attempt_at=NOW()-INTERVAL '1 second' WHERE alert_id=%s",(alert,))
+            m.notify_identity_push.reset_mock()
+            self.assertEqual(m.dispatch_pending(alert)['jobs'],0)
+            m.notify_identity_push.assert_not_called()
+
     def test_bulk_1000_recipient_snapshot(self):
         self.authorise()
         with self.db() as conn:
