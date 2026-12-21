@@ -286,6 +286,25 @@ def _load_apns_key(raw: bytes):
     return key
 
 
+def apns_rejection_reason(response):
+    """Never record the raw response, request URL, device token or credentials."""
+    try:
+        value = response.json().get("reason")
+    except (TypeError, AttributeError, ValueError):
+        return "Unknown"
+    allowed = (
+        "BadDeviceToken", "DeviceTokenNotForTopic", "TopicDisallowed",
+        "BadTopic", "BadPriority", "BadExpirationDate", "BadCollapseId",
+        "BadPushType", "MissingDeviceToken", "MissingTopic", "Forbidden",
+        "BadCertificate", "BadCertificateEnvironment", "ExpiredProviderToken",
+        "InvalidProviderToken", "MissingProviderToken", "BadEnvironmentKeyInToken",
+        "UnrelatedKeyIdInToken", "TooManyProviderTokenUpdates", "Unregistered",
+        "PayloadEmpty", "PayloadTooLarge", "TooManyRequests", "Shutdown",
+        "ServiceUnavailable", "InternalServerError", "BadPath", "InvalidPushType",
+    )
+    return value if isinstance(value, str) and value in allowed else "Unknown"
+
+
 def _provider_token() -> str:
     # Reuse JWTs for 45 minutes; APNs rejects overly frequent token updates.
     # A changed key file/key ID/team immediately invalidates the cache.
@@ -298,8 +317,8 @@ def _provider_token() -> str:
         if _jwt_cache and _jwt_cache[0] == version and 0 <= now - _jwt_cache[1] < 2700:
             return _jwt_cache[2]
         key = _load_apns_key(path.read_bytes())
-        header = _b64(json.dumps({"alg": "ES256", "kid": version[2]}).encode())
-        claims = _b64(json.dumps({"iss": version[3], "iat": int(now)}).encode())
+        header = _b64(json.dumps({"alg": "ES256", "kid": version[2]}, separators=(",", ":")).encode())
+        claims = _b64(json.dumps({"iss": version[3], "iat": int(now)}, separators=(",", ":")).encode())
         signing_input = f"{header}.{claims}"
         r, s = decode_dss_signature(key.sign(signing_input.encode(), ec.ECDSA(hashes.SHA256())))
         token = signing_input + "." + _b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
@@ -352,7 +371,7 @@ async def dispatch_invite(identity: dict, call: dict, is_current) -> bool:
                         reason = None
                     if response.status_code == 410 or (response.status_code == 400 and reason == "BadDeviceToken"):
                         await asyncio.to_thread(_disable_invalid_token, device)
-                    log.warning("APNs native call rejected status=%d", response.status_code)
+                    log.warning("APNs native call rejected status=%d reason=%s environment=%s", response.status_code, apns_rejection_reason(response), device["environment"])
                 except httpx.HTTPError:
                     # HTTP exceptions include request URLs containing tokens; do not log them.
                     log.warning("APNs native call request unavailable")

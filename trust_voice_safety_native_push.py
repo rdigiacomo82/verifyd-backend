@@ -276,7 +276,11 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                         log.info("Safety native FCM category=%s status=%d result=%s", category, response.status_code,
                                  "accepted" if response.is_success else _fcm_error_code(response))
                     if not response.is_success:
-                        log.warning("Safety native provider rejection stage=%s status=%s", stage, response.status_code)
+                        if stage == "apns_request":
+                            from trust_voice_native_calls import apns_rejection_reason
+                            log.warning("Safety native provider rejection stage=%s status=%s reason=%s transport=%s", stage, response.status_code, apns_rejection_reason(response), device["transport"])
+                        else:
+                            log.warning("Safety native provider rejection stage=%s status=%s", stage, response.status_code)
                     accepted += int(response.is_success)
                     if invalid:
                         log.info("Safety native provider rejected obsolete registration transport=%s", device["transport"])
