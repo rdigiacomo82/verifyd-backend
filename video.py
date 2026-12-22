@@ -66,7 +66,17 @@ def _platform_hostname(url: str) -> str:
             return ""
         if parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
             return ""
-        return parsed.hostname.encode("idna").decode("ascii").lower().removesuffix(".")
+        if "%" in parsed.hostname or parsed.netloc.endswith(":"):
+            return ""
+        host = parsed.hostname.encode("idna").decode("ascii").lower().removesuffix(".")
+        # IDNA encoding alone does not validate ASCII DNS labels.
+        if len(host) > 253 or any(
+            not label or len(label) > 63 or label[0] == "-" or label[-1] == "-"
+            or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in label)
+            for label in host.split(".")
+        ):
+            return ""
+        return host
     except (ValueError, UnicodeError):
         return ""
 
