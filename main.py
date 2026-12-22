@@ -6108,10 +6108,25 @@ def widget_embed(key: str = ""):
             status_code=401
         )
 
-    company_name = record.get("company_name") or "VeriFYD"
+    import html as html_escape
+    import json as json_escape
+    import re as re_color
+
+    company_name = html_escape.escape(str(record.get("company_name") or "VeriFYD"), quote=True)
     logo_url     = record.get("logo_url") or ""
-    brand_color  = record.get("brand_color") or "#f59e0b"
-    backend_url  = BASE_URL
+    brand_color  = str(record.get("brand_color") or "#f59e0b")
+    # Branding accepts hexadecimal CSS colors, not arbitrary CSS or markup.
+    if not re_color.fullmatch(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]|[0-9a-fA-F]{3}|[0-9a-fA-F]{5})?", brand_color):
+        brand_color = "#f59e0b"
+
+    def script_string(value):
+        # JSON handles quotes/backslashes; escaping HTML-sensitive characters
+        # prevents user-controlled strings from ending the enclosing script.
+        return (json_escape.dumps(str(value))
+                .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+
+    backend_url_js = script_string(BASE_URL)
+    key_js = script_string(key)
 
     # Customer name badge + VeriFYD badge
     if company_name and company_name != "VeriFYD":
@@ -6391,8 +6406,8 @@ def widget_embed(key: str = ""):
 </div>
 
 <script>
-var BACKEND      = '{backend_url}';
-var API_KEY      = '{key}';
+var BACKEND      = {backend_url_js};
+var API_KEY      = {key_js};
 var WIDGET_EMAIL = 'widget_' + API_KEY.slice(-12) + '@verifyd-enterprise.com';
 var selectedFile = null;
 var currentTab   = 'upload';
