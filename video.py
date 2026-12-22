@@ -66,6 +66,9 @@ def _platform_hostname(url: str) -> str:
             return ""
         if parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
             return ""
+        # Provider routing accepts DNS names only, not bracketed IP literals or IPvFuture.
+        if "[" in parsed.netloc or "]" in parsed.netloc:
+            return ""
         if "%" in parsed.hostname or parsed.netloc.endswith(":"):
             return ""
         host = parsed.hostname.encode("idna").decode("ascii").lower().removesuffix(".")
