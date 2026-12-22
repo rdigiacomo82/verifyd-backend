@@ -66,7 +66,7 @@ def _platform_hostname(url: str) -> str:
             return ""
         if parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
             return ""
-        return parsed.hostname.rstrip(".").encode("idna").decode("ascii").lower()
+        return parsed.hostname.encode("idna").decode("ascii").lower().removesuffix(".")
     except (ValueError, UnicodeError):
         return ""
 
