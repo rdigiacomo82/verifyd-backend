@@ -1,0 +1,19 @@
+"""Immutable-by-version, public browser code. No session or media processing."""
+from pathlib import Path
+from fastapi import APIRouter, Response
+
+router = APIRouter(prefix="/trust-voice/access/assets", include_in_schema=False)
+_ASSET = Path(__file__).parent / "verifyd_access_web" / "access.js"
+
+@router.get("/v1/access.js")
+def browser_access():
+    return Response(content=_ASSET.read_bytes(), media_type="text/javascript", headers={
+        "Cache-Control": "public, max-age=300, must-revalidate",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.get("/v1/notices.txt")
+def browser_notices():
+    return Response(content=_ASSET.with_name("notices.txt").read_bytes(), media_type="text/plain",
+                    headers={"Cache-Control": "public, max-age=300"})
