@@ -4,7 +4,6 @@ import os
 import unicodedata
 import uuid
 from pathlib import Path
-from cryptography.fernet import Fernet
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse
 
@@ -18,7 +17,9 @@ def coin_status(points, unique, games):
 
 def cipher():
     try:
-        return Fernet(os.environ["NOVA_MAIL_KEY"].encode("ascii"))
+        key = os.environ["NOVA_MAIL_KEY"]
+        from cryptography.fernet import Fernet
+        return Fernet(key.encode("ascii"))
     except (KeyError, ValueError, TypeError):
         return None
 
