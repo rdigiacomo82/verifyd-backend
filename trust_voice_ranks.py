@@ -10,6 +10,7 @@ raw activity result, or client-supplied completion as proof.
 """
 from __future__ import annotations
 
+import nova_rewards
 import os
 import threading
 import uuid
@@ -28,7 +29,7 @@ _schema_ready = False
 # Printed card numbering follows the user-provided 01/05 ... 05/05 artwork.
 TIERS = [
     {"level": 0, "name": "Newcomer", "color": "#94A3B8", "card": None, "min_points": 0, "min_unique": 0, "min_games": 0},
-    {"level": 1, "name": "Nova", "color": "#38BDF8", "card": "NOVA", "min_points": 150, "min_unique": 3, "min_games": 2},
+    {"level": 1, "name": "Nova", "color": "#38BDF8", "card": "NOVA", "min_points": 300, "min_unique": 6, "min_games": 4},
     {"level": 2, "name": "Pixel", "color": "#FB923C", "card": "PIXEL", "min_points": 500, "min_unique": 8, "min_games": 5},
     {"level": 3, "name": "Echo", "color": "#C084FC", "card": "ECHO", "min_points": 1100, "min_unique": 16, "min_games": 10},
     {"level": 4, "name": "Spark", "color": "#A3E635", "card": "SPARK", "min_points": 2500, "min_unique": 30, "min_games": 18},
@@ -125,6 +126,7 @@ def _schema():
                     UNIQUE(identity_id, level)
                 )
             """)
+            nova_rewards.migrate(cur)
         _schema_ready = True
 
 
@@ -144,15 +146,17 @@ def _snapshot(identity_id: str, owner: bool = False):
                        FROM verifyd_circle_rank_profiles WHERE identity_id=%s""", (identity_id,))
         profile = cur.fetchone() or {}
         cur.execute("""SELECT COALESCE(SUM(points),0) AS points,
-                           COUNT(*) AS unique_count,
+                           EXISTS(SELECT 1 FROM verifyd_nova_legacy WHERE identity_id=%s) AS legacy_nova, COUNT(*) AS unique_count,
                            COUNT(*) FILTER (WHERE kind='game') AS game_count
-                       FROM verifyd_circle_rank_awards WHERE identity_id=%s""", (identity_id,))
+                       FROM verifyd_circle_rank_awards WHERE identity_id=%s""", (identity_id,identity_id))
         totals = cur.fetchone() or {}
         cur.execute("""SELECT challenge_id, points, created_at FROM verifyd_circle_rank_awards
                        WHERE identity_id=%s ORDER BY created_at DESC LIMIT 100""", (identity_id,))
         awards = [dict(row) for row in cur.fetchall()] if owner else []
         if owner:
-            cur.execute("""SELECT level, status, created_at FROM verifyd_circle_rank_card_requests
+            cur.execute("""SELECT level, status, created_at,
+                           EXISTS(SELECT 1 FROM verifyd_nova_mail m WHERE m.request_id=r.request_id)
+                           AS mailing_address_submitted FROM verifyd_circle_rank_card_requests r
                            WHERE identity_id=%s ORDER BY level""", (identity_id,))
             requests = [dict(row) for row in cur.fetchall()]
         else:
@@ -161,6 +165,8 @@ def _snapshot(identity_id: str, owner: bool = False):
     unique = int(totals.get("unique_count") or 0)
     games = int(totals.get("game_count") or 0)
     tier = tier_for(points, unique, games)
+    if not tier["level"] and totals.get("legacy_nova"):
+        tier = TIERS[1]
     show = bool(profile.get("show_public_number", False))
     selected = profile.get("selected_avatar") or "default"
     if selected not in AVATAR_UNLOCKS[tier["level"]]:
@@ -182,6 +188,8 @@ def _snapshot(identity_id: str, owner: bool = False):
             "unlocked_avatars": AVATAR_UNLOCKS[tier["level"]],
             "awards": awards,
             "card_requests": requests,
+            "nova_coin": nova_rewards.coin_status(points, unique, games),
+            "nova_mailing_enabled": nova_rewards.cipher() is not None,
             "eligible_cards": [t["card"] for t in TIERS[1:tier["level"] + 1]],
         })
     return data
@@ -288,3 +296,6 @@ def award_verified_challenge(identity_id: str, challenge_id: str, evidence_ref: 
     return {"awarded": awarded, "challenge_id": challenge_id,
             "points_added": definition["points"] if awarded else 0,
             "rank": _snapshot(identity_id, owner=True)}
+
+
+nova_rewards.install(router, _owner, _snapshot, get_db)
