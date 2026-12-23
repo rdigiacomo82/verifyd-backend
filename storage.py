@@ -567,6 +567,9 @@ def get_lens_installer_download_url(expires: int = LENS_INSTALLER_URL_TTL) -> st
 
     expires = max(60, min(expires, 900))
 
+    from upload_scanner.legacy_delivery_guard import check_lens_installer_delivery
+    check_lens_installer_delivery(LENS_BUCKET, LENS_INSTALLER_KEY)
+
     client = _get_client()
     return client.generate_presigned_url(
         "get_object",
