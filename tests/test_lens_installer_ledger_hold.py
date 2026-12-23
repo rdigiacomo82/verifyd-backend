@@ -65,5 +65,58 @@ class LensInstallerHold(unittest.TestCase):
 
 guard_check = guard.check_lens_installer_delivery
 
+
+class LensDownloadRoute(unittest.IsolatedAsyncioTestCase):
+    """Exercise the actual route body without importing the production app."""
+    def setUp(self):
+        import ast
+        from pathlib import Path
+        from fastapi import Request
+        from fastapi.responses import JSONResponse
+        source = Path(__file__).resolve().parents[1] / "main.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        route, = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)
+                  and node.name == "lens_download"]
+        route.decorator_list = []
+        self.entitlement = MagicMock(return_value={"buyer_email": "synthetic@example.invalid"})
+        namespace = {"Request": Request, "JSONResponse": JSONResponse,
+                     "HTTPException": HTTPException, "log": MagicMock(),
+                     "get_lens_entitlement": self.entitlement}
+        exec(compile(ast.Module(body=[route], type_ignores=[]), str(source), "exec"), namespace)
+        self.route = namespace["lens_download"]
+
+    async def invoke(self, token="synthetic-entitlement", failure=None):
+        from unittest.mock import AsyncMock
+        request = MagicMock()
+        request.json = AsyncMock(return_value={"entitlement_token": token})
+        self.signer = MagicMock(return_value="synthetic-link", side_effect=failure)
+        with patch.object(storage, "get_lens_installer_info",
+                          return_value={"available": True, "version": "synthetic"}), \
+             patch.object(storage, "get_lens_installer_download_url", self.signer):
+            return await self.route(request)
+
+    async def test_policy_and_unavailable_status_propagate(self):
+        for status in (422, 503):
+            with self.subTest(status=status):
+                with self.assertRaises(HTTPException) as exc:
+                    await self.invoke(failure=HTTPException(status, "Synthetic policy decision"))
+                self.assertEqual(exc.exception.status_code, status)
+
+    async def test_invalid_entitlement_never_signs(self):
+        self.entitlement.return_value = None
+        response = await self.invoke()
+        self.assertEqual(response.status_code, 404)
+        self.signer.assert_not_called()
+
+    async def test_authorized_control_returns_existing_contract(self):
+        import json
+        response = await self.invoke()
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.body)
+        self.assertEqual(body["download_url"], "synthetic-link")
+        self.assertEqual(body["expires_in"], 600)
+        self.signer.assert_called_once_with(expires=600)
+
+
 if __name__ == "__main__":
     unittest.main()
