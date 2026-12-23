@@ -22,9 +22,9 @@ def main():
         parser.error('private interactive terminal required')
     with get_db() as conn:
         cur = conn.cursor()
-        query = """SELECT r.request_id, r.status, m.consented_at
+        query = """SELECT r.request_id, r.level, r.status, m.consented_at
                    FROM verifyd_nova_mail m JOIN verifyd_circle_rank_card_requests r
-                   USING(request_id) WHERE r.level=1"""
+                   USING(request_id) WHERE r.level BETWEEN 1 AND 5"""
         if args.action == 'list':
             cur.execute(query+' ORDER BY m.consented_at')
             for row in cur.fetchall():

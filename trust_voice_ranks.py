@@ -27,14 +27,7 @@ _schema_lock = threading.Lock()
 _schema_ready = False
 
 # Printed card numbering follows the user-provided 01/05 ... 05/05 artwork.
-TIERS = [
-    {"level": 0, "name": "Newcomer", "color": "#94A3B8", "card": None, "min_points": 0, "min_unique": 0, "min_games": 0},
-    {"level": 1, "name": "Nova", "color": "#38BDF8", "card": "NOVA", "min_points": 300, "min_unique": 6, "min_games": 4},
-    {"level": 2, "name": "Pixel", "color": "#FB923C", "card": "PIXEL", "min_points": 500, "min_unique": 8, "min_games": 5},
-    {"level": 3, "name": "Echo", "color": "#C084FC", "card": "ECHO", "min_points": 1100, "min_unique": 16, "min_games": 10},
-    {"level": 4, "name": "Spark", "color": "#A3E635", "card": "SPARK", "min_points": 2500, "min_unique": 30, "min_games": 18},
-    {"level": 5, "name": "Luna", "color": "#F0ABFC", "card": "LUNA", "min_points": 4500, "min_unique": 50, "min_games": 30},
-]
+TIERS = nova_rewards.RULES
 
 # Controlled, server-only challenge IDs. No public client-award endpoint.
 # Every additional challenge must be explicitly reviewed before release.
@@ -59,7 +52,7 @@ for _game, _label in (
 
 AVATAR_UNLOCKS = {
     level: ["default", *["nova", "pixel", "echo", "spark", "luna"][:level]]
-    for level in range(6)
+    for level in range(len(TIERS))
 }
 
 
@@ -133,7 +126,7 @@ def _schema():
 def tier_for(points, unique, games):
     winner = TIERS[0]
     for tier in TIERS[1:]:
-        if points >= tier["min_points"] and unique >= tier["min_unique"] and games >= tier["min_games"]:
+        if points >= tier["min_points"]:
             winner = tier
     return winner
 
@@ -184,13 +177,14 @@ def _snapshot(identity_id: str, owner: bool = False):
             "points": points,
             "unique_achievements": unique,
             "unique_games": games,
-            "next_tier": TIERS[tier["level"] + 1] if tier["level"] < 5 else None,
+            "reward_rules": TIERS,
+            "next_tier": TIERS[tier["level"] + 1] if tier["level"] + 1 < len(TIERS) else None,
             "unlocked_avatars": AVATAR_UNLOCKS[tier["level"]],
             "awards": awards,
             "card_requests": requests,
             "nova_coin": nova_rewards.coin_status(points, unique, games),
             "nova_mailing_enabled": nova_rewards.cipher() is not None,
-            "eligible_cards": [t["card"] for t in TIERS[1:tier["level"] + 1]],
+            "eligible_cards": [t["card"] for t in TIERS[1:tier["level"] + 1] if t["card"]],
         })
     return data
 
@@ -204,7 +198,7 @@ class RankSettings(BaseModel):
 def catalog():
     _require_enabled()
     return {
-        "version": "0.1.0", "tiers": TIERS,
+        "version": "0.2.0", "tiers": TIERS,
         "challenges": [{**c, "id": key, "status": "server_verified" if key.startswith("arcade-") else "verification_integration_pending"}
                        for key, c in CHALLENGES.items()],
         "warning": "Achievements are not a substitute for VeriFYD identity verification.",
@@ -253,7 +247,7 @@ def public_rank(identity_id: str):
 @router.post("/me/cards/{level}/request", status_code=202)
 def request_card(level: int, authorization: Optional[str] = Header(default=None)):
     identity = _owner(authorization)
-    if level < 1 or level > 5:
+    if level not in nova_rewards.CARDS:
         raise HTTPException(400, detail={"error": "invalid_level"})
     snapshot = _snapshot(identity["id"], owner=True)
     if snapshot["tier"]["level"] < level:

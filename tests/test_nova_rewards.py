@@ -58,9 +58,9 @@ class Rewards(unittest.TestCase):
         self.assertEqual(self.client.post(self.path,json=self.addr).status_code,503)
 
     def test_coin(self):
-        for values in [(4999,60,33),(5000,59,33),(5000,60,32)]:
+        for values in [(4999,60,33),(0,0,0)]:
             self.assertFalse(nova.coin_status(*values)['earned'])
-        self.assertTrue(nova.coin_status(5000,60,33)['earned'])
+        self.assertTrue(nova.coin_status(5000,0,0)['earned'])
         for side in ['front','back']:
             self.assertEqual(self.client.get('/coin/'+side+'.webp').headers['content-type'],'image/webp')
 
@@ -90,3 +90,40 @@ class Rewards(unittest.TestCase):
             self.assertIn('next_attempt=CASE',self.cur.execute.call_args.args[0])
             nova_alerts.process_one(self.db)
             self.assertEqual(self.cur.execute.call_args.args[1],('accepted','r'))
+
+    def test_all_physical_cards(self):
+        for level,card in enumerate(['NOVA','PIXEL','ECHO','SPARK','LUNA'],1):
+            self.cards=[card]
+            self.cur.fetchone.side_effect=[dict(request_id='r',status='requested'),dict(request_id='r')]
+            res=self.client.post(f'/me/cards/{level}/mailing',json=self.addr)
+            self.assertEqual(res.status_code,202)
+            self.assertEqual(self.cur.execute.call_args_list[-3].args[1],('owner',level))
+            token=self.cur.execute.call_args_list[-2].args[1][1]
+            self.assertEqual(json.loads(nova.cipher().decrypt(token.encode()))['card'],card)
+        for level in [0,1,6,999]:
+            self.assertEqual(self.client.post(f'/me/cards/{level}/mailing',json=self.addr).status_code,403)
+
+    def test_points_ladder(self):
+        import importlib.util
+        from pathlib import Path
+        spec=importlib.util.spec_from_file_location('rank_fixture',Path(nova.__file__).with_name('trust_voice_ranks.py'))
+        rank=importlib.util.module_from_spec(spec)
+        with patch.dict('sys.modules',database=MagicMock(),trust_voice_messages=MagicMock()):
+            spec.loader.exec_module(rank)
+        rank._schema=lambda: None
+        rank.get_db=self.db
+        for i,(threshold,name) in enumerate(zip([0,100,250,500,1000,2500,5000],
+                ['Bronze','Silver','Gold','Platinum','Diamond','Elite','Nova Master'])):
+            if threshold:
+                self.assertEqual(rank.tier_for(threshold-1,999,999)['level'],i-1)
+            self.assertEqual(rank.tier_for(threshold,0,0)['name'],name)
+            self.cur.fetchone.side_effect=[{},dict(points=threshold,unique_count=0,game_count=0)]
+            result=rank._snapshot('owner',True)
+            self.assertEqual(result['eligible_cards'],list(nova.CARDS.values())[:i])
+            self.assertEqual(result['next_tier'],nova.RULES[i+1] if i<6 else None)
+            self.assertEqual(result['nova_coin']['earned'],i==6)
+        self.cur.fetchone.side_effect=[{},dict(points=155,unique_count=6,game_count=1)]
+        result=rank._snapshot('owner',True)
+        self.assertEqual(result['tier']['name'],'Silver')
+        self.assertEqual(result['eligible_cards'],['NOVA'])
+        self.assertEqual(result['next_tier']['min_points']-result['points'],95)
