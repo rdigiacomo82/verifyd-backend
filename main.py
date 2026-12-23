@@ -48,6 +48,8 @@ from database import (init_db, insert_certificate, increment_downloads,
 from video import clip_first_6_seconds, stamp_video, download_video_ytdlp
 from trust_voice_identity import router as trust_voice_identity_router
 from trust_voice_signaling import router as trust_voice_signaling_router
+from trust_voice_access import router as trust_voice_access_router
+from trust_voice_access_web import router as trust_voice_access_web_router
 from trust_voice_reviewer_login import router as trust_voice_reviewer_login_router
 from trust_voice_slp_demo_login import router as trust_voice_slp_demo_login_router
 from trust_voice_profile_media import router as trust_voice_profile_media_router
@@ -467,6 +469,8 @@ app.include_router(trust_voice_identity_router)
 
 # VERIFYD_TRUST_VOICE_SIGNALING_V1
 app.include_router(trust_voice_signaling_router)
+app.include_router(trust_voice_access_router)
+app.include_router(trust_voice_access_web_router)
 from trust_voice_safety_apple_review import router as safety_apple_review_router, ReviewScopeMiddleware
 from trust_voice_therapy_apple_review import router as therapy_apple_review_router
 from universal_app_review import router as universal_app_review_router

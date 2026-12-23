@@ -1,4 +1,4 @@
-"""Handle-only reservations. A reservation owns a name, never a Voice login."""
+"""A name reservation grants no sign-in until explicit, verified activation."""
 import hashlib
 import os
 import uuid
@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from database import get_db, is_valid_email
 from emailer import send_otp_email
@@ -69,6 +69,10 @@ def _ensure_challenges():
 @router.post("/code")
 def request_code(data: Intent):
     email, owner, _, lower = _intent(data)
+    return _send_challenge(email, owner, data.action, lower)
+
+
+def _send_challenge(email, owner, action, lower):
     _ensure_challenges()
     code = generate_otp()
     with get_db() as conn:
@@ -78,10 +82,14 @@ def request_code(data: Intent):
             ON CONFLICT (owner_key) DO UPDATE SET action=EXCLUDED.action,
             handle_lower=EXCLUDED.handle_lower, digest=EXCLUDED.digest, sent_at=NOW(), attempts=0
             WHERE verifyd_handle_challenges.sent_at < NOW() - interval '1 minute'
-            RETURNING owner_key""", (owner, data.action, lower, encode_otp(code)))
+            RETURNING owner_key""", (owner, action, lower, encode_otp(code)))
         if not cur.fetchone():
+            if action == "activate":
+                raise HTTPException(429, detail={"error": "code_recently_sent"})
             raise HTTPException(429, "Wait a minute before requesting another code.")
     if not send_otp_email(email, code):
+        if action == "activate":
+            raise HTTPException(503, detail={"error": "email_send_failed"})
         raise HTTPException(503, "Email delivery failed. Try again in a minute.")
     return {"sent": True}
 
@@ -132,3 +140,115 @@ def _apply(cur, action, email, owner, handle, lower):
     if not row:
         return {"message": "Reservation conflicted with another claim. Retrieve yours or try another name."}
     return {"message": "Registered @" + row["handle"] + ".", "certificate": issue(cur, row["id"])}
+
+
+# Separate from Intent: a registration/retrieval/deletion code must never
+# authorize activation, and active accounts still sign in through Trust Voice.
+class ActivationRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    handle: str = Field(min_length=3, max_length=25)
+    adult_attestation: StrictBool
+    confirm_activation: StrictBool
+
+
+class ActivationProof(ActivationRequest):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+def _activation_intent(data: ActivationRequest):
+    # The parent router includes this module at import time.
+    from trust_voice_handle_app import _RESERVED_REVIEW_EMAILS
+
+    _require_enabled()
+    if os.getenv("VERIFYD_RESERVED_HANDLE_ACTIVATION_ENABLED", "1").strip().lower() not in {"1", "true", "yes", "on"}:
+        raise HTTPException(404, detail={"error": "activation_unavailable"})
+    if not data.adult_attestation or not data.confirm_activation:
+        raise HTTPException(422, detail={"error": "activation_confirmation_required"})
+    email = data.email.strip().lower()
+    if not is_valid_email(email):
+        raise HTTPException(400, detail={"error": "invalid_email"})
+    if email in _RESERVED_REVIEW_EMAILS:
+        raise HTTPException(403, detail={"error": "personal_verified_account_required"})
+    _, lower = _validate_handle(data.handle)
+    return email, "handle-only:" + hashlib.sha256(email.encode()).hexdigest(), lower
+
+
+@router.post("/activate/code")
+def request_activation_code(data: ActivationRequest, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    email, owner, lower = _activation_intent(data)
+    # Never disclose whether an email owns this reservation before proof.
+    return _send_challenge(email, owner, "activate", lower)
+
+
+def _activate_reservation(cur, email, owner, lower):
+    from trust_voice_handle_app import _check_personal_namespace
+
+    # The unique email index also guards against a concurrent normal signup.
+    cur.execute("SELECT 1 FROM verifyd_identities WHERE email_lower=%s", (email,))
+    if cur.fetchone():
+        raise HTTPException(409, detail={"error": "email_already_has_identity"})
+    cur.execute("""SELECT id,handle FROM verifyd_identities
+        WHERE email_lower=%s AND handle_lower=%s AND status='handle_only'
+          AND NOT email_verified AND NOT identity_verified
+          AND NOT organization_verified AND NOT can_receive_calls FOR UPDATE""",
+        (owner, lower))
+    record = cur.fetchone()
+    if not record or not record["id"].startswith("handle_") or record["handle"].lower() != lower:
+        raise HTTPException(409, detail={"error": "reservation_not_found"})
+    identity_id = record["id"]
+    _check_personal_namespace(cur, identity_id, lower)
+    if _handle_history_reserved(cur, lower):
+        raise HTTPException(409, detail={"error": "reserved_handle_unavailable"})
+
+    # Keep the original ID, certificate, username casing and creation date.
+    # The certificate service is optional, but an existing record must agree.
+    cur.execute("SELECT to_regclass('public.verifyd_handle_certificates') AS present")
+    if cur.fetchone()["present"]:
+        cur.execute("""SELECT 1 FROM verifyd_handle_certificates
+            WHERE (identity_id=%s AND handle_lower<>%s)
+               OR (identity_id<>%s AND handle_lower=%s) LIMIT 1""",
+            (identity_id, lower, identity_id, lower))
+        if cur.fetchone():
+            raise HTTPException(409, detail={"error": "certificate_handle_changed"})
+
+    cur.execute("""UPDATE verifyd_identities
+        SET email_lower=%s, email_verified=TRUE, verification_level='email_verified',
+            status='active', updated_at=%s
+        WHERE id=%s AND email_lower=%s AND handle_lower=%s AND status='handle_only'
+        RETURNING handle""", (email, _now_iso(), identity_id, owner, lower))
+    active = cur.fetchone()
+    if not active:
+        raise HTTPException(409, detail={"error": "reservation_not_found"})
+    return {"activated": True, "handle": "@" + active["handle"], "sign_in_required": True}
+
+
+@router.post("/activate/verify")
+def verify_activation(data: ActivationProof, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    email, owner, lower = _activation_intent(data)
+    _ensure_challenges()
+    error = HTTPException(400, detail={"error": "invalid_verification_code"})
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("""UPDATE verifyd_handle_challenges SET attempts=attempts+1
+            WHERE owner_key=%s AND action='activate' AND handle_lower=%s
+              AND attempts<5 AND sent_at > NOW()-interval '10 minutes'
+            RETURNING digest""", (owner, lower))
+        row = cur.fetchone()
+        if row and matches_otp(row["digest"], data.code):
+            cur.execute("DELETE FROM verifyd_handle_challenges WHERE owner_key=%s", (owner,))
+            # A rejected activation consumes this code without modifying the
+            # reservation. Roll back the whole transaction on unexpected errors.
+            cur.execute("SAVEPOINT handle_activation")
+            try:
+                return _activate_reservation(cur, email, owner, lower)
+            except HTTPException as rejected:
+                error = rejected
+            except Exception as exc:
+                if getattr(exc, "pgcode", None) != "23505":
+                    raise
+                error = HTTPException(409, detail={"error": "email_already_has_identity"})
+            cur.execute("ROLLBACK TO SAVEPOINT handle_activation")
+    # Raising after commit keeps the attempt limit and single-use semantics.
+    raise error
