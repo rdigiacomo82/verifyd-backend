@@ -1,5 +1,6 @@
 """Owner-only Nova fulfillment. Never return mailing information via HTTP."""
 import json
+import nova_alerts
 import os
 import unicodedata
 import uuid
@@ -34,6 +35,7 @@ def migrate(cur):
         )
     """)
     cur.execute("""
+
         CREATE TABLE IF NOT EXISTS verifyd_nova_legacy (
             identity_id TEXT PRIMARY KEY REFERENCES verifyd_identities(id) ON DELETE CASCADE
         )
@@ -41,6 +43,7 @@ def migrate(cur):
     cur.execute("""
         CREATE TABLE IF NOT EXISTS verifyd_nova_migrations (version INTEGER PRIMARY KEY)
     """)
+    nova_alerts.migrate(cur)
     cur.execute("INSERT INTO verifyd_nova_migrations VALUES (1) ON CONFLICT DO NOTHING RETURNING version")
     if cur.fetchone():
         cur.execute("""
@@ -85,6 +88,7 @@ def save(cur, identity_id, data, box):
                 (rid,box.encrypt(payload).decode()))
     if not cur.fetchone():
         raise HTTPException(409, detail='already_submitted')
+    cur.execute("INSERT INTO verifyd_nova_alerts(request_id) VALUES (%s)", (rid,))
     return dict(status=row['status'],mailing_address_submitted=True)
 
 
@@ -94,7 +98,7 @@ def install(router, owner, snapshot, db):
         if side not in ('front','back'):
             raise HTTPException(404)
         return FileResponse(Path(__file__).parent / 'nova_assets' / (side+'.webp'),
-                            media_type='image/webp',headers={'Cache-Control':'public,max-age=86400'})
+                            media_type='image/webp',headers={'Cache-Control':'public,max-age=3600'})
 
     from fastapi import Header
     from starlette.concurrency import run_in_threadpool

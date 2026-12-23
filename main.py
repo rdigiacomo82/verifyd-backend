@@ -444,9 +444,12 @@ async def lifespan(app: FastAPI):
             _legacy_sweep = _subprocess.Popen([_sys.executable, "-m", "upload_scanner.legacy_r2_sweep"], stdin=_subprocess.DEVNULL)
         except Exception as exc:
             log.warning("Legacy archive maintenance unavailable (%s)", type(exc).__name__)
+    from nova_alerts import start_worker as start_nova_alerts
+    _nova_stop = start_nova_alerts()
     try:
         yield
     finally:
+        _nova_stop.set()
         _test_media_stop.set()
         _broadcast_stop.set()
         if _legacy_sweep is not None and _legacy_sweep.poll() is None:

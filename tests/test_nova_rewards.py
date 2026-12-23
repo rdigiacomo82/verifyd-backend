@@ -46,7 +46,7 @@ class Rewards(unittest.TestCase):
         self.assertEqual(res.status_code,202)
         self.assertNotIn('Example Lane',res.text)
         self.assertNotIn('Example Lane',str(self.cur.execute.call_args_list))
-        sealed=self.cur.execute.call_args.args[1][1]
+        sealed=self.cur.execute.call_args_list[-2].args[1][1]
         self.assertEqual(json.loads(nova.cipher().decrypt(sealed.encode()))['line1'],'Example Lane')
 
     def test_duplicate(self):
@@ -63,3 +63,30 @@ class Rewards(unittest.TestCase):
         self.assertTrue(nova.coin_status(5000,60,33)['earned'])
         for side in ['front','back']:
             self.assertEqual(self.client.get('/coin/'+side+'.webp').headers['content-type'],'image/webp')
+
+    def test_alert(self):
+        import nova_alerts
+        with patch.dict(os.environ,RESEND_API_KEY='test'),patch('httpx.post') as post:
+            post.return_value.status_code=200
+            post.return_value.json.return_value={'id':'receipt'}
+            self.assertEqual(nova_alerts.notify('abc',dict(self.addr,request_id='abc')),'receipt')
+            opts=post.call_args.kwargs
+            self.assertEqual(opts['json']['to'],['support@vfvid.com'])
+            self.assertIn('Example Lane',opts['json']['text'])
+            self.assertNotIn('Example Lane',opts['json']['subject'])
+            self.assertEqual(opts['headers']['Idempotency-Key'],'nova-card/abc')
+            post.return_value.status_code=503
+            with self.assertRaises(RuntimeError):
+                nova_alerts.notify('abc',dict(self.addr,request_id='abc'))
+
+    def test_queue(self):
+        import nova_alerts
+        self.client.post(self.path,json=self.addr)
+        self.assertIn('INSERT INTO verifyd_nova_alerts',self.cur.execute.call_args.args[0])
+        token=self.cur.execute.call_args_list[-2].args[1][1]
+        self.cur.fetchone.side_effect=[dict(request_id='r',sealed=token,attempts=0,expired=False)]*2
+        with patch.object(nova_alerts,'notify',side_effect=[TimeoutError(),'accepted']):
+            nova_alerts.process_one(self.db)
+            self.assertIn('next_attempt=CASE',self.cur.execute.call_args.args[0])
+            nova_alerts.process_one(self.db)
+            self.assertEqual(self.cur.execute.call_args.args[1],('accepted','r'))
