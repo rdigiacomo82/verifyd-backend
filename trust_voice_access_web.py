@@ -17,3 +17,19 @@ def browser_access():
 def browser_notices():
     return Response(content=_ASSET.with_name("notices.txt").read_bytes(), media_type="text/plain",
                     headers={"Cache-Control": "public, max-age=300"})
+
+
+def _javascript(name):
+    return Response(content=_ASSET.with_name(name).read_bytes(), media_type="text/javascript",
+                    headers={"Cache-Control": "public, max-age=300, must-revalidate",
+                             "X-Content-Type-Options": "nosniff"})
+
+
+@router.get("/v1/vera.js")
+def browser_vera():
+    return _javascript("vera.js")
+
+
+@router.get("/v1/voice.js")
+def browser_voice():
+    return _javascript("voice.js")
