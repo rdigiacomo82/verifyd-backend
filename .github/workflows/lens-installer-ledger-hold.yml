@@ -22,3 +22,85 @@ jobs:
       - run: python -m pip install fastapi boto3
       - run: python -m py_compile storage.py upload_scanner/legacy_delivery_guard.py tests/test_lens_installer_ledger_hold.py
       - run: python -m unittest discover -s tests -p test_lens_installer_ledger_hold.py -v
+
+  postgres-integration:
+    # Disposable local database: no production credentials or external storage.
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: synthetic
+          POSTGRES_PASSWORD: disposable-test-only
+          POSTGRES_DB: lens_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U synthetic -d lens_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install fastapi boto3 psycopg2-binary
+      - name: Verify real ledger schema and historical policy holds
+        run: |
+          env -i PATH="$PATH" HOME=/tmp VERIFYD_LEGACY_LENS_DELIVERY_GUARD=1 python - <<'PY'
+          from contextlib import contextmanager
+          import hashlib
+          import psycopg2
+          from fastapi import HTTPException
+          from upload_scanner.legacy_r2_audit import Ledger
+          from upload_scanner.legacy_delivery_guard import check_lens_installer_delivery
+
+          @contextmanager
+          def connect():
+              db = psycopg2.connect(host="127.0.0.1", port=5432,
+                                    dbname="lens_ci", user="synthetic",
+                                    password="disposable-test-only", connect_timeout=3)
+              try:
+                  with db:
+                      yield db
+              finally:
+                  db.close()
+
+          ledger = Ledger(connect)
+          ledger.initialize()
+          bucket = "verifyd-videos"
+          key = "lens/releases/current/VeriFYD_Lens_Setup.exe"
+          digest = hashlib.sha256(b"synthetic fixture").hexdigest()
+
+          def expect_status(status, connector=connect):
+              try:
+                  check_lens_installer_delivery(bucket, key, connect=connector)
+              except HTTPException as exc:
+                  assert exc.status_code == status, exc.status_code
+              else:
+                  raise AssertionError("Expected policy denial")
+
+          # Unknown is not certified clean; existing behavior remains unchanged.
+          check_lens_installer_delivery(bucket, key, connect=connect)
+          ledger.save(bucket, "lens/synthetic-other.exe", "other", 17, digest, "blocked_by_policy")
+          check_lens_installer_delivery(bucket, key, connect=connect)
+          ledger.save(bucket, key, "first", 17, digest, "no_detection")
+          check_lens_installer_delivery(bucket, key, connect=connect)
+          ledger.save(bucket, key, "first", 17, digest, "blocked_by_policy")
+          expect_status(422)
+          ledger.save(bucket, key, "first", 17, digest, "no_detection")
+          ledger.save(bucket, key, "replacement", 18, digest, "no_detection")
+          expect_status(422)
+          with connect() as db:
+              with db.cursor() as cur:
+                  cur.execute("SELECT scan_verdict, count(*) FROM verifyd_legacy_r2_scan_audit_v1 GROUP BY scan_verdict")
+                  assert dict(cur.fetchall()) == {"blocked_by_policy": 2, "no_detection": 1}
+          def unavailable():
+              raise RuntimeError("synthetic database failure")
+          expect_status(503, unavailable)
+          print("PASS: real PostgreSQL ledger schema, key isolation, historical hold, immutable blocked verdict, fail closed")
+          PY
