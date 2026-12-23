@@ -11,6 +11,7 @@ raw activity result, or client-supplied completion as proof.
 from __future__ import annotations
 
 import nova_rewards
+import nova_coins
 import os
 import threading
 import uuid
@@ -111,7 +112,7 @@ def _schema():
                 CREATE TABLE IF NOT EXISTS verifyd_circle_rank_card_requests (
                     request_id TEXT PRIMARY KEY,
                     identity_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
-                    level INTEGER NOT NULL CHECK(level BETWEEN 1 AND 5),
+                    level INTEGER NOT NULL CHECK(level BETWEEN 1 AND 6),
                     status TEXT NOT NULL DEFAULT 'requested'
                         CHECK(status IN ('requested', 'review', 'approved', 'mailed', 'cancelled')),
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -152,6 +153,7 @@ def _snapshot(identity_id: str, owner: bool = False):
                            AS mailing_address_submitted FROM verifyd_circle_rank_card_requests r
                            WHERE identity_id=%s ORDER BY level""", (identity_id,))
             requests = [dict(row) for row in cur.fetchall()]
+            owned_coins = nova_coins.owned(cur,identity_id)
         else:
             requests = []
     points = int(totals.get("points") or 0)
@@ -182,6 +184,7 @@ def _snapshot(identity_id: str, owner: bool = False):
             "unlocked_avatars": AVATAR_UNLOCKS[tier["level"]],
             "awards": awards,
             "card_requests": requests,
+            "owned_coins": owned_coins,
             "nova_coin": nova_rewards.coin_status(points, unique, games),
             "nova_mailing_enabled": nova_rewards.cipher() is not None,
             "eligible_cards": [t["card"] for t in TIERS[1:tier["level"] + 1] if t["card"]],
