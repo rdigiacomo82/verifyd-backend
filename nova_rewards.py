@@ -1,6 +1,7 @@
 """Owner-only Nova fulfillment. Never return mailing information via HTTP."""
 import json
 import nova_alerts
+import nova_coins
 import os
 import unicodedata
 import uuid
@@ -8,7 +9,7 @@ from pathlib import Path
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse
 
-# Canonical server ladder. The coin is a milestone, never a sixth mailing level.
+# Canonical server ladder. The coin is a milestone, a separate physical reward at mailing level 6.
 RULES = [
     dict(level=i, name=name, color=color, card=card, min_points=points,
          min_unique=0, min_games=0, reward=reward)
@@ -58,6 +59,7 @@ def migrate(cur):
         CREATE TABLE IF NOT EXISTS verifyd_nova_migrations (version INTEGER PRIMARY KEY)
     """)
     nova_alerts.migrate(cur)
+    nova_coins.migrate(cur)
     cur.execute("INSERT INTO verifyd_nova_migrations VALUES (1) ON CONFLICT DO NOTHING RETURNING version")
     if cur.fetchone():
         cur.execute("""
@@ -96,7 +98,7 @@ def save(cur, identity_id, data, box, level):
     if not row or row['status'] not in ('requested','review'):
         raise HTTPException(409, detail='request_closed')
     rid = row['request_id']
-    payload = json.dumps(dict(data, request_id=rid, card=CARDS[level]),ensure_ascii=False).encode()
+    payload = json.dumps(dict(data, request_id=rid, card='NOVA_COIN' if level==6 else CARDS[level]),ensure_ascii=False).encode()
     cur.execute("""INSERT INTO verifyd_nova_mail(request_id,sealed) VALUES (%s,%s)
                    ON CONFLICT DO NOTHING RETURNING request_id""",
                 (rid,box.encrypt(payload).decode()))
@@ -123,7 +125,11 @@ def install(router, owner, snapshot, db):
         box = cipher()
         if box is None:
             raise HTTPException(503,detail='mailing_unavailable')
-        if level not in CARDS or CARDS[level] not in (await run_in_threadpool(snapshot,uid,True))['eligible_cards']:
+        rank = await run_in_threadpool(snapshot,uid,True)
+        if level == 6:
+            if not rank.get('nova_coin',{}).get('earned') or rank.get('points',0)<COIN['min_points']:
+                raise HTTPException(403,detail='coin_locked')
+        elif level not in CARDS or CARDS[level] not in rank['eligible_cards']:
             raise HTTPException(403,detail='card_locked')
         if request.headers.get('content-type','').split(';')[0].strip().lower() != 'application/json':
             raise HTTPException(415)

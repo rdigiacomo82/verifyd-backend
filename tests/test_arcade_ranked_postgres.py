@@ -229,4 +229,24 @@ class ArcadePostgresTests(unittest.TestCase):
         with db() as conn:
             cur=conn.cursor();cur.execute('SELECT COUNT(*) AS n FROM verifyd_circle_rank_awards WHERE identity_id=%s',(self.other,));self.assertEqual(cur.fetchone()['n'],0)
 
+    def test_05_physical_coin(self):
+        import nova_coins as coins
+        with db() as conn:
+            cur=conn.cursor()
+            rid=str(uuid.uuid4())
+            serial='NV-'+uuid.uuid4().hex
+            cur.execute("INSERT INTO verifyd_circle_rank_card_requests(request_id,identity_id,level) VALUES (%s,%s,6)",(rid,self.student))
+            coins.issue(cur,rid,serial)
+            with self.assertRaises(ValueError):
+                coins.issue(cur,rid,serial.lower())
+            self.assertEqual(coins.owned(cur,self.student)[0]['serial'],serial)
+            with self.assertRaises(ValueError):
+                coins.transfer(cur,serial,self.other,self.student,'fake')
+            coins.transfer(cur,serial,self.student,self.other,uuid.uuid4().hex)
+            self.assertFalse(coins.owned(cur,self.student))
+            self.assertEqual(coins.owned(cur,self.other)[0]['serial'],serial)
+            cur.execute('SELECT action FROM verifyd_nova_coin_history WHERE serial_key=%s ORDER BY event_id',(coins.serial_key(serial),))
+            self.assertEqual([x['action'] for x in cur.fetchall()],['issued','transferred'])
+            conn.rollback()
+
 if __name__=='__main__':unittest.main()

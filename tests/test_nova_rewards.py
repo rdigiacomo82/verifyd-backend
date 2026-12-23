@@ -19,7 +19,7 @@ class Rewards(unittest.TestCase):
             if token!='Bearer test':
                 raise HTTPException(401)
             return dict(id='owner')
-        nova.install(app,owner,lambda uid,private:dict(eligible_cards=self.cards),self.db)
+        nova.install(app,owner,lambda uid,private:dict(eligible_cards=self.cards,points=getattr(self,'points',0),nova_coin=dict(earned=getattr(self,'earned',False))),self.db)
         self.client=TestClient(app,headers={'authorization':'Bearer test'})
         self.addr=dict(recipient='Test Recipient',line1='Example Lane',city='Test City',
                        postal_code='00000',country='Example',adult_role='guardian',consent=True)
@@ -127,3 +127,25 @@ class Rewards(unittest.TestCase):
         self.assertEqual(result['tier']['name'],'Silver')
         self.assertEqual(result['eligible_cards'],['NOVA'])
         self.assertEqual(result['next_tier']['min_points']-result['points'],95)
+
+    def test_coin_mailing(self):
+        import nova_alerts
+        path='/me/cards/6/mailing'
+        self.earned=True
+        self.points=4999
+        self.assertEqual(self.client.post(path,json=self.addr).status_code,403)
+        self.points=5000
+        self.assertEqual(self.client.post(path,json=self.addr).status_code,202)
+        token=self.cur.execute.call_args_list[-2].args[1][1]
+        details=json.loads(nova.cipher().decrypt(token.encode()))
+        self.assertEqual(details['card'],'NOVA_COIN')
+        with patch.dict(os.environ,RESEND_API_KEY='test'),patch('httpx.post') as post:
+            post.return_value.status_code=200
+            post.return_value.json.return_value={'id':'receipt'}
+            nova_alerts.notify('r',details)
+            msg=post.call_args.kwargs['json']
+            self.assertEqual(msg['to'],['support@vfvid.com'])
+            self.assertIn('Nova Coin',msg['subject'])
+            self.assertIn('serial',msg['text'])
+        self.cur.fetchone.side_effect=[dict(request_id='r',status='mailed')]
+        self.assertEqual(self.client.post(path,json=self.addr).status_code,409)
