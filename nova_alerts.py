@@ -19,7 +19,6 @@ def migrate(cur):
 
 
 def notify(rid, details):
-    import httpx
     if details.get('request_id') != rid or details.get('consent') is not True:
         raise ValueError('invalid notification')
     labels = [('recipient','Recipient'),('line1','Address'),('line2','Unit'),
@@ -38,12 +37,26 @@ def notify(rid, details):
                   'Remove the shipping details from your inbox when no longer needed.'])
     if card=='NOVA_COIN':
         lines.append('Record the unique printed coin serial in the fulfillment tool when marking mailed.')
+    subject = f'{reward} request for review · ' + rid[:8]
+    receipt = _send('support@vfvid.com', subject, '\n'.join(lines), 'nova-card/'+rid)
+    # The consented shipping address stays in the fulfillment mailbox.
+    _send('rdigiacomo82@gmail.com', subject,
+          f'A {reward} shipping request is ready for review.\n'
+          f'Reference: {rid[:8]}\n'
+          'Open the matching message in support@vfvid.com for fulfillment details. '
+          'This is an alert for the same request. Process it only once.',
+          'nova-alert/'+rid)
+    return receipt
+
+
+def _send(recipient, subject, text, key):
+    import httpx
     result = httpx.post('https://api.resend.com/emails',
             headers={'Authorization':'Bearer '+os.environ['RESEND_API_KEY'],
-                     'Idempotency-Key':'nova-card/'+rid},
-            json={'from':'VeriFYD <noreply@vfvid.com>', 'to':['support@vfvid.com'],
-                  'subject':f'{reward} request for review · '+rid[:8],
-                  'text':'\n'.join(lines)},timeout=8,follow_redirects=False)
+                     'Idempotency-Key':key},
+            json={'from':'VeriFYD <noreply@vfvid.com>', 'to':[recipient],
+                  'subject':subject,
+                  'text':text},timeout=8,follow_redirects=False)
     if result.status_code not in (200,201,202):
         raise RuntimeError('provider rejected notification')
     provider_id = result.json().get('id')
