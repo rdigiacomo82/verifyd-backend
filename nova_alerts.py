@@ -25,7 +25,11 @@ def notify(rid, details):
     labels = [('recipient','Recipient'),('line1','Address'),('line2','Unit'),
               ('city','City'),('region','State or region'),('postal_code','Postal code'),
               ('country','Country')]
-    lines = ['A physical Nova Trust Card request is ready for manual review.',
+    from nova_rewards import CARDS
+    card = details.get("card", "NOVA")  # requests predating the expanded ladder
+    if card not in CARDS.values():
+        raise ValueError("unknown card")
+    lines = [f'A physical {card.title()} Trust Card request is ready for manual review.',
              'Request ID: '+rid, '', 'Shipping details supplied by the requester:']
     lines.extend(label+': '+details[key] for key,label in labels if details.get(key))
     lines.extend(['', 'Submitted by: '+('Parent or legal guardian' if details['adult_role']=='guardian' else 'Adult requester'),
@@ -35,7 +39,7 @@ def notify(rid, details):
             headers={'Authorization':'Bearer '+os.environ['RESEND_API_KEY'],
                      'Idempotency-Key':'nova-card/'+rid},
             json={'from':'VeriFYD <noreply@vfvid.com>', 'to':['support@vfvid.com'],
-                  'subject':'Nova Trust Card request for review · '+rid[:8],
+                  'subject':f'{card.title()} Trust Card request for review · '+rid[:8],
                   'text':'\n'.join(lines)},timeout=8,follow_redirects=False)
     if result.status_code not in (200,201,202):
         raise RuntimeError('provider rejected notification')
@@ -54,7 +58,7 @@ def process_one(db):
             FROM verifyd_nova_alerts a JOIN verifyd_nova_mail m USING(request_id)
             JOIN verifyd_circle_rank_card_requests r USING(request_id)
             WHERE a.accepted_at IS NULL AND a.next_attempt<=NOW()
-              AND r.status IN ('requested','review') AND r.level=1
+              AND r.status IN ('requested','review') AND r.level BETWEEN 1 AND 5
             ORDER BY a.next_attempt LIMIT 1 FOR UPDATE OF a,m SKIP LOCKED""")
         row=cur.fetchone()
         if not row:
