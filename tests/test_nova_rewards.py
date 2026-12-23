@@ -70,7 +70,14 @@ class Rewards(unittest.TestCase):
             post.return_value.status_code=200
             post.return_value.json.return_value={'id':'receipt'}
             self.assertEqual(nova_alerts.notify('abc',dict(self.addr,request_id='abc')),'receipt')
-            opts=post.call_args.kwargs
+            self.assertEqual(post.call_count,2)
+            opts=post.call_args_list[0].kwargs
+            alert=post.call_args_list[1].kwargs
+            self.assertEqual(alert['headers']['Idempotency-Key'],'nova-alert/abc')
+            self.assertEqual(alert['json']['to'],['rdigiacomo82@gmail.com'])
+            self.assertEqual(alert['json']['subject'],opts['json']['subject'])
+            for value in ('Example Lane','Test Recipient','Test City','00000'):
+                self.assertNotIn(value,str(alert['json']))
             self.assertEqual(opts['json']['to'],['support@vfvid.com'])
             self.assertIn('Example Lane',opts['json']['text'])
             self.assertNotIn('Example Lane',opts['json']['subject'])
@@ -143,7 +150,8 @@ class Rewards(unittest.TestCase):
             post.return_value.status_code=200
             post.return_value.json.return_value={'id':'receipt'}
             nova_alerts.notify('r',details)
-            msg=post.call_args.kwargs['json']
+            msg=post.call_args_list[0].kwargs['json']
+            self.assertEqual(post.call_args_list[1].kwargs['json']['to'],['rdigiacomo82@gmail.com'])
             self.assertEqual(msg['to'],['support@vfvid.com'])
             self.assertIn('Nova Coin',msg['subject'])
             self.assertIn('serial',msg['text'])
