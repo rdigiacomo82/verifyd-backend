@@ -33,3 +33,9 @@ def browser_vera():
 @router.get("/v1/voice.js")
 def browser_voice():
     return _javascript("voice.js")
+
+
+@router.get("/v2/vera.js")
+def browser_vera_v2():
+    """Serve updated help copy without changing the asset pinned by v1 clients."""
+    return _javascript("vera-v2.js")
