@@ -59,6 +59,7 @@ from trust_voice_circle_apple_iap import router as trust_voice_circle_apple_iap_
 from trust_voice_circle_google_iap import router as trust_voice_circle_google_iap_router
 from trust_voice_therapy_apple_iap import router as trust_voice_therapy_apple_iap_router
 from trust_voice_therapy_google_iap import router as trust_voice_therapy_google_iap_router
+from trust_voice_therapy_lifetime import router as trust_voice_therapy_lifetime_router
 from trust_voice_groups import router as trust_voice_groups_router
 from trust_voice_group_video import router as trust_voice_group_video_router
 from trust_voice_native_screen_share import router as trust_voice_native_screen_share_router
@@ -495,6 +496,7 @@ from circle_web_billing import router as circle_web_router, PLAN as circle_web_p
 app.include_router(circle_web_router)
 app.include_router(trust_voice_therapy_apple_iap_router)
 app.include_router(trust_voice_therapy_google_iap_router)
+app.include_router(trust_voice_therapy_lifetime_router)
 
 # VERIFYD_TRUST_VOICE_GROUPS_V1
 app.include_router(trust_voice_groups_router)
