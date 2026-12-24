@@ -1,0 +1,40 @@
+name: Therapy 1.9 isolated billing tests
+on:
+  push:
+    branches: [candidate/therapy-1.9-lifetime]
+    paths:
+      - 'trust_voice_therapy_lifetime.py'
+      - 'tests/test_therapy_lifetime*.py'
+      - '.github/workflows/therapy-lifetime-test.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: therapy_fixture
+          POSTGRES_PASSWORD: fixture_only
+          POSTGRES_DB: therapy_lifetime_test
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U therapy_fixture -d therapy_lifetime_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install fastapi 'psycopg2-binary>=2.9,<3'
+      - name: Run isolated billing routes with disposable database
+        env:
+          THERAPY_TEST_POSTGRES_DSN: postgresql://therapy_fixture:fixture_only@127.0.0.1:55432/therapy_lifetime_test
+        run: python -m unittest discover -s tests -p 'test_therapy_lifetime*.py' -v
