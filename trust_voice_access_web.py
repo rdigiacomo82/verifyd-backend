@@ -39,3 +39,9 @@ def browser_voice():
 def browser_vera_v2():
     """Serve updated help copy without changing the asset pinned by v1 clients."""
     return _javascript("vera-v2.js")
+
+
+@router.get("/v2/access.js")
+def browser_access_v2():
+    """Offer a camera alignment step without changing the v1 passkey flow."""
+    return _javascript("access-v2.js")
