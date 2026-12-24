@@ -305,6 +305,14 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         log.warning("APNS_PREFLIGHT local_signing=failed kind=%s", type(exc).__name__)
 
+    # Optional Therapy catalog verification: read-only, background, no startup delay.
+    if os.getenv("VERIFYD_THERAPY_LIFETIME_CATALOG_PREFLIGHT", "0") == "1":
+        import threading as _therapy_preflight_threading
+        from trust_voice_therapy_lifetime import startup_catalog_preflight
+        _therapy_preflight_threading.Thread(target=startup_catalog_preflight,
+                                           daemon=True,
+                                           name="therapy-lifetime-catalog-preflight").start()
+
     # Optional Circle FCM credential check; OFF by default. This does not
     # deliver notifications, register devices, or change Android call flags.
     # Use a thread so temporary Google/API delays cannot delay app startup.

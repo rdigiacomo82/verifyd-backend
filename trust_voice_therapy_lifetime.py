@@ -3,6 +3,7 @@ Disabled until storefront, legacy purchase migration and device QA are verified.
 No subscription product, payment initiation, or client-supplied access time.
 """
 import hmac
+import logging
 import base64
 import binascii
 import re
@@ -31,18 +32,77 @@ class Claim(BaseModel):
     purchase_token: str = Field(min_length=20, max_length=4096)
 
 
-def _configured():
-    """Require dedicated Therapy credentials; never accept a Circle fallback."""
+def _credentials_configured():
+    """Explicit opt-in for the existing Circle publisher credential.
+
+    The shared helper already namespaces the account HMAC with "therapy:".
+    No credential contents are copied and all product/entitlement data stays
+    scoped to Therapy. Without opt-in, a Circle fallback is forbidden.
+    """
     path = os.getenv("VERIFYD_THERAPY_GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
     key = os.getenv("VERIFYD_THERAPY_GOOGLE_ACCOUNT_ID_HMAC_SECRET", "")
     circle_path = os.getenv("VERIFYD_CIRCLE_GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
     circle_key = os.getenv("VERIFYD_CIRCLE_GOOGLE_ACCOUNT_ID_HMAC_SECRET", "")
+    if _flag("VERIFYD_THERAPY_LIFETIME_SHARE_CIRCLE_PUBLISHER"):
+        if not circle_path or (path and Path(path).resolve() != Path(circle_path).resolve()):
+            return False
+        if not Path(circle_path).is_file():
+            return False
+        return len(key or circle_key) >= 32 and len(_account_hmac_key()) >= 32
     return bool(
-        _flag("VERIFYD_THERAPY_LIFETIME_ENABLED")
-        and path and _service_file() == path and Path(path).is_file()
+        path and _service_file() == path and Path(path).is_file()
         and (not circle_path or Path(path).resolve() != Path(circle_path).resolve())
         and len(key) >= 32 and key != circle_key and len(_account_hmac_key()) >= 32
     )
+
+
+def _configured():
+    return _flag("VERIFYD_THERAPY_LIFETIME_ENABLED") and _credentials_configured()
+
+
+def _catalog_valid(product):
+    """Only the authorized permanent-buy option at the approved US price."""
+    if product.get("packageName") != PACKAGE or product.get("productId") != PRODUCT:
+        return False
+    for option in product.get("purchaseOptions", []):
+        if (option.get("purchaseOptionId") != "lifetime-access"
+                or option.get("state") != "ACTIVE"
+                or "buyOption" not in option or "rentOption" in option
+                or option["buyOption"].get("multiQuantityEnabled", False)):
+            continue
+        for region in option.get("regionalPricingAndAvailabilityConfigs", []):
+            price = region.get("price") or {}
+            if (region.get("regionCode") == "US" and region.get("availability") == "AVAILABLE"
+                    and price.get("currencyCode") == "USD"
+                    and str(price.get("units", "0")) == "4"
+                    and price.get("nanos", 0) == 990000000):
+                return True
+    return False
+
+
+def startup_catalog_preflight():
+    """Read only; no purchases, acknowledgements, user IDs or database writes."""
+    if not _flag("VERIFYD_THERAPY_LIFETIME_CATALOG_PREFLIGHT"):
+        return
+    log = logging.getLogger(__name__)
+    try:
+        if not _credentials_configured():
+            log.warning("THERAPY_LIFETIME_CATALOG_PREFLIGHT RESULT=FAIL REASON=CONFIGURATION")
+            return
+        resource = _play_call("GET", f"{PUBLISHER_ROOT}/{PACKAGE}/oneTimeProducts/{PRODUCT}")
+        if not _catalog_valid(resource):
+            log.warning("THERAPY_LIFETIME_CATALOG_PREFLIGHT RESULT=FAIL REASON=CATALOG_MISMATCH")
+            return
+        log.warning("THERAPY_LIFETIME_CATALOG_PREFLIGHT RESULT=PASS PACKAGE=com.verifyd.therapy PRODUCT=verifyd_therapy_lifetime OPTION=lifetime-access US_PRICE=4.99")
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        # Only known fixed error codes, never exception content, tokens or URLs.
+        reason = {"google_play_api_permission_error": "PERMISSIONS",
+                  "google_play_auth_unavailable": "AUTH",
+                  "google_play_purchase_not_valid": "CATALOG_NOT_FOUND"}.get(detail.get("error"), "API")
+        log.warning("THERAPY_LIFETIME_CATALOG_PREFLIGHT RESULT=FAIL REASON=%s", reason)
+    except Exception:
+        log.warning("THERAPY_LIFETIME_CATALOG_PREFLIGHT RESULT=FAIL REASON=UNEXPECTED")
 
 
 def _test_ids():

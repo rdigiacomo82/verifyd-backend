@@ -31,8 +31,8 @@ with patch.dict(sys.modules, {
     "database":types.SimpleNamespace(get_db=unavailable),
     "trust_voice_therapy_google_iap":types.SimpleNamespace(
         PACKAGE="com.verifyd.therapy", PUBLISHER_ROOT="https://offline.invalid",
-        _identity=lambda auth:{"id":auth},_obfuscated_id=account,_account_hmac_key=lambda:b"x"*32,
-        _service_file=lambda:os.getenv("VERIFYD_THERAPY_GOOGLE_SERVICE_ACCOUNT_FILE",""),
+        _identity=lambda auth:{"id":auth},_obfuscated_id=account,_account_hmac_key=lambda:(os.getenv("VERIFYD_THERAPY_GOOGLE_ACCOUNT_ID_HMAC_SECRET") or os.getenv("VERIFYD_CIRCLE_GOOGLE_ACCOUNT_ID_HMAC_SECRET","")).encode(),
+        _service_file=lambda:(os.getenv("VERIFYD_THERAPY_GOOGLE_SERVICE_ACCOUNT_FILE") or os.getenv("VERIFYD_CIRCLE_GOOGLE_SERVICE_ACCOUNT_FILE","")).strip(),
         _play_call=unavailable,_token_hash=hash_token,_flag=lambda name:os.getenv(name)=="1"
     ),
     "requests":types.SimpleNamespace(post=unavailable,RequestException=RuntimeError)
@@ -166,6 +166,37 @@ class RouteTest(unittest.TestCase):
                 self.assertEqual(response.headers["Cache-Control"],"no-store")
                 with self.assertRaises(HTTPException) as err: app.status("test-a")
                 self.assertEqual(err.exception.status_code,503)
+        self.assertEqual(self.calls,[])
+    def test_explicit_shared_credentials_and_catalog_preflight(self):
+        env={"VERIFYD_THERAPY_LIFETIME_SHARE_CIRCLE_PUBLISHER":"1",
+             "VERIFYD_THERAPY_GOOGLE_SERVICE_ACCOUNT_FILE":"",
+             "VERIFYD_THERAPY_GOOGLE_ACCOUNT_ID_HMAC_SECRET":"",
+             "VERIFYD_CIRCLE_GOOGLE_SERVICE_ACCOUNT_FILE":self.temp.name,
+             "VERIFYD_CIRCLE_GOOGLE_ACCOUNT_ID_HMAC_SECRET":"circle-offline-fixture-key-not-real",
+             "VERIFYD_THERAPY_LIFETIME_CATALOG_PREFLIGHT":"1",
+             "VERIFYD_THERAPY_LIFETIME_ENABLED":"0"}
+        fixture={"packageName":"com.verifyd.therapy","productId":app.PRODUCT,
+                 "purchaseOptions":[{"purchaseOptionId":"lifetime-access","state":"ACTIVE",
+                  "buyOption":{"legacyCompatible":True},
+                  "regionalPricingAndAvailabilityConfigs":[{"regionCode":"US","availability":"AVAILABLE",
+                   "price":{"currencyCode":"USD","units":"4","nanos":990000000}}]}]}
+        with patch.dict(os.environ,env):
+            self.assertTrue(app._credentials_configured())
+            self.assertEqual(app.readiness(Response()),{"state":"closed"})
+            def catalog(method,url):
+                self.assertEqual(method,"GET")
+                self.assertEqual(url,"https://offline.invalid/com.verifyd.therapy/oneTimeProducts/verifyd_therapy_lifetime")
+                return fixture
+            with patch.object(app,"_play_call",catalog):
+                with self.assertLogs("therapy_lifetime_under_test",level="WARNING") as logs:
+                    app.startup_catalog_preflight()
+                self.assertIn("RESULT=PASS",logs.output[0])
+                fixture["purchaseOptions"][0]["regionalPricingAndAvailabilityConfigs"][0]["price"]["nanos"]=0
+                with self.assertLogs("therapy_lifetime_under_test",level="WARNING") as logs:
+                    app.startup_catalog_preflight()
+                self.assertIn("CATALOG_MISMATCH",logs.output[0])
+            with patch.dict(os.environ,{"VERIFYD_THERAPY_LIFETIME_SHARE_CIRCLE_PUBLISHER":"0"}):
+                self.assertFalse(app._credentials_configured())
         self.assertEqual(self.calls,[])
     def test_public_mode_requires_legacy_migration_and_rejects_test_receipts(self):
         with patch.dict(os.environ,{"VERIFYD_THERAPY_LIFETIME_PUBLIC":"1",
