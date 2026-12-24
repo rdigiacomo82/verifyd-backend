@@ -1,0 +1,23 @@
+name: Legacy video hostname routing
+on:
+  pull_request:
+    paths:
+      - 'video.py'
+      - 'public_media_download.py'
+      - 'tests/test_video_platform_routing.py'
+      - '.github/workflows/video-platform-routing.yml'
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m py_compile video.py public_media_download.py
+      - run: python -m unittest discover -s tests -p test_video_platform_routing.py -v

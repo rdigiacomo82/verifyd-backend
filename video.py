@@ -7,10 +7,12 @@ import re
 import uuid
 import subprocess
 import logging
+from urllib.parse import urlsplit
 import requests
 import yt_dlp
 
 from config import FFMPEG_BIN, FFPROBE_BIN, TMP_DIR
+from public_media_download import matches_platform
 
 log = logging.getLogger("verifyd.video")
 
@@ -48,6 +50,52 @@ YTDLP_DOMAINS = (
     "streamable.com",
     "rumble.com",
 )
+
+
+def _platform_hostname(url: str) -> str:
+    """Parse a URL hostname for routing only; this does not authorize a fetch."""
+    try:
+        if not isinstance(url, str) or not url or len(url) > 16384:
+            return ""
+        if any(ord(c) <= 32 or ord(c) == 127 for c in url) or "\\" in url:
+            return ""
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return ""
+        if parsed.username is not None or parsed.password is not None:
+            return ""
+        if parsed.port not in (None, 443 if parsed.scheme == "https" else 80):
+            return ""
+        # Provider routing accepts DNS names only, not bracketed IP literals or IPvFuture.
+        if "[" in parsed.netloc or "]" in parsed.netloc:
+            return ""
+        if "%" in parsed.hostname or parsed.netloc.endswith(":"):
+            return ""
+        host = parsed.hostname.encode("idna").decode("ascii").lower().removesuffix(".")
+        # IDNA encoding alone does not validate ASCII DNS labels.
+        if len(host) > 253 or any(
+            not label or len(label) > 63 or label[0] == "-" or label[-1] == "-"
+            or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in label)
+            for label in host.split(".")
+        ):
+            return ""
+        return host
+    except (ValueError, UnicodeError):
+        return ""
+
+
+def _social_video_source(url: str) -> str:
+    host = _platform_hostname(url)
+    for source, domains in (
+        ("tiktok", ("tiktok.com",)),
+        ("instagram", ("instagram.com",)),
+        ("facebook", ("facebook.com", "fb.watch")),
+        ("youtube", ("youtube.com", "youtu.be")),
+        ("twitter", ("twitter.com", "x.com", "t.co")),
+    ):
+        if matches_platform(host, domains):
+            return source
+    return "unknown"
 
 
 def is_valid_video(path: str) -> bool:
@@ -669,11 +717,12 @@ def _try_smvd(url: str, output_path: str) -> bool:
         return False
 
     try:
-        if "youtube.com" in url or "youtu.be" in url:
+        source = _social_video_source(url)
+        if source == "youtube":
             return _try_smvd_youtube(url, output_path)
-        elif "tiktok.com" in url:
+        elif source == "tiktok":
             return _try_smvd_tiktok(url, output_path)
-        elif "instagram.com" in url:
+        elif source == "instagram":
             return _try_smvd_instagram(url, output_path)
         else:
             log.warning("SMVD: no handler for %s", url)
@@ -697,7 +746,7 @@ def download_video_ytdlp(url: str, output_path: str) -> None:
     if os.path.exists(output_path):
         os.remove(output_path)
 
-    uses_smvd = any(d in url for d in SMVD_DOMAINS)
+    uses_smvd = matches_platform(_platform_hostname(url), SMVD_DOMAINS)
 
     # ── Step 1: Try SMVD for supported platforms ──────────────
     if uses_smvd:
@@ -739,12 +788,7 @@ def download_video_ytdlp(url: str, output_path: str) -> None:
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1024:
             try:
                 import json as _ydj
-                _u = url.lower()
-                _src = ("tiktok" if "tiktok.com" in _u else
-                        "instagram" if "instagram.com" in _u else
-                        "facebook" if "facebook.com" in _u or "fb.watch" in _u else
-                        "youtube" if "youtube.com" in _u or "youtu.be" in _u else
-                        "twitter" if "twitter.com" in _u or "x.com" in _u or "t.co" in _u else "unknown")
+                _src = _social_video_source(url)
                 _scyd = output_path.replace(".mp4", ".meta.json")
                 with open(_scyd, "w") as _sfyd:
                     _ydj.dump({"aigc_label_type": 0, "source": _src}, _sfyd)
