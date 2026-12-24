@@ -3,11 +3,17 @@ Disabled until storefront, legacy purchase migration and device QA are verified.
 No subscription product, payment initiation, or client-supplied access time.
 """
 import hmac
+import base64
+import binascii
+import re
+import threading
+from datetime import datetime, timezone
+import requests
 import os
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 from database import get_db
 from trust_voice_therapy_google_iap import (
@@ -32,7 +38,9 @@ def _actor(authorization):
         raise HTTPException(401, "Sign in to Therapy")
     if not (_flag("VERIFYD_THERAPY_LIFETIME_ENABLED")
             and _flag("VERIFYD_THERAPY_LIFETIME_LEGACY_MIGRATION_READY")
+            and os.getenv("VERIFYD_THERAPY_GOOGLE_SERVICE_ACCOUNT_FILE", "").strip()
             and _service_file() and Path(_service_file()).is_file()
+            and len(os.getenv("VERIFYD_THERAPY_GOOGLE_ACCOUNT_ID_HMAC_SECRET", "")) >= 32
             and len(_account_hmac_key()) >= 32):
         raise HTTPException(503, "Therapy lifetime billing is not ready")
     if not _flag("VERIFYD_THERAPY_LIFETIME_PUBLIC"):
@@ -135,3 +143,72 @@ def verify(claim: Claim, authorization: Optional[str] = Header(None)):
     # A fresh Play query is required on refresh/restore; a revoked/refunded
     # transaction cannot grant permanent access merely from its historical hash.
     return {"state": "permanent"}
+
+# Apple-only, isolated from Play credentials, access decisions and production flags.
+_APPLE_VERIFY_SLOTS = threading.BoundedSemaphore(4)
+_APPLE_RECEIPT_ENDPOINT = "https://buy.itunes.apple.com/verifyReceipt"
+
+
+def _apple_ready():
+    if not _flag("VERIFYD_THERAPY_LIFETIME_APPLE_ENABLED"):
+        raise HTTPException(503, "Apple access verification is not ready")
+
+
+@router.get("/apple-clock")
+def apple_clock(response: Response):
+    _apple_ready()
+    response.headers["Cache-Control"] = "no-store"
+    return {"unix_seconds": int(datetime.now(timezone.utc).timestamp())}
+
+
+class LegacyReceipt(BaseModel):
+    receipt: str = Field(min_length=8, max_length=262144)
+
+
+def _legacy_receipt_result(payload):
+    code = payload.get("status")
+    # Sandbox receipts never grant a prior paid-download entitlement.
+    if code == 21007:
+        return {"legacy": False}
+    if code != 0 or payload.get("environment") != "Production":
+        raise HTTPException(403, "Receipt verification was not confirmed")
+    receipt = payload.get("receipt") or {}
+    if receipt.get("bundle_id") != "com.verifyd.therapy":
+        raise HTTPException(403, "Receipt does not match Therapy")
+    version = str(receipt.get("original_application_version") or "")
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", version):
+        raise HTTPException(403, "Original purchase version unavailable")
+    return {"legacy": int(version) < 14}
+
+
+@router.post("/apple-legacy-receipt")
+def apple_legacy_receipt(claim: LegacyReceipt, response: Response):
+    """For iOS 15 only (StoreKit AppTransaction unavailable).
+    Forward the app receipt to Apple's documented legacy receipt verifier.
+    Never log, persist, return or forward it elsewhere. No new purchase occurs.
+    """
+    _apple_ready()
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        decoded = base64.b64decode(claim.receipt, validate=True)
+        if not decoded or len(decoded) > 196608:
+            raise ValueError()
+    except (binascii.Error, ValueError):
+        raise HTTPException(400, "Receipt format invalid")
+    if not _APPLE_VERIFY_SLOTS.acquire(blocking=False):
+        raise HTTPException(429, "Please try again shortly")
+    try:
+        try:
+            answer = requests.post(_APPLE_RECEIPT_ENDPOINT,
+                                   json={"receipt-data": claim.receipt, "exclude-old-transactions": True},
+                                   timeout=(4, 10), allow_redirects=False)
+            if answer.status_code != 200:
+                raise HTTPException(503, "Apple receipt verification unavailable")
+            payload = answer.json()
+            if not isinstance(payload, dict):
+                raise ValueError()
+        except (requests.RequestException, ValueError):
+            raise HTTPException(503, "Apple receipt verification unavailable")
+        return _legacy_receipt_result(payload)
+    finally:
+        _APPLE_VERIFY_SLOTS.release()

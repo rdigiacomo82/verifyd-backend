@@ -1,6 +1,7 @@
 """Pure transaction-contract tests, without credentials or network."""
 import ast
 import hmac
+import re
 import unittest
 from pathlib import Path
 
@@ -30,5 +31,26 @@ class TestLifetime(unittest.TestCase):
         self.assertIn("2160 hours",text)
         self.assertNotIn("DELETE FROM therapy_lifetime_trials",text)
         self.assertIn("VERIFYD_THERAPY_LIFETIME_LEGACY_MIGRATION_READY",text)
+
+class HTTPException(Exception):
+    def __init__(self, status, detail):
+        self.status = status
+        super().__init__(detail)
+
+scope.update(HTTPException=HTTPException, re=re)
+node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_legacy_receipt_result")
+exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), scope)
+legacy = scope["_legacy_receipt_result"]
+
+class TestAppleLegacy(unittest.TestCase):
+    def test_only_production_therapy_original_paid_build(self):
+        receipt={"status":0,"environment":"Production","receipt":{"bundle_id":"com.verifyd.therapy","original_application_version":"12"}}
+        self.assertEqual(legacy(receipt),{"legacy":True})
+        self.assertEqual(legacy({**receipt,"receipt":{**receipt["receipt"],"original_application_version":"14"}}),{"legacy":False})
+        self.assertEqual(legacy({"status":21007}),{"legacy":False})
+        for bad in [{**receipt,"status":21010},{**receipt,"environment":"Sandbox"},
+                    {**receipt,"receipt":{**receipt["receipt"],"bundle_id":"com.verifyd.circle"}},
+                    {**receipt,"receipt":{**receipt["receipt"],"original_application_version":"unknown"}}]:
+            with self.assertRaises(HTTPException): legacy(bad)
 
 if __name__=="__main__": unittest.main()
