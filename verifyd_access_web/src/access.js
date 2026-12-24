@@ -61,7 +61,7 @@ function open(ctx){
   if(box.open)box.close();host.remove();current=null;
   if(anchor?.isConnected)anchor.focus?.({preventScroll:true});resolve();
  }
- function hide(){if(document.hidden&&box.classList.contains('cam')&&!waiting)login('Camera paused. Start again when ready.')}
+ function hide(){if(document.hidden&&box.classList.contains('cam')&&!waiting)returnFromCamera('Camera paused. Start again when ready.')}
  document.body.appendChild(host);
  try{box.showModal()}catch(e){close();return Promise.reject(e)}
  $('close').onclick=close;box.oncancel=close;
@@ -115,25 +115,52 @@ function open(ctx){
          if(closed)return;
          const ok=await managePost('register/verify',{challenge_id:ticket.challenge_id,response});
          if(!ok.registered)throw Error('request');
-         view('Eye Gaze sign-in is ready','<p>You can use this passkey with Circle and Therapy. When signed out, select Eye Gaze and confirm on your device.</p>'+btn('done','Done','main'));
-         $('done').onclick=close;
+         inviteScan();
         });
        });
      };
      $('code').focus();
    });
  }
+ // Setup reuses the same tracking threshold as sign-in. It never starts a
+ // sign-in challenge or creates a second credential, even on camera errors.
+ const aligning=ctx.mode==='manage';
+ const scanInfo='<p>Check that the camera can follow your eyes. Look at the center of the ring until it fills.</p>'+
+   '<p class="small">Images stay on this device. Your passkey confirms your identity. Email sign-in stays available.</p>';
+ function inviteScan(note=''){
+   view(note?'Set up Eye Gaze':'Passkey saved',
+      (note?'':'<p>Your device can use this passkey to confirm it’s you in Circle or Therapy.</p>')+
+      scanInfo+btn('start','Start eye scan','main')+btn('later','Maybe later'));
+   if(note)feedback(note);
+   $('start').onclick=()=>camera();
+   $('later').onclick=close;
+ }
+ function aligned(){
+   view('Eye scan complete','<p>Eye Gaze followed your eyes. The camera is off.</p>'+
+    '<p>Next time, choose <strong>Sign in with Eye Gaze</strong>, look at the ring, then confirm with your passkey.</p>'+
+    (ctx.app==='circle'?'<p class="small">To scan again, open Edit Profile and select Accessibility &amp; Assist.</p>':'')+btn('done','Done','main'));
+   $('done').onclick=close;
+ }
+ function returnFromCamera(note=''){
+   if(!aligning)return login(note);
+   if(note)inviteScan(note);
+   else manage();
+ }
  function manage(note=''){
    view('Eye Gaze sign-in','<p>Checking your account…</p>');
    act('',async()=>{
      const info=await managePost('status');
-     let html='<p>Use your gaze to choose sign-in. Your device verifies you with a passkey. Regular email sign-in stays available.</p>';
-     if(supported())html+=btn('setup',info.credentials.length?'Add another passkey':'Set up with an email code','main');
+     const registered=info.credentials.length>0;
+     let html=registered
+       ? '<p>You have a passkey. You can scan your eyes without creating another one.</p>'+scanInfo+btn('start','Start eye scan','main')
+       : '<p>First, create a passkey so your device can confirm it’s you. Then scan your eyes to select sign-in by looking at a ring. You can still sign in by email.</p>';
+     if(supported())html+=btn('setup',registered?'Add another passkey':'Set up with an email code',registered?'':'main');
      else html+='<p>Use Chrome, Safari or Edge on a device with a screen lock to create a passkey.</p>';
      info.credentials.forEach((k,i)=>{
        html+='<div class="entry"><strong>Passkey '+(i+1)+'</strong><p class="small">Created '+stamp(k.created_at)+(k.last_used_at?'<br>Last used '+stamp(k.last_used_at):'')+'</p>'+btn('remove'+i,'Remove passkey '+(i+1),'warn')+'</div>';
      });
      view('Eye Gaze sign-in',html);if(note)feedback(note);
+     if($('start'))$('start').onclick=()=>camera();
      if($('setup'))$('setup').onclick=sendCode;
      info.credentials.forEach((k,i)=>$('remove'+i).onclick=()=>{
        view('Remove this passkey?','<p>The passkey created '+stamp(k.created_at)+' will stop working for both apps. Your active sessions and email sign-in will remain available.</p>'+btn('yes','Remove passkey','warn')+btn('back','Keep passkey'));
@@ -205,23 +232,23 @@ function open(ctx){
    $('back').onclick=close;
  }
  function camera(options={}){
-   view('Eye Gaze','<div><div id="preview"><video aria-label="Camera preview" muted autoplay playsinline></video><span id="ring" hidden></span></div><p id="cue" role="status">Allow camera access if asked.</p></div><section>'+btn('go','Start Eye Gaze','main')+btn('resume','Show video')+'<select aria-label="Camera" id="lens"></select>'+btn('stop','Stop camera')+'</section>',true);
+   view(aligning?'Scan your eyes':'Eye Gaze','<div><div id="preview"><video aria-label="Camera preview" muted autoplay playsinline></video><span id="ring" hidden></span></div><p id="cue" role="status">Allow camera access if asked.</p></div><section>'+btn('go','Start Eye Gaze','main')+btn('resume','Show video')+'<select aria-label="Camera" id="lens"></select>'+btn('stop','Stop camera')+'</section>',true);
    const id=epoch,valid=()=>!closed&&epoch===id;
    const lens=$('lens'),go=$('go'),cue=$('cue'),resume=$('resume'),video=main.querySelector('video');
    lens.hidden=resume.hidden=go.hidden=true;
    waiting=true;
-   $('stop').onclick=()=>login();
+   $('stop').onclick=()=>returnFromCamera();
    lens.onchange=()=>{if(lens.value)camera({deviceId:lens.value})};
    go.onclick=()=>{
       if(!valid()||tracker)return;
-      clearTimeout(timer);prepare();go.hidden=lens.hidden=true;$('ring').hidden=false;
+      clearTimeout(timer);if(!aligning)prepare();go.hidden=lens.hidden=true;$('ring').hidden=false;
       cue.textContent='Loading Eye Gaze…';
       tracker=startGaze(video,(text,x)=>{
        if(!valid())return;
        if(cue.textContent!==text)cue.textContent=text;
        $('ring').style.setProperty('--p',x*360+'deg');
-      },()=>{if(valid()&&!document.hidden){stop();byKey(true)}},code=>{
-       if(valid())login((code==='G03'?'Try again in better light.':'Eye tracking could not start. Use your passkey or try again.')+' · '+code);
+      },()=>{if(valid()&&!document.hidden){stop();if(aligning)aligned();else byKey(true)}},code=>{
+       if(valid())returnFromCamera((code==='G03'?'Try again in better light.':'Eye tracking could not start. Use your passkey or try again.')+' · '+code);
       });
    };
    function fail(code){
@@ -231,8 +258,8 @@ function open(ctx){
        C05:/Android/i.test(navigator.userAgent)?'Allow Camera in Chrome site settings and in Android Settings under Apps, Chrome, Permissions.':'Allow camera access in your browser’s website settings and your device privacy settings.',
        C06:'Check that a camera is connected and turned on.',C07:'Close other apps using the camera and retry.',C08:'Camera disconnected.',C09:'No camera permission response. Check site settings.',C10:'Camera paused. Keep this page open.',C11:'Front camera unavailable.',C12:'Check the camera shutter and close other video apps.'
      };
-     login((tip[code]||'Could not open your camera.')+' · '+code);
-     if(['C06','C07','C11','C12','C13'].includes(code)){
+     returnFromCamera((tip[code]||'Could not open your camera.')+' · '+code);
+     if($('start')&&['C06','C07','C11','C12','C13'].includes(code)){
        $('start').insertAdjacentHTML('afterend',btn('alt','Try the default camera'));
        $('alt').onclick=()=>camera({fallback:true});
      }
@@ -244,8 +271,9 @@ function open(ctx){
     playAgain(play){if(valid()){resume.hidden=false;resume.onclick=()=>{resume.hidden=true;play()}}},
     ready(){if(valid()){
       resume.hidden=true;go.hidden=false;
-      cue.textContent='When you see yourself, start Eye Gaze and look at the ring until it fills.';
-      timer=setTimeout(()=>{if(valid())login('Camera turned off. Start again when ready.')},90000)
+      if(aligning)go.textContent='Start tracking';
+      cue.textContent=aligning?'Center your face, then start tracking. Look at the ring until it fills.':'When you see yourself, start Eye Gaze and look at the ring until it fills.';
+      timer=setTimeout(()=>{if(valid())returnFromCamera('Camera turned off. Start again when ready.')},90000)
     }},
     devices(list,value){
      if(!valid()||list.length<2||tracker)return;

@@ -3,7 +3,7 @@
   "version":"1.0.0",
   "private":true,
   "type":"module",
-  "scripts":{"build":"esbuild src/access.js --target=safari15,chrome96 --bundle --legal-comments=inline --loader:.css=text --format=iife --minify --outfile=access.js"},
+  "scripts":{"build":"esbuild src/access.js --target=safari15,chrome96 --bundle --legal-comments=inline --loader:.css=text --format=iife --minify --outfile=access-v2.js"},
   "dependencies":{"@mediapipe/tasks-vision":"0.10.35","@simplewebauthn/browser":"13.3.0"},
   "devDependencies":{"esbuild":"0.25.12"}
 }
