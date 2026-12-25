@@ -4935,6 +4935,9 @@ async def lens_download(request: Request):
 
     except FileNotFoundError:
         return JSONResponse({"error": "lens_installer_not_available"}, status_code=404)
+    except HTTPException:
+        # Preserve the scanner policy hold and fail-closed status at the API boundary.
+        raise
     except Exception as exc:
         log.exception("Lens installer download failed")
         return JSONResponse(
