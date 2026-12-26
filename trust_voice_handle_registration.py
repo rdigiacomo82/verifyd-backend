@@ -54,6 +54,9 @@ def _intent(data):
     if not is_valid_email(email):
         raise HTTPException(422, "Enter a valid email.")
     handle, lower = _validate_handle(data.handle) if data.action == "claim" else ("", "")
+    if data.action == "claim":
+        from protected_handles import guard
+        guard(lower)
     owner = "handle-only:" + hashlib.sha256(email.encode()).hexdigest()
     return email, owner, handle, lower
 
@@ -170,6 +173,8 @@ def _activation_intent(data: ActivationRequest):
     if email in _RESERVED_REVIEW_EMAILS:
         raise HTTPException(403, detail={"error": "personal_verified_account_required"})
     _, lower = _validate_handle(data.handle)
+    from protected_handles import guard
+    guard(lower)
     return email, "handle-only:" + hashlib.sha256(email.encode()).hexdigest(), lower
 
 

@@ -34,6 +34,8 @@ log = logging.getLogger("verifyd.trust_voice.identity")
 
 router = APIRouter(prefix="/trust-voice", tags=["Trust Voice"])
 router.include_router(trust_voice_admin_router)
+import protected_handles as org_handles
+router.include_router(org_handles.router)
 
 FEATURE_VERSION = "0.1.0"
 _HANDLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,23}$")
@@ -264,6 +266,9 @@ def _ensure_identity_schema() -> None:
         END; $install$""")
 
 
+        org_handles.install(cur)
+
+
 def _public_identity(row: dict) -> dict:
     handle = (row.get("handle") or "").strip()
     emoji = (row.get("display_emoji") or "").strip()
@@ -379,6 +384,8 @@ def handle_availability(handle: str):
             "SELECT 1 FROM verifyd_identities WHERE handle_lower = %s LIMIT 1",
             (handle_lower,),
         )
+        if org_handles.protected(conn.cursor(), handle_lower):
+            return {"handle": f"@{display_handle}", "available": False, **org_handles.referral(handle_lower)}
         exists = bool(cur.fetchone()) or _handle_history_reserved(cur, handle_lower) or _school_managed_handle_reserved(cur, handle_lower)
 
     return {
@@ -421,6 +428,7 @@ def claim_identity(payload: ClaimIdentityRequest):
         raise HTTPException(status_code=400, detail={"error": "invalid_email"})
 
     handle, handle_lower = _validate_handle(payload.handle)
+    org_handles.guard(handle_lower)
     display_name = _validate_display_name(payload.display_name)
     display_emoji = _validate_display_emoji(payload.display_emoji)
 

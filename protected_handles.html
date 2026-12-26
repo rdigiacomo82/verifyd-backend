@@ -1,0 +1,35 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VeriFYD • Organization handles</title>
+<style>
+*{box-sizing:border-box}body{background:#f2f7fa;color:#142640;font:17px/1.5 system-ui;margin:0}
+main{max-width:760px;margin:4vh auto;background:white;padding:clamp(18px,5vw,44px);border-radius:20px}
+h1{line-height:1.1;font-size:clamp(27px,5vw,40px)}strong{color:#006553}
+label{display:block;margin:16px 0;font-weight:600}input,textarea,select,button{font:inherit;color:inherit;padding:12px;border:1px solid #7a91a3;border-radius:9px;width:100%;background:white}input[type=checkbox]{width:auto}
+button{cursor:pointer;background:#075d53;color:white;border:0;width:auto;margin:4px 6px 4px 0}button:disabled{opacity:.6}
+article{border-top:1px solid #bcccd9;padding:20px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
+#notice{position:sticky;bottom:0;background:#e1f6f2;padding:14px;overflow-wrap:anywhere}#notice:empty{display:none}
+</style><main><strong>VeriFYD / Handle</strong><h1 id="title">Request an organization handle</h1>
+<section id="applicant"><p>Only authorized adult representatives may apply. A work email code confirms mailbox access. VeriFYD reviews your authority before activation.</p>
+<form id="application"><label>Requested handle<input name="handle" required pattern="@?[A-Za-z][A-Za-z0-9_]{2,23}" placeholder="@Organization"></label>
+<label>Work email<input name="email" required type="email"></label>
+<div id="details">
+<label>Legal organization name<input name="organization" required maxlength="140"></label>
+<label>Organization type<select name="category"><option>Business</option><option>Government</option><option>Education</option><option>Healthcare</option><option>Nonprofit</option><option>Other</option></select></label>
+<label>Official website matching your email domain<input type="url" name="website" required placeholder="https://example.org"></label>
+<label>Your full name<input name="representative" required></label><label>Your role<input name="role" required></label>
+<label>Business phone<input name="phone" type="tel" required></label><label>Country and jurisdiction<input name="jurisdiction" required></label>
+<label>Registration number, if applicable<input name="registration"></label>
+<label>Authority and supporting records<textarea rows="5" required name="evidence" maxlength="2500" placeholder="Describe your authorization and include public registry, trademark or agency references."></textarea></label>
+<p>VeriFYD stores your application for administrative review. Do not include personal IDs, credentials, financial details or private document links. For corrections contact support@vfvid.com.</p></div>
+<label><input type="checkbox" name="authorized" required> I am 18 or older and authorized to represent this organization.</label>
+<button type="button" id="code">Send work email code</button>
+<label>Six-digit code<input name="code" required inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"></label>
+<button id="submit">Submit for review</button></form></section>
+<section id="review" hidden><label>Administrator key<input type="password" id="key" autocomplete="off"></label>
+<button id="sendReview">Send code to support@vfvid.com</button>
+<label>Review code<input id="reviewCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
+<button id="load">Open review queue</button><button id="lock">Lock</button>
+<div id="panel" hidden><label>Protect another handle<input id="reserve"></label><button id="protect">Reserve name</button>
+<p>Check the legal entity and representative independently. Matching email and website domains alone do not prove authority. Treat all submitted links as untrusted.</p>
+<div id="cases"></div><h2>Existing matches for review</h2><p id="audit"></p></div></section>
+<p id="notice" role="status"></p></main><script src="/trust-voice/organization/ui.js"></script></html>
