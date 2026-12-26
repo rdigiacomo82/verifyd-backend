@@ -1,7 +1,7 @@
 name: Protected organization checks
 on:
   pull_request:
-    paths: ['protected_handles.*','trust_voice_identity.py','trust_voice_handle_registration.py','check_protected_org.py','.github/workflows/protected-organizations.yml']
+    paths: ['protected_handles.*','org_sources.py','trust_voice_identity.py','trust_voice_handle_registration.py','check_protected_org.py','.github/workflows/protected-organizations.yml']
 permissions:
   contents: read
 jobs:

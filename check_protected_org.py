@@ -87,4 +87,30 @@ with TestClient(app) as client:
         cur=conn.cursor()
         cur.execute("SELECT organization_verified FROM verifyd_identities WHERE handle_lower='verizon'")
         assert cur.fetchone()['organization_verified'] is False
+    import org_sources, secrets
+    assert not ident.handle_availability('JetBlue_2027')['available']
+    assert not ident.handle_availability('NorthwellHealth22')['available']
+    assert 'sampleholdings' in set(org_sources.aliases('Sample Holdings, Inc.'))
+    assert not list(org_sources.aliases('123'))
+    from unittest.mock import patch
+    with patch.object(org_sources,'fetch',return_value=['samplebank']) as source:
+        org_sources.refresh('FDIC')
+        org_sources.refresh('FDIC')
+        source.assert_called_once()
+    assert not ident.handle_availability('SampleBank87')['available']
+    assert client.get(path+'/cases',headers=auth).json()['total']>400
+    pwd=secrets.token_urlsafe(32)
+    change={'X-New-Review-Password':pwd}
+    assert client.post(path+'/review-password',headers=change).status_code==401
+    assert client.post(path+'/review-password',headers={**change,'X-Review-Session':auth['X-Review-Session']}).status_code==401
+    post('/review-password',{},dict(auth,**change))
+    assert client.get(path+'/cases',headers=auth).status_code==401
+    login={'X-Review-Password':pwd}
+    assert client.post(path+'/review-code',headers={'X-Review-Password':'wrong'}).status_code==401
+    post('/review-code',{},login)
+    assert client.get(path+'/cases',headers=login).status_code==401
+    session={'X-Review-Session':post('/review-session',{'code':'121212'},login)['token']}
+    assert client.get(path+'/cases',headers=session).status_code==200
+    post('/review-lock',{},session)
+    assert client.get(path+'/cases',headers=session).status_code==401
 print('Organization checks passed')

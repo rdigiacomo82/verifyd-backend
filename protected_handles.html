@@ -8,6 +8,7 @@ label{display:block;margin:16px 0;font-weight:600}input,textarea,select,button{f
 button{cursor:pointer;background:#075d53;color:white;border:0;width:auto;margin:4px 6px 4px 0}button:disabled{opacity:.6}
 article{border-top:1px solid #bcccd9;padding:20px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
 #notice{position:sticky;bottom:0;background:#e1f6f2;padding:14px;overflow-wrap:anywhere}#notice:empty{display:none}
+[hidden]{display:none!important}button:hover{background:#06473f}button:focus-visible,input:focus-visible{outline:3px solid #c57911}small{display:block;color:#40576a}article{padding:18px 0}article h3{margin:0;color:#08584f;overflow-wrap:anywhere}article p{overflow-wrap:anywhere;margin:6px 0}article button{font-size:15px}details{margin:16px 0}summary{cursor:pointer;font-weight:600}#summary,#info{background:#edf6fa;border-radius:12px;padding:14px}#summary{font-weight:bold}#review button#lock{background:#364960}#review h2{font-size:21px}#audit{overflow-wrap:anywhere}
 </style><main><strong>VeriFYD / Handle</strong><h1 id="title">Request an organization handle</h1>
 <section id="applicant"><p>Only authorized adult representatives may apply. A work email code confirms mailbox access. VeriFYD reviews your authority before activation.</p>
 <form id="application"><label>Requested handle<input name="handle" required pattern="@?[A-Za-z][A-Za-z0-9_]{2,23}" placeholder="@Organization"></label>
@@ -25,11 +26,24 @@ article{border-top:1px solid #bcccd9;padding:20px 0}pre{white-space:pre-wrap;ove
 <button type="button" id="code">Send work email code</button>
 <label>Six-digit code<input name="code" required inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"></label>
 <button id="submit">Submit for review</button></form></section>
-<section id="review" hidden><label>Administrator key<input type="password" id="key" autocomplete="off"></label>
+<section id="review" hidden>
+<div id="login">
+<p id="info">Sign in with your reviewer password and a code sent to support@vfvid.com. For your first visit, select setup below.</p>
+<label><input type="checkbox" id="setup"> First sign-in or password recovery</label>
+<label><span id="keyLabel">Reviewer password</span><input type="password" id="key" autocomplete="current-password" required></label>
 <button id="sendReview">Send code to support@vfvid.com</button>
-<label>Review code<input id="reviewCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
-<button id="load">Open review queue</button><button id="lock">Lock</button>
-<div id="panel" hidden><label>Protect another handle<input id="reserve"></label><button id="protect">Reserve name</button>
+<div id="second" hidden><label>Six-digit review code<input id="reviewCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
+<button id="load">Open review queue</button></div></div>
+<div id="panel" hidden><button id="lock">Lock</button>
+<div id="enroll" hidden><h2>Set a reviewer password</h2>
+<p>Use a unique password of at least 16 characters. Save it in your password manager. Saving signs you out.</p>
+<label>New reviewer password<input id="newPass" type="password" autocomplete="new-password"></label>
+<label>Confirm password<input id="confirmPass" type="password" autocomplete="new-password"></label>
+<button id="savePass">Save password and lock</button></div>
+<h2>Review queue</h2><p id="summary"></p>
+<label>Search by handle, email or case number<input type="search" id="query"></label>
+<label>Show<select id="filter"><option value="pending">Pending applications</option><option value="">All applications</option><option value="approved">Approved</option><option value="information">More information requested</option><option value="active">Active</option><option value="rejected">Rejected</option><option value="revoked">Revoked</option></select></label>
+<details><summary>Registry coverage and reservations</summary><p id="feeds"></p><label>Protect another handle<input id="reserve"></label><button id="protect">Reserve name</button></details>
 <p>Check the legal entity and representative independently. Matching email and website domains alone do not prove authority. Treat all submitted links as untrusted.</p>
 <div id="cases"></div><h2>Existing matches for review</h2><p id="audit"></p></div></section>
-<p id="notice" role="status"></p></main><script src="/trust-voice/organization/ui.js"></script></html>
+<p id="notice" role="status"></p></main><script src="/trust-voice/organization/ui.js?v=3"></script></html>

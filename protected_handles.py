@@ -1,7 +1,8 @@
 """Organization claims. Only a reviewed, email-bound activation can allocate a protected identity."""
 import hashlib
 import re
-import uuid
+import uuid, hmac, secrets, os
+import org_sources
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -23,7 +24,15 @@ async def startup(app):
     from trust_voice_identity import _ensure_identity_schema, _feature_enabled
     if _feature_enabled():
         await asyncio.to_thread(_ensure_identity_schema)
-    yield
+    worker = None
+    if _feature_enabled() and os.getenv('VF_ORG_ISOLATED_TEST') != 'yes':
+        worker=asyncio.create_task(org_sources.synchronize())
+    try:
+        yield
+    finally:
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker,return_exceptions=True)
 
 router = APIRouter(prefix="/organization",lifespan=startup)
 SUPPORT = "support@vfvid.com"
@@ -39,10 +48,16 @@ samsung adobe intel ibm oracle cisco uber airbnb nike adidas coca_cola pepsi
 redcross unicef unitednations harvard mit stanford nyu mayoclinic paddlezlam""".split()
 
 def install(cur):
-    cur.execute("SELECT to_regprocedure('vf_org_candidates_v2(text)') AS installed")
+    cur.execute("SELECT to_regclass('vf_org_reviewer') AS installed")
     if cur.fetchone()["installed"]:
         return
     cur.execute("""
+    CREATE TABLE IF NOT EXISTS vf_org_reviewer(
+      id int PRIMARY KEY CHECK(id=1), salt text, verifier text,
+      failures int DEFAULT 0, next_try timestamptz);
+    INSERT INTO vf_org_reviewer(id) VALUES(1) ON CONFLICT DO NOTHING;
+    CREATE TABLE IF NOT EXISTS vf_org_updates(source text PRIMARY KEY,attempt timestamptz,
+      updated timestamptz, entries int);
     CREATE TABLE IF NOT EXISTS vf_org_names(name text PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS vf_org_requests(
       id text PRIMARY KEY, name text NOT NULL, email text NOT NULL, evidence jsonb NOT NULL,
@@ -103,7 +118,7 @@ def install(cur):
       END IF;
     END $$;
     """)
-    cur.execute("INSERT INTO vf_org_names SELECT unnest(%s::text[]) ON CONFLICT DO NOTHING",(SEEDS,))
+    cur.execute("INSERT INTO vf_org_names SELECT unnest(%s::text[]) ON CONFLICT DO NOTHING",(sorted(set(SEEDS+org_sources.EXTRA)),))
 
 def protected(cur,name):
     cur.execute("SELECT vf_is_protected(%s) AS protected",(name,))
@@ -124,7 +139,31 @@ def guard(name):
 def admin_key(x_verifyd_admin_key: str = Header(default="",alias="X-VeriFYD-Admin-Key")):
     _require_admin(x_verifyd_admin_key)
 
-@router.post("/review-code",dependencies=[Depends(admin_key)])
+def derive(value,salt):
+    return hashlib.pbkdf2_hmac("sha256",value.encode(),bytes.fromhex(salt),600000).hex()
+
+def reviewer(x_verifyd_admin_key: str = Header(default="",alias="X-VeriFYD-Admin-Key"),
+             password: str = Header(default="",alias="X-Review-Password")):
+    if x_verifyd_admin_key:
+        _require_admin(x_verifyd_admin_key)
+        return
+    if not password or len(password)>256:
+        raise HTTPException(401,"Enter your reviewer password or use initial setup.")
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT salt,verifier FROM vf_org_reviewer WHERE id=1
+            AND (next_try IS NULL OR next_try<=now()) FOR UPDATE""")
+        row=cur.fetchone()
+        if not row:
+            raise HTTPException(429,"Try later or use administrator recovery.")
+        if row['salt'] and hmac.compare_digest(derive(password,row['salt']),row['verifier']):
+            cur.execute("UPDATE vf_org_reviewer SET failures=0,next_try=NULL WHERE id=1")
+            return
+        cur.execute("""UPDATE vf_org_reviewer SET failures=failures+1,
+           next_try=CASE WHEN failures>=4 THEN now()+interval '15 minutes' ELSE NULL END WHERE id=1""")
+    raise HTTPException(401,"Check your reviewer password or use initial setup.")
+
+@router.post("/review-code",dependencies=[Depends(reviewer)])
 def review_code():
     from trust_voice_handle_registration import _send_challenge
     return _send_challenge(SUPPORT,"org-review:owner","org-review","owner")
@@ -132,7 +171,7 @@ def review_code():
 class ReviewCode(BaseModel):
     code: str = Field(pattern=r"^[0-9]{6}$")
 
-@router.post("/review-session",dependencies=[Depends(admin_key)])
+@router.post("/review-session",dependencies=[Depends(reviewer)])
 def review_session(data: ReviewCode):
     from trust_voice_handle_registration import _ensure_challenges
     _ensure_challenges()
@@ -151,7 +190,7 @@ def review_session(data: ReviewCode):
             return JSONResponse({"token":token},headers={"Cache-Control":"no-store"})
     raise HTTPException(401,"Invalid or expired review code.")
 
-def owner(admin=Depends(admin_key),session: str = Header(default="",alias="X-Review-Session")):
+def owner(session: str = Header(default="",alias="X-Review-Session")):
     if not session:
         raise HTTPException(401,"Review session required.")
     with get_db() as conn:
@@ -161,6 +200,26 @@ def owner(admin=Depends(admin_key),session: str = Header(default="",alias="X-Rev
             (hashlib.sha256(session.encode()).hexdigest(),))
         if not cur.fetchone():
             raise HTTPException(401,"Review session expired. Request a new code.")
+
+@router.post("/review-password",dependencies=[Depends(admin_key),Depends(owner)])
+def configure(password: str = Header(default="",alias="X-New-Review-Password")):
+    if not 16<=len(password)<=256 or not password.isascii() or password.strip()!=password or password==os.getenv("ADMIN_KEY"):
+        raise HTTPException(422,"Choose a distinct 16–256 character password using standard keyboard characters.")
+    salt=secrets.token_hex(24)
+    verifier=derive(password,salt)
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""UPDATE vf_org_reviewer SET salt=%s,verifier=%s,failures=0,next_try=NULL WHERE id=1""",(salt,verifier))
+        cur.execute("DELETE FROM verifyd_handle_challenges WHERE owner_key='org-review:owner'")
+        cur.execute("INSERT INTO vf_org_log(action,name) VALUES('reviewer-password','owner')")
+    return {"message":"Reviewer password saved. Sign in again with your new password."}
+
+@router.post("/review-lock",dependencies=[Depends(owner)])
+def lock(session: str = Header(default="",alias="X-Review-Session")):
+    with get_db() as conn:
+        conn.cursor().execute("""DELETE FROM verifyd_handle_challenges WHERE owner_key='org-review:owner'
+          AND action='org-session' AND digest=%s""",(hashlib.sha256(session.encode()).hexdigest(),))
+    return {"locked":True}
 
 class Contact(BaseModel):
     handle: str = Field(max_length=25)
@@ -286,9 +345,13 @@ def cases():
         cur=conn.cursor()
         cur.execute("SELECT id,name,email,evidence,state,notified FROM vf_org_requests ORDER BY created DESC")
         rows=cur.fetchall()
+        cur.execute("SELECT count(*) AS n FROM vf_org_names")
+        total=cur.fetchone()['n']
+        cur.execute("SELECT source,entries,updated::text AS updated FROM vf_org_updates ORDER BY source")
+        feeds=[dict(r) for r in cur.fetchall()]
         cur.execute("""SELECT handle_lower FROM verifyd_identities WHERE vf_is_protected(handle_lower)
           AND NOT organization_verified ORDER BY handle_lower""")
-        return JSONResponse({"cases":[dict(r) for r in rows],"audit":[r["handle_lower"] for r in cur.fetchall()]},
+        return JSONResponse({"total":total,"feeds":feeds,"cases":[dict(r) for r in rows],"audit":[r["handle_lower"] for r in cur.fetchall()]},
                             headers={"Cache-Control":"no-store"})
 
 class Decision(BaseModel):
@@ -356,4 +419,4 @@ def page():
 def script():
     from fastapi.responses import Response
     return Response(Path(__file__).with_name("protected_handles.js").read_text(encoding="utf8"),
-                    media_type="application/javascript",headers={"X-Content-Type-Options":"nosniff"})
+                    media_type="application/javascript",headers={"X-Content-Type-Options":"nosniff","Cache-Control":"no-store"})
