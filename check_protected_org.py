@@ -34,8 +34,15 @@ path='/trust-voice/organization'
 auth={'X-VeriFYD-Admin-Key':'test-only'}
 with TestClient(app) as client:
     ident._ensure_identity_schema()
-    for name in ['@Verizon','IRS','Veriz0n','IRS_Support','Apple','NYCPS']:
+    for name in ['@Verizon','IRS','Veriz0n','IRS_Support','Apple','NYCPS',
+                 '@Verizon22','Verizon_22','Veriz0n12345','Verizon22Support','IRS_Support2026','Official22Verizon']:
         assert ident.handle_availability(name)['available'] is False
+    with db() as conn:
+        cur=conn.cursor()
+        assert org.protected(cur,'22Verizon')
+        cur.execute("INSERT INTO vf_org_names(name) VALUES ('SampleBrand') ON CONFLICT DO NOTHING")
+        assert org.protected(cur,'SampleBrand_2027')
+        assert not org.protected(cur,'SampleBrandy22')
     assert ident.handle_availability('RobertGolf82')['available']
     assert client.get(path).status_code==200
     assert client.get(path+'/cases').status_code==401
