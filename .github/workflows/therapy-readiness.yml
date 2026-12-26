@@ -1,0 +1,40 @@
+name: Confirm public Therapy trial readiness and anonymous sign-in protection
+on:
+  push:
+    branches: ['qa/therapy-readiness-20261226']
+    paths: ['.github/workflows/therapy-readiness.yml']
+permissions: {}
+jobs:
+  readiness:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check published health endpoints with no account or purchase
+        run: |
+          node <<'JS'
+          const assert=require('node:assert/strict');
+          const base='https://verifyd-backend.onrender.com/trust-voice/therapy/lifetime/';
+          const get=path=>fetch(base+path,{method:'GET',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(12000)});
+          (async()=>{
+            let matches=0;
+            for(let i=0;i<40;i++){
+              const a=await get('readiness');
+              assert.equal(a.status,200);
+              const state=(await a.json()).state;
+              assert(['closed','test_only','trial_signups'].includes(state));
+              console.log('Android trial readiness',state);
+              if(state==='trial_signups'){
+                const clock=await get('apple-clock');
+                assert.equal(clock.status,200);
+                assert(Math.abs((await clock.json()).unix_seconds*1000-Date.now())<120000);
+                const anon=await get('status');
+                console.log('Apple clock within tolerance. Anonymous access check',anon.status);
+                assert.equal(anon.status,401);
+                if(++matches>=3)return;
+              }else matches=0;
+              await new Promise(r=>setTimeout(r,15000));
+            }
+            process.exitCode=1;
+          })().catch(()=>{console.error('Readiness not confirmed');process.exitCode=1;});
+          JS
