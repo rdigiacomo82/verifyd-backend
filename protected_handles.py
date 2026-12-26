@@ -103,10 +103,46 @@ def guard(name):
         if protected(conn.cursor(),name):
             raise HTTPException(409,referral(name))
 
-def owner(x_verifyd_admin_key: str = Header(default="",alias="X-VeriFYD-Admin-Key")):
+def admin_key(x_verifyd_admin_key: str = Header(default="",alias="X-VeriFYD-Admin-Key")):
     _require_admin(x_verifyd_admin_key)
-    from trust_voice_identity import _ensure_identity_schema
-    _ensure_identity_schema()
+
+@router.post("/review-code",dependencies=[Depends(admin_key)])
+def review_code():
+    from trust_voice_handle_registration import _send_challenge
+    return _send_challenge(SUPPORT,"org-review:owner","org-review","owner")
+
+class ReviewCode(BaseModel):
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+@router.post("/review-session",dependencies=[Depends(admin_key)])
+def review_session(data: ReviewCode):
+    from trust_voice_handle_registration import _ensure_challenges
+    _ensure_challenges()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""UPDATE verifyd_handle_challenges SET attempts=attempts+1 WHERE
+            owner_key='org-review:owner' AND action='org-review' AND attempts<5
+            AND sent_at>now()-interval '10 minutes' RETURNING digest""")
+        challenge=cur.fetchone()
+        if challenge and matches_otp(challenge["digest"],data.code):
+            import secrets
+            token=secrets.token_urlsafe(32)
+            cur.execute("""UPDATE verifyd_handle_challenges SET action='org-session',digest=%s,
+                sent_at=now() WHERE owner_key='org-review:owner'""",
+                (hashlib.sha256(token.encode()).hexdigest(),))
+            return JSONResponse({"token":token},headers={"Cache-Control":"no-store"})
+    raise HTTPException(401,"Invalid or expired review code.")
+
+def owner(admin=Depends(admin_key),session: str = Header(default="",alias="X-Review-Session")):
+    if not session:
+        raise HTTPException(401,"Review session required.")
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT 1 FROM verifyd_handle_challenges WHERE owner_key='org-review:owner'
+            AND action='org-session' AND digest=%s AND sent_at>now()-interval '10 minutes'""",
+            (hashlib.sha256(session.encode()).hexdigest(),))
+        if not cur.fetchone():
+            raise HTTPException(401,"Review session expired. Request a new code.")
 
 class Contact(BaseModel):
     handle: str = Field(max_length=25)
