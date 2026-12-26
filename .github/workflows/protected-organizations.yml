@@ -1,0 +1,29 @@
+name: Protected organization checks
+on:
+  pull_request:
+    paths: ['protected_handles.*','trust_voice_identity.py','trust_voice_handle_registration.py','check_protected_org.py','.github/workflows/protected-organizations.yml']
+permissions:
+  contents: read
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: vf_org_test
+          POSTGRES_PASSWORD: isolated
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install fastapi==0.165.1 'httpx<1' psycopg2-binary
+      - run: node --check protected_handles.js && python check_protected_org.py
+        env:
+          VF_ORG_ISOLATED_TEST: 'yes'
