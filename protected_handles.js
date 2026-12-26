@@ -1,4 +1,5 @@
 'use strict';
+let reviewSession='';
 const el=id=>document.getElementById(id);
 const params=new URLSearchParams(location.search);
 const base='/trust-voice/organization';
@@ -18,6 +19,7 @@ if(params.has('review')){
 async function api(path,data,admin=false){
   const headers={'Content-Type':'application/json'};
   if(admin)headers['X-VeriFYD-Admin-Key']=el('key').value;
+  if(admin&&reviewSession)headers['X-Review-Session']=reviewSession;
   const res=await fetch(base+path,{method:data?'POST':'GET',headers,body:JSON.stringify(data),cache:'no-store',redirect:'error'});
   const out=await res.json();
   if(!res.ok)throw Error(typeof out.detail==='string'?out.detail:out.detail?.message||'Check your information and permissions.');
@@ -69,6 +71,15 @@ function decision(action,target,msg){
     await loadCases();return result.message;
   });
 }
-el('load').onclick=()=>run(loadCases);
+el('sendReview').onclick=()=>run(async()=>{
+  await api('/review-code',{},true);
+  return 'Check support@vfvid.com for a six-digit code.';
+});
+el('load').onclick=()=>run(async()=>{
+  reviewSession=(await api('/review-session',{code:el('reviewCode').value},true)).token;
+  el('reviewCode').value='';
+  setTimeout(()=>location.reload(),600000);
+  await loadCases();
+});
 el('lock').onclick=()=>location.reload();
 el('protect').onclick=()=>{const name=el('reserve').value.trim().replace(/^@/,'').toLowerCase();decision('reserve',name,'Protect @'+name+'?')};
