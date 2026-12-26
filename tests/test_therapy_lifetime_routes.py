@@ -121,6 +121,29 @@ class RouteTest(unittest.TestCase):
             return {}
         self.assertEqual(method,"GET")
         return dict(self.purchase)
+    def test_explicit_ordinary_verified_trial_and_legacy_protection(self):
+        env={"VERIFYD_THERAPY_LIFETIME_TRIAL_SIGNUPS":"1"}
+        with patch.dict(os.environ,env), patch.object(app,"_identity",lambda token:{
+            "id":token,"status":"active","email_verified":True,"email_lower":"fixture@example.invalid"}):
+            self.assertEqual(app.readiness(Response())["state"],"trial_signups")
+            before=app.status("trial-account")
+            self.assertTrue(before["trial_only"] and before["can_start_trial"])
+            self.assertEqual(before["state"],"not_started")
+            self.assertEqual(app.status("trial-account")["state"],"not_started")
+            expiry=app.start("trial-account")["expires_at"]
+            self.assertEqual(app.start("trial-account")["expires_at"],expiry)
+            self.assertEqual(app.status("trial-account")["state"],"trial")
+            self.db.age("trial-account",2160)
+            self.assertEqual(app.status("trial-account")["state"],"unavailable")
+            self.assertFalse(app.start("trial-account")["can_start_trial"])
+            with self.assertRaises(HTTPException) as err:
+                app.verify(self.claim,"trial-account")
+            self.assertEqual(err.exception.status_code,403)
+            self.assertFalse(self.calls)
+            self.db.grant("legacy")
+            self.assertEqual(app.start("legacy")["state"],"permanent")
+            self.assertEqual(app.status("legacy")["legacy"],True)
+
     def test_trial_expiration_and_repeated_start(self):
         self.assertEqual(app.status("test-a")["state"],"not_started")
         self.assertEqual(app.start("test-a")["state"],"trial")

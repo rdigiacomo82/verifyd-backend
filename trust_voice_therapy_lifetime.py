@@ -2,6 +2,7 @@
 Disabled until storefront, legacy purchase migration and device QA are verified.
 No subscription product, payment initiation, or client-supplied access time.
 """
+import hashlib
 import hmac
 import logging
 import base64
@@ -85,6 +86,7 @@ def startup_catalog_preflight():
     if not _flag("VERIFYD_THERAPY_LIFETIME_CATALOG_PREFLIGHT"):
         return
     log = logging.getLogger(__name__)
+    _owner_diagnostic(log)
     try:
         if not _credentials_configured():
             log.warning("THERAPY_LIFETIME_CATALOG_PREFLIGHT RESULT=FAIL REASON=CONFIGURATION")
@@ -109,6 +111,53 @@ def _test_ids():
     return {x.strip() for x in os.getenv("VERIFYD_THERAPY_LIFETIME_TEST_IDS", "").split(",") if x.strip()}
 
 
+def _test_owner_digest():
+    """One private fallback when no immutable tester IDs have been configured."""
+    digest = os.getenv("VERIFYD_THERAPY_LIFETIME_TEST_OWNER_SHA256", "").strip().lower()
+    return digest if re.fullmatch(r"[0-9a-f]{64}", digest) else ""
+
+
+def _owner_diagnostic(log):
+    """Compare the optional handle without making it an access requirement."""
+    owner = _test_owner_digest()
+    handle = os.getenv("VERIFYD_THERAPY_LIFETIME_TEST_HANDLE_SHA256", "").strip().lower()
+    if (_flag("VERIFYD_THERAPY_LIFETIME_PUBLIC") or not owner
+            or not re.fullmatch(r"[0-9a-f]{64}", handle)):
+        return
+    try:
+        # PostgreSQL built-ins only. Return a single boolean, never account fields.
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("""SELECT EXISTS (
+                SELECT 1 FROM verifyd_identities
+                WHERE status = 'active' AND email_verified IS TRUE
+                  AND encode(sha256(convert_to(email_lower, 'UTF8')), 'hex') = %s
+                  AND encode(sha256(convert_to(handle_lower, 'UTF8')), 'hex') = %s
+            ) AS matched""", (owner, handle))
+            matched = cur.fetchone()["matched"]
+        log.warning("THERAPY_LIFETIME_OWNER_PREFLIGHT MATCH=%s", "true" if matched else "false")
+    except Exception:
+        # A diagnostic cannot grant access, block sign-in or leak database details.
+        log.warning("THERAPY_LIFETIME_OWNER_PREFLIGHT RESULT=UNAVAILABLE")
+
+
+def _verified_email(actor):
+    # Only the current row returned by the existing bearer-session verifier.
+    # Never accept an email, hash, account ID or verification flag from a client.
+    email = actor.get("email_lower")
+    if (actor.get("status") != "active" or actor.get("email_verified") is not True
+            or not isinstance(email, str)):
+        return ""
+    normalized = email.strip().lower()
+    return normalized if re.fullmatch(r"[^@\s]+@[^@\s]+", normalized) else ""
+
+
+def _verified_owner(actor):
+    expected, email = _test_owner_digest(), _verified_email(actor)
+    return bool(expected and email and hmac.compare_digest(
+        hashlib.sha256(email.encode("utf-8")).hexdigest(), expected))
+
+
 def _mode():
     if not _configured():
         return "closed"
@@ -116,7 +165,9 @@ def _mode():
         if not _flag("VERIFYD_THERAPY_LIFETIME_LEGACY_MIGRATION_READY"):
             return "closed"
         return "public_configured"
-    return "test_only" if _test_ids() else "closed"
+    if _flag("VERIFYD_THERAPY_LIFETIME_TRIAL_SIGNUPS"):
+        return "trial_signups"
+    return "test_only" if _test_ids() or _test_owner_digest() else "closed"
 
 
 @router.get("/readiness")
@@ -126,7 +177,7 @@ def readiness(response: Response):
     return {"state": _mode()}
 
 
-def _actor(authorization):
+def _authorized_actor(authorization, *, trial_request=False):
     actor = _identity(authorization)
     identity = str(actor.get("id") or "")
     if not identity:
@@ -134,9 +185,16 @@ def _actor(authorization):
     mode = _mode()
     if mode == "closed":
         raise HTTPException(503, "Therapy lifetime billing is not ready")
-    if mode == "test_only" and identity not in _test_ids():
-        raise HTTPException(403, "Therapy lifetime billing is not enabled for this account")
-    return identity
+    ids = _test_ids()
+    if identity in ids:
+        return identity, "tester"
+    if mode == "public_configured":
+        return identity, "public"
+    if not ids and _verified_owner(actor):
+        return identity, "tester"
+    if trial_request and mode == "trial_signups" and _verified_email(actor):
+        return identity, "trial_only"
+    raise HTTPException(403, "Therapy lifetime billing is not enabled for this account")
 
 
 def _schema():
@@ -167,24 +225,35 @@ def _status(cur, identity):
     return {"state": "trial" if row["active"] else "expired", "expires_at": row["expires"].isoformat()}
 
 
+def _trial_response(result, access):
+    if access != "trial_only":
+        return result
+    response = {**result, "trial_only": True, "can_start_trial": result["state"] == "not_started"}
+    if result["state"] == "expired":
+        # Older clients interpret expired as an invitation to launch Play checkout.
+        response.update(state="unavailable",
+                        notice="Your 90-day trial has ended. Purchases are not available yet.")
+    return response
+
+
 @router.get("/status")
 def status(authorization: Optional[str] = Header(None)):
-    identity = _actor(authorization)
+    identity, access = _authorized_actor(authorization, trial_request=True)
     _schema()
     with get_db() as conn:
         result = _status(conn.cursor(), identity)
-    return {**result, "account": _obfuscated_id(identity), "product": PRODUCT, "trial_days": DAYS}
+    return {**_trial_response(result, access), "account": _obfuscated_id(identity), "product": PRODUCT, "trial_days": DAYS}
 
 
 @router.post("/start")
 def start(authorization: Optional[str] = Header(None)):
-    identity = _actor(authorization)
+    identity, access = _authorized_actor(authorization, trial_request=True)
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
         if _status(cur, identity)["state"] == "not_started":
             cur.execute("INSERT INTO therapy_lifetime_trials(identity_id) VALUES (%s) ON CONFLICT DO NOTHING", (identity,))
-        return _status(cur, identity)
+        return _trial_response(_status(cur, identity), access)
 
 
 def _product_url(token):
@@ -208,10 +277,10 @@ def _validated_purchase(resource, expected, test_allowed):
 
 @router.post("/verify")
 def verify(claim: Claim, authorization: Optional[str] = Header(None)):
-    identity = _actor(authorization)
+    identity, access = _authorized_actor(authorization)
+    test_allowed = access == "tester"
     url = _product_url(claim.purchase_token)
     purchase = _play_call("GET", url)
-    test_allowed = identity in _test_ids()
     if not _validated_purchase(purchase, _obfuscated_id(identity), test_allowed):
         raise HTTPException(403, "No verified permanent purchase for this account")
     _schema()
