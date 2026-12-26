@@ -56,6 +56,11 @@ with TestClient(app) as client:
     mail.return_value=False
     post('/submit',body)
     assert mail.call_args.args[0]['to']==['support@vfvid.com']
+    assert client.get(path+'/cases',headers=auth).status_code==401
+    post('/review-code',{},auth)
+    assert client.post(path+'/review-session',json={'code':'000000'},headers=auth).status_code==401
+    auth['X-Review-Session']=post('/review-session',{'code':'121212'},auth)['token']
+    assert client.post(path+'/review-session',json={'code':'121212'},headers=auth).status_code==401
     case=client.get(path+'/cases',headers=auth).json()['cases'][0]
     assert not case['notified']
     mail.return_value=True
