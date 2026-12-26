@@ -18,7 +18,10 @@ if(params.has('review')){
 }
 async function api(path,data,admin=false){
   const headers={'Content-Type':'application/json'};
-  if(admin)headers['X-VeriFYD-Admin-Key']=el('key').value;
+  if(admin && (!reviewSession || path==='/review-password')){
+    headers[el('setup').checked?'X-VeriFYD-Admin-Key':'X-Review-Password']=el('key').value;
+    if(path==='/review-password')headers['X-New-Review-Password']=el('newPass').value;
+  }
   if(admin&&reviewSession)headers['X-Review-Session']=reviewSession;
   const res=await fetch(base+path,{method:data?'POST':'GET',headers,body:JSON.stringify(data),cache:'no-store',redirect:'error'});
   const out=await res.json();
@@ -46,14 +49,25 @@ form.onsubmit=e=>{e.preventDefault();run(async()=>{
 })};
 async function loadCases(){
   const data=await api('/cases',undefined,true);
+  el('login').hidden=true;
   el('panel').hidden=false;
+  el('enroll').hidden=!el('setup').checked;
+  if(!el('setup').checked)el('key').value='';
+  el('summary').textContent=data.cases.filter(x=>x.state==='pending').length+' pending · '+data.cases.length+' total applications · '+data.total+' reserved names';
+  el('feeds').textContent=data.feeds.map(x=>x.source+' — '+(x.updated?x.entries+' aliases checked on '+x.updated:'awaiting first successful import')).join(' · ')||'Awaiting imports';
   el('audit').textContent=data.audit.map(x=>'@'+x).join(', ')||'No matches';
   el('cases').replaceChildren();
   for(const item of data.cases){
     const article=document.createElement('article');
-    const text=document.createElement('pre');
-    text.textContent='@'+item.name+' · '+item.state+' · '+item.id+'\n'+item.email+'\n'+JSON.stringify(item.evidence,null,2);
-    article.append(text);
+    article.dataset.state=item.state;
+    article.dataset.search=[item.name,item.email,item.id].join(' ').toLowerCase();
+    const add=(tag,value)=>{const node=document.createElement(tag);node.textContent=value;article.append(node)};
+    add('h3','@'+item.name+' · '+item.state);
+    add('p',item.email);
+    add('small','Case '+item.id);
+    for(const [key,label] of Object.entries({organization:'Organization',category:'Type',representative:'Applicant',role:'Role',website:'Website',phone:'Phone',jurisdiction:'Jurisdiction',registration:'Registration',evidence:'Supporting evidence'})){
+      if(item.evidence[key])add('p',label+' — '+item.evidence[key]);
+    }
     let actions=item.state==='pending'?['approve','reject','information']:['active','approved'].includes(item.state)?['revoke']:[];
     if(!item.notified&&item.state==='pending')actions.push('notify');
     for(const action of actions){
@@ -64,7 +78,14 @@ async function loadCases(){
     }
     if(item.id===params.get('review'))el('cases').prepend(article);else el('cases').append(article);
   }
+  if(data.cases.some(x=>x.id===params.get('review')&&x.state!=='pending'))el('filter').value='';
+  filterCases();
 }
+function filterCases(){
+  const q=el('query').value.trim().replace(/^@/,'').toLowerCase();
+  for(const row of el('cases').children)row.hidden=!!((el('filter').value&&el('filter').value!==row.dataset.state)||!row.dataset.search.includes(q));
+}
+el('query').oninput=el('filter').onchange=filterCases;
 function decision(action,target,msg){
   if(confirm(msg))run(async()=>{
     const result=await api('/decision',{action,target},true);
@@ -72,7 +93,10 @@ function decision(action,target,msg){
   });
 }
 el('sendReview').onclick=()=>run(async()=>{
+  if(!el('key').reportValidity())return;
   await api('/review-code',{},true);
+  el('second').hidden=false;
+  el('reviewCode').focus();
   return 'Check support@vfvid.com for a six-digit code.';
 });
 el('load').onclick=()=>run(async()=>{
@@ -81,5 +105,17 @@ el('load').onclick=()=>run(async()=>{
   setTimeout(()=>location.reload(),600000);
   await loadCases();
 });
-el('lock').onclick=()=>location.reload();
+el('setup').onchange=()=>{
+  el('key').value='';
+  el('second').hidden=true;
+  el('keyLabel').textContent=el('setup').checked?'Administrator key from Render (ADMIN_KEY)':'Reviewer password';
+  el('key').autocomplete=el('setup').checked?'off':'current-password';
+};
+el('lock').onclick=async()=>{try{await api('/review-lock',{},true)}finally{location.reload()}};
+el('savePass').onclick=()=>run(async()=>{
+  if(el('newPass').value!==el('confirmPass').value)return 'Passwords do not match.';
+  if(!/^[ -~]{16,256}$/.test(el('newPass').value))return 'Use 16–256 standard keyboard characters.';
+  const out=await api('/review-password',{},true);
+  alert(out.message);location.reload();
+});
 el('protect').onclick=()=>{const name=el('reserve').value.trim().replace(/^@/,'').toLowerCase();decision('reserve',name,'Protect @'+name+'?')};
