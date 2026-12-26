@@ -39,7 +39,7 @@ samsung adobe intel ibm oracle cisco uber airbnb nike adidas coca_cola pepsi
 redcross unicef unitednations harvard mit stanford nyu mayoclinic paddlezlam""".split()
 
 def install(cur):
-    cur.execute("SELECT to_regprocedure('vf_is_protected(text)') AS installed")
+    cur.execute("SELECT to_regprocedure('vf_org_candidates_v2(text)') AS installed")
     if cur.fetchone()["installed"]:
         return
     cur.execute("""
@@ -58,10 +58,28 @@ def install(cur):
       SELECT translate(replace(lower(n),'_',''),'013457','oieast')
     $$;
     CREATE INDEX IF NOT EXISTS vf_org_names_key ON vf_org_names(vf_org_key(name));
+    -- Strip edge digits before translating lookalikes. Keep original keys too.
+    CREATE OR REPLACE FUNCTION vf_org_candidates_v2(n text) RETURNS SETOF text
+    LANGUAGE sql IMMUTABLE AS $$
+      WITH raw AS (SELECT replace(lower(n),'_','') AS s),
+      variants AS (
+        SELECT s FROM raw UNION SELECT btrim(s,'0123456789') FROM raw
+      ), stripped AS (
+        SELECT s FROM variants UNION
+        SELECT regexp_replace(s,
+          '^(official|real|the)|(official|support|helpdesk|help|service|customerservice|care|admin|team|verified|gov|llc|inc|corp|usa)$','','g')
+        FROM variants
+      ), keys AS (
+        SELECT vf_org_key(s) AS k FROM stripped UNION
+        SELECT vf_org_key(btrim(s,'0123456789')) FROM stripped
+      )
+      SELECT k FROM keys UNION SELECT regexp_replace(k,
+          '^(official|real|the)|(official|support|helpdesk|help|service|customerservice|care|admin|team|verified|gov|llc|inc|corp|usa)$','','g')
+        FROM keys
+    $$;
     CREATE OR REPLACE FUNCTION vf_is_protected(n text) RETURNS boolean LANGUAGE sql STABLE AS $$
       SELECT EXISTS(SELECT FROM vf_org_names WHERE vf_org_key(name) IN
-        (vf_org_key(n),regexp_replace(vf_org_key(n),
-        '^(official|real|the)|(official|support|helpdesk|help|service|customerservice|care|admin|team|verified|gov|llc|inc|corp|usa)$','','g')))
+        (SELECT * FROM vf_org_candidates_v2(n)))
     $$;
     CREATE OR REPLACE FUNCTION vf_protect_name() RETURNS trigger LANGUAGE plpgsql AS $$
     BEGIN
