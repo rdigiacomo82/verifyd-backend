@@ -191,6 +191,12 @@ def _authorized_actor(authorization, *, trial_request=False):
     if mode == "public_configured":
         return identity, "public"
     if not ids and _verified_owner(actor):
+        # Operator-only UTC start, never a client date. The existing verified
+        # owner may exercise the signed Play UI for 15 minutes before launch.
+        window = os.getenv("VERIFYD_THERAPY_LIFETIME_OWNER_CHECKOUT_START", "")
+        if (mode == "trial_signups" and re.fullmatch(r"[0-9]{10}", window)
+                and 0 <= datetime.now(timezone.utc).timestamp() - int(window) < 900):
+            return identity, "owner_checkout"
         return identity, "tester"
     if trial_request and mode == "trial_signups" and _verified_email(actor):
         return identity, "trial_only"
@@ -226,6 +232,10 @@ def _status(cur, identity):
 
 
 def _trial_response(result, access):
+    if access == "owner_checkout" and result["state"] in {"trial", "not_started", "expired"}:
+        return {"state": "expired", "notice": (
+            "Google Play test only. Use Test card, always approves. Cancel if a real "
+            "payment method appears. Your trial dates have not changed.")}
     if access != "trial_only":
         return result
     response = {**result, "trial_only": True, "can_start_trial": result["state"] == "not_started"}
@@ -251,7 +261,10 @@ def start(authorization: Optional[str] = Header(None)):
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        if _status(cur, identity)["state"] == "not_started":
+        current = _status(cur, identity)
+        if access == "owner_checkout":
+            return _trial_response(current, access)
+        if current["state"] == "not_started":
             cur.execute("INSERT INTO therapy_lifetime_trials(identity_id) VALUES (%s) ON CONFLICT DO NOTHING", (identity,))
         return _trial_response(_status(cur, identity), access)
 
@@ -278,9 +291,12 @@ def _validated_purchase(resource, expected, test_allowed):
 @router.post("/verify")
 def verify(claim: Claim, authorization: Optional[str] = Header(None)):
     identity, access = _authorized_actor(authorization)
-    test_allowed = access == "tester"
+    preview = access == "owner_checkout"
+    test_allowed = access == "tester" or preview
     url = _product_url(claim.purchase_token)
     purchase = _play_call("GET", url)
+    if preview and (type(purchase.get("purchaseType")) is not int or purchase["purchaseType"] != 0):
+        raise HTTPException(403, "This checkout test needs a Google Play test purchase")
     if not _validated_purchase(purchase, _obfuscated_id(identity), test_allowed):
         raise HTTPException(403, "No verified permanent purchase for this account")
     _schema()
@@ -293,11 +309,17 @@ def verify(claim: Claim, authorization: Optional[str] = Header(None)):
         cur.execute("SELECT identity_id FROM therapy_lifetime_play_owners WHERE purchase_hash=%s", (digest,))
         if cur.fetchone()["identity_id"] != identity:
             raise HTTPException(403, "Purchase belongs to another account")
-    if purchase["acknowledgementState"] == 0:
+    needs_ack = purchase["acknowledgementState"] == 0
+    if needs_ack:
         _play_call("POST", url + ":acknowledge", {})
         purchase = _play_call("GET", url)
+        if preview and (type(purchase.get("purchaseType")) is not int or purchase["purchaseType"] != 0):
+            raise HTTPException(503, "Google Play did not confirm a test purchase")
         if not _validated_purchase(purchase, _obfuscated_id(identity), test_allowed) or purchase["acknowledgementState"] != 1:
             raise HTTPException(503, "Purchase acknowledgement not confirmed")
+    if preview:
+        logging.getLogger(__name__).warning("THERAPY_PLAY_TEST RESULT=%s",
+                                        "ACKNOWLEDGED" if needs_ack else "REVERIFIED")
     # A fresh Play query is required on refresh/restore; a revoked/refunded
     # transaction cannot grant permanent access merely from its historical hash.
     return {"state": "permanent"}

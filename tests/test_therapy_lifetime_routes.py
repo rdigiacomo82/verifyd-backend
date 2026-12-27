@@ -121,6 +121,86 @@ class RouteTest(unittest.TestCase):
             return {}
         self.assertEqual(method,"GET")
         return dict(self.purchase)
+
+    @contextlib.contextmanager
+    def checkout_window(self):
+        actor={"id":"test-a","email_lower":"owner@example.invalid","email_verified":True,"status":"active"}
+        env={"VERIFYD_THERAPY_LIFETIME_TEST_IDS":"",
+             "VERIFYD_THERAPY_LIFETIME_TEST_OWNER_SHA256":hashlib.sha256(actor["email_lower"].encode()).hexdigest(),
+             "VERIFYD_THERAPY_LIFETIME_TRIAL_SIGNUPS":"1",
+             "VERIFYD_THERAPY_LIFETIME_OWNER_CHECKOUT_START":"1800000000"}
+        with patch.dict(os.environ,env), patch.object(app,"_identity",return_value=actor), patch.object(app,"datetime") as clock:
+            clock.now.return_value=datetime.fromtimestamp(1800000000,timezone.utc)
+            yield actor,clock
+
+    def test_owner_window_preserves_start_and_exact_expiry(self):
+        with self.checkout_window() as (_,clock):
+            clock.now.return_value=datetime.fromtimestamp(1799999999,timezone.utc)
+            before=app.start("fixture")
+            self.assertEqual(before["state"],"trial")
+            for second in (0,899):
+                clock.now.return_value=datetime.fromtimestamp(1800000000+second,timezone.utc)
+                status=app.status("fixture")
+                self.assertEqual(status["state"],"expired")
+                self.assertIn("Test card",status["notice"])
+                self.assertEqual(app.start("fixture")["state"],"expired")
+            clock.now.return_value=datetime.fromtimestamp(1800000900,timezone.utc)
+            self.assertEqual(app.start("fixture"),before)
+            self.assertEqual(app.status("fixture")["expires_at"],before["expires_at"])
+            self.assertEqual(self.calls,[])
+
+    def test_owner_window_never_starts_or_overrides_legacy(self):
+        with self.checkout_window() as (_,clock):
+            self.assertEqual(app.start("fixture")["state"],"expired")
+            for invalid in ("","0","invalid","1800000000.0","18000000000"):
+                with patch.dict(os.environ,{"VERIFYD_THERAPY_LIFETIME_OWNER_CHECKOUT_START":invalid}):
+                    self.assertEqual(app.status("fixture")["state"],"not_started")
+            self.db.grant("test-a")
+            self.assertTrue(app.status("fixture")["legacy"])
+            self.assertEqual(app.start("fixture")["state"],"permanent")
+
+    def test_owner_window_excludes_other_users_public_and_other_testers(self):
+        with self.checkout_window() as (actor,_):
+            for flag in ({"VERIFYD_THERAPY_LIFETIME_PUBLIC":"1","VERIFYD_THERAPY_LIFETIME_LEGACY_MIGRATION_READY":"1"},
+                         {"VERIFYD_THERAPY_LIFETIME_TEST_IDS":"test-a"},
+                         {"VERIFYD_THERAPY_LIFETIME_TRIAL_SIGNUPS":"0"}):
+                with patch.dict(os.environ,flag):
+                    self.assertEqual(app.status("fixture")["state"],"not_started")
+            actor.update(email_lower="someone@example.invalid",id="other")
+            self.assertTrue(app.status("fixture")["trial_only"])
+            self.assertEqual(app.start("fixture")["state"],"trial")
+            actor["email_verified"]=False
+            with self.assertRaises(HTTPException): app.status("fixture")
+            self.assertEqual(self.calls,[])
+
+    def test_owner_window_only_accepts_verified_play_test_receipts(self):
+        with self.checkout_window():
+            for kind in (None,1,False,"0"):
+                if kind is None: self.purchase.pop("purchaseType",None)
+                else: self.purchase["purchaseType"]=kind
+                with self.assertRaises(HTTPException): app.verify(self.claim,"fixture")
+            self.assertNotIn("POST",self.calls)
+            self.purchase["purchaseType"]=0
+            self.calls.clear()
+            with self.assertLogs("therapy_lifetime_under_test",level="INFO") as logs:
+                self.assertEqual(app.verify(self.claim,"fixture")["state"],"permanent")
+                self.assertEqual(app.verify(self.claim,"fixture")["state"],"permanent")
+            self.assertEqual(self.calls,["GET","POST","GET","GET"])
+            self.assertIn("ACKNOWLEDGED",logs.output[0])
+            self.assertIn("REVERIFIED",logs.output[1])
+            self.assertNotIn(self.claim.purchase_token,str(logs.output))
+            self.purchase["purchaseState"]=1
+            with self.assertRaises(HTTPException): app.verify(self.claim,"fixture")
+
+    def test_owner_window_checks_purchase_type_after_ack(self):
+        with self.checkout_window():
+            def altered(method,url,payload=None):
+                result=self.play(method,url,payload)
+                if method=="GET" and result["acknowledgementState"]==1: result.pop("purchaseType")
+                return result
+            with patch.object(app,"_play_call",side_effect=altered),self.assertRaises(HTTPException):
+                app.verify(self.claim,"fixture")
+
     def test_explicit_ordinary_verified_trial_and_legacy_protection(self):
         env={"VERIFYD_THERAPY_LIFETIME_TRIAL_SIGNUPS":"1"}
         with patch.dict(os.environ,env), patch.object(app,"_identity",lambda token:{
