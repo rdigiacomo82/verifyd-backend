@@ -111,6 +111,24 @@ with TestClient(app) as client:
     assert client.get(path+'/cases',headers=login).status_code==401
     session={'X-Review-Session':post('/review-session',{'code':'121212'},login)['token']}
     assert client.get(path+'/cases',headers=session).status_code==200
+    official=dict(handle='@VeriFYD',email=org.SUPPORT,purpose='apply')
+    for invalid in [dict(email='other@vfvid.com'),dict(email='support@example.org'),dict(handle='verifydadmin')]:
+        assert client.post(path+'/code',json={**official,**invalid}).status_code==400
+    assert client.post('/registration/code',json=dict(email=org.SUPPORT,terms='handle-13-v1',action='claim',handle='VeriFYD',age_band='18+')).status_code==400
+    post('/code',official)
+    post('/submit',{**body,**official,'website':'https://vfvid.com'})
+    activation=dict(official,purpose='activate')
+    assert client.post(path+'/code',json=activation).status_code==409
+    orgcase=next(x for x in client.get(path+'/cases',headers=session).json()['cases'] if x['name']=='verifyd')
+    choice=dict(target=orgcase['id'],action='approve')
+    assert client.post(path+'/decision',json=choice).status_code==401
+    post('/decision',choice,session)
+    post('/code',activation)
+    post('/submit',dict(**activation,authorized=True,code='121212'))
+    public=ident.lookup_handle('@verifyd')['identity']
+    assert public['handle']=='@VeriFYD' and public['verification']['organization_verified']
+    assert org.SUPPORT not in str(public)
+    assert client.post(path+'/code',json=activation).status_code==409
     post('/review-lock',{},session)
     assert client.get(path+'/cases',headers=session).status_code==401
 print('Organization checks passed')
