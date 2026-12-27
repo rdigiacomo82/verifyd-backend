@@ -239,12 +239,19 @@ class Proof(Contact):
     registration: str = Field(default="",max_length=120)
     evidence: str = Field(default="",max_length=2500)
 
+def organization_name(handle, email):
+    from trust_voice_identity import _normalize_handle, _validate_handle
+    raw = _normalize_handle(handle)
+    if raw.isascii() and raw.lower() == "verifyd" and email == SUPPORT:
+        return "verifyd"
+    return _validate_handle(handle)[1]
+
 def contact(data):
-    from trust_voice_identity import _require_enabled,_validate_handle
+    from trust_voice_identity import _require_enabled
     from trust_voice_handle_registration import _ensure_challenges
     _require_enabled()
-    name = _validate_handle(data.handle)[1]
     email = data.email.strip().lower()
+    name = organization_name(data.handle,email)
     if not is_valid_email(email) or not re.fullmatch(r"[a-z0-9._%+-]+@[a-z0-9.-]+",email):
         raise HTTPException(422,"Use a valid work address.")
     _ensure_challenges()
@@ -286,17 +293,18 @@ def activate(cur,name,email):
                 (name,email,"handle-only:"+hashlib.sha256(email.encode()).hexdigest()))
     if cur.fetchone():
         raise HTTPException(409,"Existing account or reservation. Contact support. No account was changed.")
+    display="VeriFYD" if name=="verifyd" else name
     uid="vfyd_usr_"+uuid.uuid4().hex
     cur.execute("UPDATE vf_org_requests SET state='active',identity_id=%s WHERE id=%s",(uid,row["id"]))
     now=_now_iso()
     cur.execute("""INSERT INTO verifyd_identities(id,email_lower,handle,handle_lower,display_name,
       email_verified,organization_verified,verification_level,created_at,updated_at)
       VALUES(%s,%s,%s,%s,%s,true,true,'organization_verified',%s,%s)
-      ON CONFLICT DO NOTHING RETURNING id""",(uid,email,name,name,name,now,now))
+      ON CONFLICT DO NOTHING RETURNING id""",(uid,email,display,name,display,now,now))
     if not cur.fetchone():
         raise HTTPException(409,"Account conflict. No change made.")
     cur.execute("INSERT INTO vf_org_log(request_id,action,name) VALUES(%s,'activate',%s)",(row["id"],name))
-    return {"message":"Activated @"+name+". Sign in with your verified work email."}
+    return {"message":"Activated @"+display+". Sign in with your verified work email."}
 
 @router.post("/submit")
 def submit(data: Proof):
@@ -385,8 +393,8 @@ def decide(data: Decision):
         elif row["state"]!="pending":
             raise HTTPException(409,"Already decided.")
         if action=="approve":
-            from trust_voice_identity import _validate_handle, _school_managed_handle_reserved, _handle_history_reserved
-            _validate_handle(name)
+            from trust_voice_identity import _school_managed_handle_reserved, _handle_history_reserved
+            organization_name(name,row["email"])
             if _school_managed_handle_reserved(cur,name) or _handle_history_reserved(cur,name):
                 raise HTTPException(409,"Protected by another reservation.")
             cur.execute("SELECT 1 FROM verifyd_identities WHERE handle_lower=%s OR email_lower=%s",(name,row["email"]))
