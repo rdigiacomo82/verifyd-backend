@@ -125,6 +125,26 @@ def _apply(cur, action, email, owner, handle, lower):
     if existing:
         return {"message": "Your registered handle is @" + existing["handle"] + ".", "certificate": issue(cur, existing["id"])}
     if action == "retrieve":
+        # Only reached after a valid, purpose-bound mailbox challenge.
+        # Do not issue a session or change the registration or deletion paths.
+        cur.execute("""SELECT i.id,i.handle,i.handle_lower
+            FROM verifyd_identities i JOIN vf_org_requests r ON r.identity_id=i.id
+            WHERE i.email_lower=%s AND i.status='active' AND i.email_verified
+              AND i.organization_verified AND r.state='active'
+              AND r.name=i.handle_lower AND r.email=i.email_lower
+            FOR UPDATE OF i""",(email,))
+        org = cur.fetchone()
+        if org and not _school_managed_handle_reserved(cur, org["handle_lower"]):
+            cur.execute("SELECT to_regclass('public.verifyd_safety_training_members') AS students")
+            if cur.fetchone()["students"]:
+                cur.execute("SELECT 1 FROM verifyd_safety_training_members WHERE identity_id=%s AND role='student' LIMIT 1", (org["id"],))
+                if cur.fetchone():
+                    raise HTTPException(403, detail={"error":"school_managed_account"})
+            canonical = "@" + org["handle"]
+            return {"message": "Your registered handle is " + canonical + ".",
+                    "identity": {"identity_id": org["id"], "handle": canonical,
+                                 "verification": {"email_verified": True, "organization_verified": True}},
+                    "certificate": issue(cur, org["id"])}
         return {"message": "No standalone reservation was found for this email."}
     # Share the existing case-insensitive unique index with every legacy writer.
     # The non-routable ownership key and inactive status isolate this row from login.
