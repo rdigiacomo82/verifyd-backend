@@ -397,7 +397,9 @@ def handle_availability(handle: str):
 @router.get("/handle/{handle}")
 def lookup_handle(handle: str):
     _require_enabled()
-    _, handle_lower = _validate_handle(handle)
+    raw = _normalize_handle(handle)
+    official = raw.isascii() and raw.lower() == "verifyd"
+    handle_lower = "verifyd" if official else _validate_handle(handle)[1]
     _ensure_identity_schema()
 
     with get_db() as conn:
@@ -414,7 +416,8 @@ def lookup_handle(handle: str):
         )
         row = cur.fetchone()
 
-    if not row:
+    if not row or (official and not (row["email_lower"] == org_handles.SUPPORT
+                                   and row["organization_verified"] and row["email_verified"])):
         raise HTTPException(status_code=404, detail={"error": "handle_not_found"})
     return {"identity": _public_identity(dict(row))}
 
