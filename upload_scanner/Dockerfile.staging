@@ -1,5 +1,5 @@
 # Standalone security scanner image. Never build as the primary API image.
-FROM clamav/clamav-debian:1.4.7@sha256:820a710efecbc22404406e28aea80f032d202cae1df40d3b3c95f5ca38a4b476
+FROM clamav/clamav-debian:1.5.5@sha256:cae7b04f62d66416f2355847b4b300df1d6c18244a15cc6ec1733665eafac9a4
 USER root
 # Use the vendor's patched engine; avoid the lagging distro engine package.
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libseccomp2 openssl \
