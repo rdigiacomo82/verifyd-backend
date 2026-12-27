@@ -129,6 +129,21 @@ with TestClient(app) as client:
     assert public['handle']=='@VeriFYD' and public['verification']['organization_verified']
     assert org.SUPPORT not in str(public)
     assert client.post(path+'/code',json=activation).status_code==409
+    reg.issue.return_value={'reference':'mock-reference'}
+    def retrieve(email):
+        intent=dict(email=email,terms='handle-13-v1',action='retrieve',age_band='18+')
+        assert client.post('/registration/code',json=intent).status_code==200
+        assert client.post('/registration/verify',json=dict(intent,code='000000')).status_code==400
+        response=client.post('/registration/verify',json=dict(intent,code='121212'))
+        assert response.status_code==200,response.text
+        assert client.post('/registration/verify',json=dict(intent,code='121212')).status_code==400
+        return response.json()
+    record=retrieve(org.SUPPORT)
+    assert record['identity']['handle']=='@VeriFYD' and record['identity']['verification']['organization_verified']
+    assert record['certificate']['reference']=='mock-reference'
+    assert org.SUPPORT not in str(record) and 'token' not in record
+    assert 'identity' not in retrieve('other@example.org')
+    assert 'identity' not in retrieve('tester@example.org')  # revoked
     post('/review-lock',{},session)
     assert client.get(path+'/cases',headers=session).status_code==401
 print('Organization checks passed')
