@@ -1217,19 +1217,11 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
         return None, None
 
     audio_future = None
-    parallel_short = (overlap_review and len(clips) == 1 and
-                      os.getenv("VERIFYD_SHORT_AUDIO_PARALLEL", "1") == "1")
-    if os.getenv("VERIFYD_OVERLAP_AUDIO", "0") == "1" or parallel_short:
-        import time as _clock
-        pair_start = _clock.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
-            audio_future = audio_pool.submit(_read_audio_once)
-            valid = _apply_heavy_models_once(valid)
-            visual_done = _clock.monotonic()
-        log.info("Parallel audio/vision total_ms=%d visual_ms=%d short=%s",
-                 1000 * (_clock.monotonic() - pair_start),
-                 1000 * (visual_done - pair_start), parallel_short)
-    elif overlap_review:
+    if overlap_review:
+        # Uploaded videos finish local audio work first. Only the remote
+        # audio review may overlap the selected visual models.
+        from time import monotonic as _review_clock
+        _audio_start = _review_clock()
         from threading import Event
         ready = Event()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
@@ -1237,6 +1229,16 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
             # Also unblock on silent input, missing dependencies or an exception.
             audio_future.add_done_callback(lambda _: ready.set())
             ready.wait()
+            _visual_start = _review_clock()
+            valid = _apply_heavy_models_once(valid)
+            _visual_end = _review_clock()
+        log.info("Video review audio_first_ms=%d vision_ms=%d join_ms=%d",
+                 1000 * (_visual_start - _audio_start),
+                 1000 * (_visual_end - _visual_start),
+                 1000 * (_review_clock() - _visual_end))
+    elif os.getenv("VERIFYD_OVERLAP_AUDIO", "0") == "1":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
+            audio_future = audio_pool.submit(_read_audio_once)
             valid = _apply_heavy_models_once(valid)
     else:
         valid = _apply_heavy_models_once(valid)
