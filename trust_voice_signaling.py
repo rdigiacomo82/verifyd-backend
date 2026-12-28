@@ -1910,6 +1910,43 @@ def get_session_identity(
     return {"ok": True, "identity": _public_identity(identity)}
 
 
+class VerifySessionEmailRequest(BaseModel):
+    email: str = Field(min_length=1, max_length=254)
+
+
+@router.post("/session/verify-email")
+def verify_session_email(
+    request: VerifySessionEmailRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    """Confirm an email against the caller's own active verified identity.
+    
+    The response never exposes a stored email, and no supplied email is used
+    to select an arbitrary identity. Other session consumers are unchanged.
+    """
+    from fastapi.responses import JSONResponse
+
+    _require_enabled()
+    payload = _verify_token(_token_from_authorization(authorization))
+    # A restricted review token or other scoped token must not authorize this
+    # new identity check. Token verification continues to enforce revocation.
+    if payload.get("purpose") != "trust_voice_session":
+        raise HTTPException(status_code=403, detail={"error": "session_scope_denied"})
+    identity_id = str(payload.get("identity_id") or "").strip()
+    identity = _identity_by_id(identity_id)
+    if not identity:
+        raise HTTPException(status_code=401, detail={"error": "invalid_session"})
+
+    expected = request.email.strip().lower()
+    actual = str(identity.get("email_lower") or "").strip().lower()
+    matches = bool(expected and actual and identity.get("email_verified") is True
+                   and expected == actual)
+    result = {"ok": True, "email_matches": matches}
+    if matches:
+        result["identity"] = _public_identity(identity)
+    return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+
 @router.post(
     "/session/revoke"
 )

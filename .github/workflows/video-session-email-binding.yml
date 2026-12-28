@@ -1,0 +1,54 @@
+name: Video identity email binding — isolated
+
+on:
+  push:
+    branches: ['validation/video-session-email-binding-20261227']
+    paths:
+      - 'trust_voice_signaling.py'
+      - 'tests/test_video_session_email_binding.py'
+      - '.github/workflows/video-session-email-binding.yml'
+  pull_request:
+    paths:
+      - 'trust_voice_signaling.py'
+      - 'tests/test_video_session_email_binding.py'
+      - '.github/workflows/video-session-email-binding.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  session-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: video_binding_ci
+          POSTGRES_PASSWORD: video-binding-disposable-ci
+          POSTGRES_DB: video_binding_ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U video_binding_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install test-only dependencies
+        run: pip install 'fastapi>=0.109,<1' 'pydantic>=2,<3' 'httpx>=0.27,<1' 'psycopg2-binary>=2.9,<3'
+      - name: Verify shared authentication and local fixture
+        run: |
+          python -m py_compile trust_voice_signaling.py
+          python -m unittest discover -s tests -p 'test_video_session_email_binding.py' -v
+          python -m unittest discover -s tests -p 'test_trust_voice_websocket_auth.py' -v
+          python -m unittest discover -s tests -p 'test_trust_voice_session_db_resilience.py' -v
+          python -m unittest discover -s tests -p 'test_circle_security_regressions.py' -v
+      - name: Validate two fictional accounts with disposable PostgreSQL
+        env:
+          VERIFYD_VIDEO_SESSION_TEST_PG: '1'
+          VIDEO_BINDING_CI_PASSWORD: video-binding-disposable-ci
+        run: python -m unittest discover -s tests -p 'test_video_session_email_binding.py' -v
