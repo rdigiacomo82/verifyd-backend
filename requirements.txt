@@ -12,7 +12,7 @@ uvicorn>=0.23.0
 python-multipart>=0.0.6
 
 # Computer vision
-opencv-python-headless==4.13.0.92
+opencv-python-headless==5.1.0.95
 numpy>=2.0.0
 Pillow>=10.0.0
 
