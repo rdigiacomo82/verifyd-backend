@@ -50,7 +50,6 @@
 import os
 import logging
 import threading
-import time
 import numpy as np
 from typing import List, Tuple, Dict, Optional
 
@@ -184,58 +183,29 @@ def _detect_face_crop(frame_bgr: np.ndarray) -> Optional[np.ndarray]:
         return frame_bgr
 
 
-def _prepare_frame(frame_bgr):
-    import cv2
-    from PIL import Image
+class _ClipScores:
+    """Exact FP32 inputs only. Lifetime is a single six-frame clip."""
+    def __init__(self):
+        self.scores = {}
+        self.hits = 0
 
-    crop = _detect_face_crop(frame_bgr)
-    if crop is None or crop.size == 0:
-        return None
-    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
-    return _df_processor(images=Image.fromarray(rgb), return_tensors="pt")
-
-
-def _score_batch(frames):
-    """Try one bounded CPU pass. Fall back to the original scorer on any mismatch."""
-    if (len(frames) != _MAX_FRAMES or
-            os.getenv("VERIFYD_VIDEO_BATCH_FRAMES", "1") != "1" or
-            os.getenv("VERIFYD_VIDEO_INFERENCE_MODE", "1") != "1"):
-        return None
-    try:
-        import torch
-        if _df_model.training or _df_model.config.id2label != {0: "Real", 1: "Fake"}:
-            return None
-        pixels = []
-        for frame in frames:
-            inputs = _prepare_frame(frame)
-            if inputs is None or set(inputs) != {"pixel_values"}:
+    @staticmethod
+    def key(inputs):
+        try:
+            import torch
+            if _df_model.training or set(inputs) != {"pixel_values"}:
                 return None
-            x = inputs["pixel_values"]
-            if (x.device.type != "cpu" or x.dtype != torch.float32 or
-                    tuple(x.shape) != (1, 3, _IMG_SIZE, _IMG_SIZE)):
-                return None
-            pixels.append(x)
-        # Use exactly the same individually processed crops and frame order.
-        with torch.no_grad(), torch.inference_mode():
-            start = time.monotonic()
-            logits = _df_model(pixel_values=torch.cat(pixels, dim=0)).logits
-            if logits.dtype != torch.float32 or tuple(logits.shape) != (len(frames), 2):
-                return None
-            scores = torch.nn.functional.softmax(logits, dim=-1)[:, 1].tolist()
-            _face_local.forward_seconds += time.monotonic() - start
-        if len(scores) != len(frames) or not all(0 <= value <= 1 for value in scores):
-            return None
-        # Recheck near a rounding boundary before the integer score enters
-        # the existing decision rules, even for small FP32 kernel differences.
-        if abs((float(np.mean(scores)) * 100) % 1 - 0.5) <= 0.01:
-            return None
-        return scores
-    except Exception as exc:
-        log.info("Deepfake batch unavailable (%s), using individual frames", type(exc).__name__)
+            pixels = inputs["pixel_values"]
+            if (pixels.device.type == "cpu" and pixels.dtype == torch.float32 and
+                    tuple(pixels.shape) == (1, 3, _IMG_SIZE, _IMG_SIZE)):
+                # Store a private snapshot, independent of processor buffer reuse.
+                return pixels.detach().numpy().tobytes()
+        except Exception:
+            pass  # Unsupported inputs still use the regular model.
         return None
 
 
-def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
+def _score_frame(frame_bgr: np.ndarray, previous=None) -> Optional[float]:
     """
     Run ViT deepfake classifier on a single frame.
     Returns probability 0.0-1.0 that the frame is a deepfake,
@@ -243,13 +213,28 @@ def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
     """
     try:
         import torch
-        inputs = _prepare_frame(frame_bgr)
-        if inputs is None:
+        import cv2
+        from PIL import Image
+
+        # Get face crop for best results
+        crop = _detect_face_crop(frame_bgr)
+        if crop is None or crop.size == 0:
             return None
+
+        # BGR → RGB → PIL
+        rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+
+        # Preprocess with ViT processor
+        inputs = _df_processor(images=pil_img, return_tensors="pt")
+
+        key = previous.key(inputs) if previous is not None else None
+        if key is not None and key in previous.scores:
+            previous.hits += 1
+            return previous.scores[key]
 
         # Keep single-frame FP32 scoring. Inference mode avoids autograd
         # version tracking without changing tensor shapes or precision.
-        forward_start = time.monotonic()
         with torch.no_grad():
             if os.getenv("VERIFYD_VIDEO_INFERENCE_MODE", "1") == "1":
                 try:
@@ -261,9 +246,6 @@ def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
                 outputs = _df_model(**inputs)
             logits  = outputs.logits
             probs   = torch.nn.functional.softmax(logits, dim=-1).squeeze()
-
-        if hasattr(_face_local, "forward_seconds"):
-            _face_local.forward_seconds += time.monotonic() - forward_start
 
         # Determine which label index corresponds to "fake"
         # The model's id2label maps indices to label names
@@ -281,6 +263,8 @@ def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
             fake_idx = 1 if probs[1] > probs[0] else 0
 
         fake_prob = float(probs[fake_idx].item())
+        if key is not None and 0.0 <= fake_prob <= 1.0:
+            previous.scores[key] = fake_prob
         return fake_prob
 
     except Exception as e:
@@ -336,6 +320,7 @@ def analyze_deepfake(
 
     # ── Extract and score frames ──────────────────────────────
     try:
+        import time
         started = time.monotonic()
         frames = _extract_frames(video_path, _MAX_FRAMES)
         sampled = time.monotonic()
@@ -343,27 +328,24 @@ def analyze_deepfake(
             signals["skipped_reason"] = f"insufficient frames ({len(frames)})"
             return 0, signals
 
-        _face_local.forward_seconds = 0.0
+        frame_scores = []
+        # No shared cache, frame skipping, or similarity threshold. Each
+        # sample is prepared independently and retains its original weight.
+        previous = _ClipScores() if os.getenv("VERIFYD_VIDEO_EXACT_REUSE", "1") == "1" else None
         try:
-            frame_scores = _score_batch(frames)
-            batched = frame_scores is not None
-            if not batched:
-                _face_local.cascade = None
-                frame_scores = []
-                for frame in frames:
-                    score = _score_frame(frame)
-                    if score is not None:
-                        frame_scores.append(score)
+            for frame in frames:
+                score = _score_frame(frame, previous)
+                if score is not None:
+                    frame_scores.append(score)
         finally:
+            if previous is not None:
+                previous.scores.clear()
             # OpenCV may retain working buffers. Never share across clips.
             _face_local.cascade = None
-            forward = _face_local.forward_seconds
-            del _face_local.forward_seconds
 
-        classify = time.monotonic() - sampled
-        log.info("Deepfake sample_ms=%d classify_ms=%d count=%d forward_ms=%d other_ms=%d batch=%s",
-                 1000 * (sampled - started), 1000 * classify, len(frame_scores),
-                 1000 * forward, 1000 * (classify - forward), batched)
+        log.info("Deepfake sample_ms=%d classify_ms=%d count=%d reused=%d",
+                 1000 * (sampled - started), 1000 * (time.monotonic() - sampled),
+                 len(frame_scores), previous.hits if previous is not None else 0)
         if not frame_scores:
             signals["skipped_reason"] = "no scoreable frames"
             return 0, signals
