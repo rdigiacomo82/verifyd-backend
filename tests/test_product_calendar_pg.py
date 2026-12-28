@@ -327,4 +327,56 @@ class CalendarPG(unittest.TestCase):
         self.due(jid);cal.tick();self.assertEqual(self.state(jid)["state"],"cancelled")
         self.assertEqual(self.job_notices(jid),[])
 
+    def test_zz_pilot_fails_closed_and_targets_only_approved_fixtures(self):
+        # Deliberately create due jobs outside the pilot before toggling it.
+        a=self.appointment("other",when(60));self.assertEqual(a.status_code,200,a.text);outside=a.json()["job_id"]
+        self.due(outside)
+        r=self.school("administrators",uid="outside",school="two");self.assertEqual(r.status_code,200,r.text);outside_school=r.json()["job_id"]
+        self.due(outside_school)
+        mode={
+          "VERIFYD_THERAPY_CALENDAR_ENABLED":"0","VERIFYD_SAFETY_CALENDAR_ENABLED":"0",
+          "VERIFYD_THERAPY_CALENDAR_PILOT_ENABLED":"1","VERIFYD_SAFETY_CALENDAR_PILOT_ENABLED":"1",
+          "VERIFYD_THERAPY_CALENDAR_PILOT_IDENTITIES":"therapist,patient",
+          "VERIFYD_THERAPY_CALENDAR_PILOT_PROGRAMS":"prog",
+          "VERIFYD_SAFETY_CALENDAR_PILOT_IDENTITIES":"admin,guardian,student",
+          "VERIFYD_SAFETY_CALENDAR_PILOT_SCHOOLS":"one",
+        }
+        with patch.dict(os.environ, mode, clear=False):
+            self.assertEqual(self.appointment("other",when()).status_code,404)
+            self.assertEqual(client.get(P+"/therapy/notices",headers=headers("other")).status_code,404)
+            self.assertEqual(client.get(P+"/safety/schools/two/events",headers=headers("outside")).status_code,404)
+            self.assertEqual(client.get(P+"/safety/notices",headers=headers("staff")).status_code,404)
+            self.assertEqual(self.school("everyone").status_code,409) # unauthorized staff cannot be selected
+            self.assertEqual(self.school("staff").status_code,409)
+            with patch.dict(os.environ,{"VERIFYD_SAFETY_CALENDAR_PILOT_IDENTITIES":""}):
+                self.assertEqual(self.school("students").status_code,404)
+            with patch.dict(os.environ,{"VERIFYD_THERAPY_CALENDAR_PILOT_IDENTITIES":""}):
+                self.assertEqual(self.appointment("patient",when()).status_code,404)
+            a=self.appointment("patient",when(60));self.assertEqual(a.status_code,200,a.text);appointment=a.json()["job_id"]
+            tid=self.task();path=P+"/therapy/assignments/"+tid+"/schedule"
+            b=client.put(path,headers=headers("therapist"),json={"program_id":"prog","release_at":when()})
+            self.assertEqual(b.status_code,200,b.text);assignment=b.json()["job_id"]
+            c=self.school("students_guardians","school_test");self.assertEqual(c.status_code,200,c.text);school=c.json()["job_id"]
+            for j in (appointment,assignment,school): self.due(j)
+            cal.tick()
+            self.assertEqual(self.state(outside)["state"],"scheduled")
+            self.assertEqual(self.state(outside_school)["state"],"scheduled")
+            self.assertEqual(self.job_notices(outside),[])
+            self.assertEqual(self.job_notices(outside_school),[])
+            for j, expected in ((appointment,{"patient"}),(assignment,{"patient"}),(school,{"student","guardian"})):
+                self.assertEqual(self.state(j)["state"],"released")
+                self.assertEqual({n["recipient_id"] for n in self.job_notices(j)},expected)
+            # Removing a permitted guardian while an event is pending must block
+            # the entire selected audience, not silently send to fewer people.
+            c=self.school("students_guardians","school_test");self.assertEqual(c.status_code,200,c.text);revoked=c.json()["job_id"]
+            self.due(revoked)
+            with patch.dict(os.environ,{"VERIFYD_SAFETY_CALENDAR_PILOT_IDENTITIES":"admin,student"}):
+                cal.tick()
+            self.assertEqual(self.state(revoked)["state"],"blocked")
+            self.assertEqual(self.job_notices(revoked),[])
+        # Scope restriction is an additional guard, never a bypass of existing role gates.
+        self.assertEqual(client.get(P+"/safety/schools/one/events",headers=headers("staff")).status_code,403)
+        for jid in (outside,outside_school):
+            with db() as c: c.cursor().execute("UPDATE verifyd_calendar_jobs SET state='cancelled' WHERE job_id=%s",(jid,))
+
 if __name__=="__main__":unittest.main(verbosity=2)

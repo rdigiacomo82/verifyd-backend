@@ -32,8 +32,71 @@ _LOCK = threading.Lock()
 _READY = False
 
 
+def _flag(name):
+    return os.getenv(name, "0").lower().strip() in {"1", "true", "yes", "on"}
+
+
+def pilot_enabled(product):
+    return _flag(f"VERIFYD_{product.upper()}_CALENDAR_PILOT_ENABLED")
+
+
 def enabled(product):
-    return os.getenv(_FLAGS[product], "0").lower().strip() in {"1", "true", "yes", "on"}
+    return _flag(_FLAGS[product]) or pilot_enabled(product)
+
+
+def _pilot_set(product, suffix):
+    # Exact internal identifiers only; no handle/name matching and no wildcard.
+    return {x.strip() for x in os.getenv(f"VERIFYD_{product.upper()}_CALENDAR_PILOT_{suffix}", "").split(",") if x.strip()}
+
+
+def _pilot_allows(product, uid, *, school=None, program=None):
+    if not pilot_enabled(product):
+        return True
+    if str(uid) not in _pilot_set(product, "IDENTITIES"):
+        return False
+    if school is not None and str(school) not in _pilot_set(product, "SCHOOLS"):
+        return False
+    if program is not None and str(program) not in _pilot_set(product, "PROGRAMS"):
+        return False
+    return True
+
+
+def _pilot_actor(product, uid, *, school=None, program=None):
+    if not _pilot_allows(product, uid, school=school, program=program):
+        fail(404, "calendar_unavailable")
+
+
+def _pilot_recipients(product, identities, *, school=None, program=None):
+    if not all(_pilot_allows(product, uid, school=school, program=program) for uid in identities):
+        fail(409, "calendar_pilot_audience_unavailable")
+
+
+def _pilot_job_sql(alias="", *, recipient=False):
+    # Filter the worker in SQL so unapproved due jobs do not starve pilot jobs.
+    prefix = alias + "." if alias else ""
+    clauses, params = [], []
+    for product, kinds in (("therapy", ("appointment", "assignment")), ("safety", ("school_notice", "school_test"))):
+        if not pilot_enabled(product):
+            continue
+        part = [f"{prefix}owner_id=ANY(%s)"]
+        values = [list(_pilot_set(product, "IDENTITIES"))]
+        if product == "therapy":
+            part.append(f"({prefix}kind<>'assignment' OR {prefix}program_id=ANY(%s))")
+            values.append(list(_pilot_set(product, "PROGRAMS")))
+        else:
+            part.append(f"{prefix}school_id=ANY(%s)")
+            values.append(list(_pilot_set(product, "SCHOOLS")))
+        if recipient:
+            part.append("n.recipient_id=ANY(%s)")
+            values.append(list(_pilot_set(product, "IDENTITIES")))
+        clauses.append(f"({prefix}kind<>ALL(%s) OR (" + " AND ".join(part) + "))")
+        params.extend([list(kinds), *values])
+    return (" AND " + " AND ".join(clauses) if clauses else ""), params
+
+
+def _pilot_job_allowed(job):
+    product = "therapy" if job["kind"] in ("appointment", "assignment") else "safety"
+    return _pilot_allows(product, job["owner_id"], school=job.get("school_id"), program=job.get("program_id"))
 
 
 def fail(code, reason):
@@ -178,7 +241,9 @@ def _job_view(cur, job_id):
 
 def _therapy_user(authorization):
     require("therapy")
-    return identity(authorization)
+    uid = identity(authorization)
+    _pilot_actor("therapy", uid)
+    return uid
 
 
 @router.get("/therapy/appointments")
@@ -238,6 +303,7 @@ def cancel_appointment(job_id: str, authorization: Optional[str]=Header(None)):
 
 def _professional_owner(cur, program, uid):
     from trust_voice_therapy_practice import _owner, _professional
+    _pilot_actor("therapy", uid, program=program)
     _professional(uid)
     rec = _owner(cur,program,uid)
     if rec.get("organizer_role") is not None:
@@ -278,8 +344,10 @@ def schedule_assignment(task_id:str,payload:AssignmentSchedule,authorization:Opt
             fail(409,"calendar_assignment_not_draft")
         if task["due_at"] and task["due_at"] <= release:
             fail(422,"calendar_release_must_precede_due")
-        if not _assignment_recipients(cur,task_id,payload.program_id,uid):
+        recipients = _assignment_recipients(cur,task_id,payload.program_id,uid)
+        if not recipients:
             fail(409,"no_active_recipients")
+        _pilot_recipients("therapy", recipients, program=payload.program_id)
         cur.execute("""INSERT INTO verifyd_calendar_jobs(job_id,kind,owner_id,program_id,task_id,title,start_at,run_at)
             VALUES(%s,'assignment',%s,%s,%s,%s,%s,%s)
             ON CONFLICT(job_id) DO UPDATE SET start_at=EXCLUDED.start_at,run_at=EXCLUDED.run_at,title=EXCLUDED.title,
@@ -311,6 +379,7 @@ def cancel_assignment(task_id:str,authorization:Optional[str]=Header(None)):
 
 
 def _school_admin(cur,school,uid):
+    _pilot_actor("safety", uid, school=school)
     from trust_voice_school_broadcasts import role
     kind,_=role(cur,school,uid)
     if kind!="admin":
@@ -336,8 +405,9 @@ def list_school_events(school_id:str,authorization:Optional[str]=Header(None)):
     uid=str(_actor(authorization)["id"]); prepare("safety")
     with get_db() as conn:
         cur=conn.cursor(); _school_admin(cur,school_id,uid)
-        cur.execute("""SELECT job_id FROM verifyd_calendar_jobs WHERE school_id=%s
-            ORDER BY start_at DESC LIMIT 300""",(school_id,))
+        pilot_sql, pilot_params = _pilot_job_sql()
+        cur.execute("""SELECT job_id FROM verifyd_calendar_jobs WHERE school_id=%s""" + pilot_sql +
+            " ORDER BY start_at DESC LIMIT 300",(school_id,*pilot_params))
         return {"events":[_job_view(cur,x["job_id"]) for x in cur.fetchall()]}
 
 
@@ -360,6 +430,7 @@ def add_school_event(school_id:str,payload:SchoolEvent,authorization:Optional[st
         cur.execute("SELECT count(*) AS n FROM verifyd_calendar_jobs WHERE school_id=%s AND state='scheduled'",(school_id,))
         if cur.fetchone()["n"]>=100: fail(429,"calendar_limit")
         targets=_school_roster(cur,school_id,payload.audience)
+        _pilot_recipients("safety", (uid for uid, _ in targets), school=school_id)
         if not _adequate_targets(payload.audience,targets):
             fail(409,"calendar_audience_unavailable")
         if len(targets)>5000: fail(409,"calendar_capacity")
@@ -379,8 +450,9 @@ def cancel_school_event(school_id:str,job_id:str,authorization:Optional[str]=Hea
     uid=str(_actor(authorization)["id"]); prepare("safety")
     with get_db() as conn:
         cur=conn.cursor(); _school_admin(cur,school_id,uid)
+        pilot_sql, pilot_params = _pilot_job_sql()
         cur.execute("""UPDATE verifyd_calendar_jobs SET state='cancelled',resolved_at=NOW()
-          WHERE job_id=%s AND school_id=%s AND state='scheduled' RETURNING job_id""",(job_id,school_id))
+          WHERE job_id=%s AND school_id=%s AND state='scheduled'""" + pilot_sql + " RETURNING job_id",(job_id,school_id,*pilot_params))
         if not cur.fetchone(): fail(409,"calendar_not_pending")
         _audit(cur,school_id,uid,"school_calendar_event_cancelled",job_id)
         return {"cancelled":True}
@@ -402,6 +474,9 @@ def _active(cur,uid):
 def _visible(cur,row,uid,student_school=None):
     if row["state"]!="released": return False
     kind=row["kind"]
+    product="therapy" if kind in ("appointment","assignment") else "safety"
+    if not _pilot_job_allowed(row) or not _pilot_allows(product, uid, school=row.get("school_id"), program=row.get("program_id")):
+        return False
     if kind=="appointment":
         return uid==row["owner_id"] and _active(cur,uid)
     try:
@@ -423,9 +498,13 @@ def _school_viewer(authorization,session):
     if session:
         from trust_voice_school_student_device import _session
         ctx=_session(session)
-        return str(ctx["student_id"]),str(ctx["school_id"])
+        uid, school = str(ctx["student_id"]),str(ctx["school_id"])
+        _pilot_actor("safety", uid, school=school)
+        return uid, school
     from trust_voice_school_safety_training import _actor
-    return str(_actor(authorization)["id"]),None
+    uid = str(_actor(authorization)["id"])
+    _pilot_actor("safety", uid)
+    return uid,None
 
 
 def _notice_select(cur,uid,product,notice=None,student_school=None):
@@ -494,6 +573,8 @@ def _make_notices(cur,job,targets):
 
 
 def _release(cur,job):
+    # Recheck against current pilot settings before any release or provider IO.
+    if not _pilot_job_allowed(job): return
     kind=job["kind"]
     if kind=="appointment":
         if not _active(cur,job["owner_id"]):
@@ -506,6 +587,7 @@ def _release(cur,job):
             _professional_owner(cur,job["program_id"],job["owner_id"])
             targets=_assignment_recipients(cur,job["task_id"],job["program_id"],job["owner_id"])
             if not targets: fail(409,"no_active_recipients")
+            _pilot_recipients("therapy", targets, program=job["program_id"])
         except HTTPException:
             return _resolve(cur,job,"blocked","assignment_authority_or_recipients_changed")
         cur.execute("""UPDATE verifyd_therapy_tasks SET status='published'
@@ -523,6 +605,7 @@ def _release(cur,job):
         if job["kind"]=="school_test" and not gate(cur,job["school_id"]):
             fail(403,"calendar_test_school_not_ready")
         live=_school_roster(cur,job["school_id"],job["audience"])
+        _pilot_recipients("safety", (uid for uid, _ in live), school=job["school_id"])
         cur.execute("SELECT recipient_id,role_kind FROM verifyd_calendar_targets WHERE job_id=%s",(job["job_id"],))
         targets=live & {(r["recipient_id"],r["role_kind"]) for r in cur.fetchall()}
         if not _adequate_targets(job["audience"],targets):
@@ -535,8 +618,9 @@ def _release(cur,job):
 def _dispatch_due(kinds,limit=12):
     with get_db() as conn:
         cur=conn.cursor()
+        pilot_sql, pilot_params = _pilot_job_sql()
         cur.execute("""SELECT job_id,kind,task_id FROM verifyd_calendar_jobs
-           WHERE kind=ANY(%s) AND state='scheduled' AND run_at<=NOW() ORDER BY run_at LIMIT %s""",(kinds,limit))
+           WHERE kind=ANY(%s) AND state='scheduled' AND run_at<=NOW()""" + pilot_sql + " ORDER BY run_at LIMIT %s",(kinds,*pilot_params,limit))
         candidates=[dict(r) for r in cur.fetchall()]
     for candidate in candidates:
         try:
@@ -564,12 +648,14 @@ def _push_one(kinds):
     from trust_voice_push import notify_identity_push
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""UPDATE verifyd_calendar_notices SET push_state='uncertain'
-            WHERE push_state='claimed' AND claimed_at<NOW()-INTERVAL '10 minutes'""")
+        pilot_sql, pilot_params = _pilot_job_sql("j", recipient=True)
+        cur.execute("""UPDATE verifyd_calendar_notices n SET push_state='uncertain'
+            FROM verifyd_calendar_jobs j WHERE n.job_id=j.job_id AND n.push_state='claimed'
+            AND n.claimed_at<NOW()-INTERVAL '10 minutes' AND j.kind=ANY(%s)""" + pilot_sql,(kinds,*pilot_params))
         cur.execute("""SELECT j.*,n.notice_id,n.recipient_id,n.role_kind,n.push_state,n.created_at AS notice_at
             FROM verifyd_calendar_notices n JOIN verifyd_calendar_jobs j USING(job_id)
-            WHERE n.push_state='pending' AND j.kind=ANY(%s)
-            ORDER BY n.created_at FOR UPDATE OF n SKIP LOCKED LIMIT 1""",(kinds,))
+            WHERE n.push_state='pending' AND j.kind=ANY(%s)""" + pilot_sql +
+            " ORDER BY n.created_at FOR UPDATE OF n SKIP LOCKED LIMIT 1",(kinds,*pilot_params))
         row=cur.fetchone()
         if not row: return False
         jid=row["notice_id"]; uid=row["recipient_id"]
