@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import android_delivery_timing as delivery_timing
 import os
 import re
 import secrets
@@ -30,6 +31,7 @@ from native_call_contract import CALL_ID_PATTERN, build_invite, fcm_data
 log = logging.getLogger('verifyd.android_calls')
 router = APIRouter(prefix='/trust-voice', tags=['Android Native Calls'])
 router.include_router(enrollment_router)
+router.include_router(delivery_timing.router)
 _schema_lock = threading.Lock()
 _schema_ready = False
 PAIRING_TTL_SECONDS = 120
@@ -581,11 +583,12 @@ async def dispatch_invite(identity:dict,call:dict,is_current) -> bool:
                 if time_left <= 0:
                     return False
                 remaining = min(30, int(time_left))
-                request={'message':{'token':d['fcm_token'],'data':fcm_data(invite),
+                request={'message':{'token':d['fcm_token'],'data':delivery_timing.timed_data(fcm_data(invite), 'T' if call.get('app_scope')=='therapy' else 'C'),
                     'android':{'priority':'HIGH','ttl':f'{remaining}s',
                                'restricted_package_name':d['package_name']}}}
                 try:
                     r=await client.post(url,json=request,headers={'Authorization':f'Bearer {bearer}'})
+                    delivery_timing.provider_result(request['message']['data'],r.status_code)
                     if r.status_code == 200:
                         return True
                     error_code = _fcm_error_code(r)

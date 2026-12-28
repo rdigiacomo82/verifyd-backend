@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import logging
+import android_delivery_timing as delivery_timing
 import os
 from datetime import datetime, timezone
 from typing import Literal, Optional
@@ -365,9 +366,11 @@ def _deliver(school, call_id):
                 token = _token_cipher().decrypt(device["ciphertext"].encode()).decode()
                 if device["transport"] == "fcm":
                     project = os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]
+                    timed = delivery_timing.timed_data(data,"S")
                     response = client.post(f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
                         headers={"Authorization":"Bearer "+_access_token()},
-                        json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s","restricted_package_name":"com.verifyd.safety"},"data":data}})
+                        json={"message":{"token":token,"android":{"priority":"HIGH","ttl":f"{ttl}s","restricted_package_name":"com.verifyd.safety"},"data":timed}})
+                    delivery_timing.provider_result(timed,response.status_code)
                 else:
                     host = "api.sandbox.push.apple.com" if device["transport"]=="voip-sandbox" else "api.push.apple.com"
                     response = client.post(f"https://{host}/3/device/{token}",
