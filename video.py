@@ -772,15 +772,10 @@ def download_video_ytdlp(url: str, output_path: str) -> None:
         raise RuntimeError(f"Could not download video: {msg[:200]}")
 
 
-def clip_first_6_seconds(input_path: str) -> str:
-    """
-    Clip 6 seconds from input_path into a temp file for detection.
-    For videos longer than 12s, clips from 20% into the video rather than
-    the very start — avoids intro frames that may not represent the full video.
-    Returns the path to the clipped file.
-    Caller is responsible for deleting it after use.
-    Raises ValueError if the input file is not valid video.
-    """
+_PREVIEW_FILTER = "scale='min(iw,720)':'min(ih,1280)',scale=trunc(iw/2)*2:trunc(ih/2)*2"
+
+
+def _preview_offset(input_path: str) -> int:
     if not is_valid_video(input_path):
         raise ValueError(
             "File does not appear to be a valid video. "
@@ -802,13 +797,26 @@ def clip_first_6_seconds(input_path: str) -> str:
     except Exception:
         pass
 
+    return start_offset
+
+
+def clip_first_6_seconds(input_path: str) -> str:
+    """
+    Clip 6 seconds from input_path into a temp file for detection.
+    For videos longer than 12s, clips from 20% into the video rather than
+    the very start — avoids intro frames that may not represent the full video.
+    Returns the path to the clipped file.
+    Caller is responsible for deleting it after use.
+    Raises ValueError if the input file is not valid video.
+    """
+    start_offset = _preview_offset(input_path)
     clipped = os.path.join(TMP_DIR, f"{uuid.uuid4()}.mp4")
     cmd = [
         FFMPEG_BIN, "-y",
         "-ss", str(start_offset),
         "-i", input_path,
         "-t", "6",
-        "-vf", "scale='min(iw,720)':'min(ih,1280)',scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-vf", _PREVIEW_FILTER,
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-crf", "28",
@@ -824,7 +832,25 @@ def clip_first_6_seconds(input_path: str) -> str:
     return clipped
 
 
-def stamp_video(input_path: str, output_path: str, cert_id: str) -> None:
+def stamp_preview(input_path: str, output_path: str, cert_id: str) -> None:
+    """Encode only the certified six-second excerpt, retaining the old compatibility path."""
+    if os.getenv("VERIFYD_FAST_PREVIEW", "1") == "1":
+        try:
+            stamp_video(input_path, output_path, cert_id, preview=True)
+            if os.path.getsize(output_path) > 0 and is_valid_video(output_path):
+                return
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            pass
+        log.warning("Single-pass preview unavailable, using compatibility encoder")
+    clip = clip_first_6_seconds(input_path)
+    try:
+        stamp_video(clip, output_path, cert_id)
+    finally:
+        if os.path.exists(clip):
+            os.remove(clip)
+
+
+def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=False) -> None:
     """
     Burn VeriFYD logo watermark into the video.
     Bottom-right corner, 85% opacity, scales to 25% of video width.
@@ -832,6 +858,16 @@ def stamp_video(input_path: str, output_path: str, cert_id: str) -> None:
     import tempfile
     from PIL import Image
     import numpy as np
+
+    # Limit input and output even if an audio track extends beyond the video.
+    source = ["-i", input_path]
+    limits = []
+    video_input = "[0:v]"
+    if preview:
+        source = ["-ss", str(_preview_offset(input_path)), "-t", "6", "-i", input_path]
+        limits = ["-t", "6", "-map_metadata", "-1", "-map_chapters", "-1",
+                  "-pix_fmt", "yuv420p"]
+        video_input = "[0:v:0]" + _PREVIEW_FILTER + "[scaled];[scaled]"
 
     # Try multiple paths to find logo
     _here = os.path.dirname(os.path.abspath(__file__))
@@ -855,9 +891,9 @@ def stamp_video(input_path: str, output_path: str, cert_id: str) -> None:
             "shadowcolor=black@0.6:shadowx=2:shadowy=2"
         )
         cmd = [
-            FFMPEG_BIN, "-y", "-i", input_path,
-            "-vf", vf,
-            "-map", "0:v:0", "-map", "0:a?",
+            FFMPEG_BIN, "-y", *source, *limits,
+            "-vf", (_PREVIEW_FILTER + "," + vf) if preview else vf,
+            "-map", "0:v:0", "-map", "0:a:0?" if preview else "0:a?",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
             "-c:a", "aac", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart", output_path,
@@ -886,13 +922,13 @@ def stamp_video(input_path: str, output_path: str, cert_id: str) -> None:
     try:
         cmd = [
             FFMPEG_BIN, "-y",
-            "-i", input_path,
-            "-i", tmp_logo.name,
+            *source,
+            "-i", tmp_logo.name, *limits,
             "-filter_complex",
             "[1:v]scale=280:-1,format=rgba,colorchannelmixer=aa=1.0[logo];"
-            "[0:v][logo]overlay=W-w-10:H-h-10[vout]",
+            + video_input + "[logo]overlay=W-w-10:H-h-10[vout]",
             "-map", "[vout]",          # explicit video output — fixes mobile glitch/flutter
-            "-map", "0:a?",            # explicit audio map — fixes missing audio on iOS/mobile
+            "-map", "0:a:0?" if preview else "0:a?",            # explicit audio map — fixes missing audio on iOS/mobile
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-crf", "24",

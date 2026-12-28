@@ -938,7 +938,7 @@ def _build_content_aware_reasoning(
         )
 
 
-def run_detection_multiclip(video_path: str) -> tuple:
+def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
     """
     Multi-clip detection entry point.
     Extracts 1-3 clips from different positions, runs signal detection
@@ -1207,19 +1207,28 @@ def run_detection_multiclip(video_path: str) -> tuple:
             _valid[_chosen_idx] = (_score, _ctx, _pct)
         return _valid
 
-    # Opt in only after measuring worker peak memory under concurrent load.
-    # Start only after clip validation. Join before cleanup and never retry an
-    # audio failure (the analyzer may already have submitted a model request).
-    def _read_audio_once():
+    # For uploads, wait until local audio feature extraction has finished
+    # before running vision inference. Never retry a submitted audio request.
+    def _read_audio_once(on_review=None):
         analyze, contribution = _get_audio_analyzer()
         if analyze and contribution:
-            return analyze(video_path), contribution
+            data = analyze(video_path, on_review=on_review) if on_review else analyze(video_path)
+            return data, contribution
         return None, None
 
     audio_future = None
     if os.getenv("VERIFYD_OVERLAP_AUDIO", "0") == "1":
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
             audio_future = audio_pool.submit(_read_audio_once)
+            valid = _apply_heavy_models_once(valid)
+    elif overlap_review:
+        from threading import Event
+        ready = Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
+            audio_future = audio_pool.submit(_read_audio_once, ready.set)
+            # Also unblock on silent input, missing dependencies or an exception.
+            audio_future.add_done_callback(lambda _: ready.set())
+            ready.wait()
             valid = _apply_heavy_models_once(valid)
     else:
         valid = _apply_heavy_models_once(valid)

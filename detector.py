@@ -817,7 +817,10 @@ def _hf_laplacian_kurtosis(video_path: str, n_frames: int = 15) -> float:
         sharpvals = []
 
         for i in range(0, min(total, n_frames * step), step):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+            # For nearby samples, advance without repeatedly seeking to a keyframe.
+            # Keep long gaps bounded and recover failed grabs with the original seek.
+            if i and (step > 16 or not all(cap.grab() for _ in range(step - 1))):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, i)
             ret, frame = cap.read()
             if not ret:
                 break
