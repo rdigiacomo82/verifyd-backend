@@ -970,6 +970,17 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
                 }, status_code=413)
             f.write(chunk)
 
+    if bytes_written == 0:
+        # The file must be closed before deletion on Windows.
+        try:
+            os.remove(raw_path)
+        except FileNotFoundError:
+            pass
+        return JSONResponse(
+            {"error": "empty_file", "message": "Choose a non-empty video file."},
+            status_code=400,
+        )
+
     await require_path_scan("VIDEO", raw_path, discard_on_error=True)
 
     log.info("upload: saved %dMB file for %s (plan=%s limit=%dMB)",
@@ -2286,6 +2297,11 @@ async def download_certified_file_package(cid: str):
 
     return JSONResponse({"error": "Certified file package not found or expired."}, status_code=404)
 
+def _public_certificate_email(value):
+    """Keep public response fields compatible without identifying the submitter."""
+    return "***@***" if str(value or "").strip() else ""
+
+
 @app.post("/verify-document-seal/")
 async def verify_document_seal(file: UploadFile = File(...)):
     """
@@ -3054,7 +3070,7 @@ def _enrich_certificate_verification_result(result: dict, uploaded_pdf_path: str
             "original_file": db_record.get("original_file", ""),
             "upload_time": db_record.get("upload_time", ""),
             "download_count": db_record.get("download_count", 0),
-            "certified_to": db_record.get("email", ""),
+            "certified_to": _public_certificate_email(db_record.get("email", "")),
             "original_sha256": db_sha,
         }
 
@@ -3504,7 +3520,7 @@ def verify_certificate_by_id(cid: str):
             "captured_at": captured_at,
             "upload_time": cert.get("upload_time", ""),
             "download_count": cert.get("download_count", 0),
-            "certified_to": cert.get("email", ""),
+            "certified_to": _public_certificate_email(cert.get("email", "")),
             "media_type": "web_capture",
             "file_type": "web_capture",
             "record_type": "Certified Web Capture",
@@ -3574,7 +3590,7 @@ def verify_certificate_by_id(cid: str):
         trust_package_url = f"{BASE_URL}/download-trust-mail-package/{cid}" if file_package_available else ""
         trust_filename = str(original_file or "").replace("TrustMail:", "", 1)
         verification_report = {"title": "VeriFYD Trust Mail Verification Report", "status": "FOUND", "record_type": "Certified Trust Mail", "certificate_id": cid, "database_match": "YES", "certified_document_available": "YES" if document_available else "NO", "certified_file_package_available": "YES" if file_package_available else "NO", "trust_level": "DATABASE RECORD FOUND", "message": "This Trust Mail certificate ID exists in the VeriFYD certificate database. The certified email report, original email hash, evidence package, and attachment inventory are preserved in the Trust Mail package.", "original_sha256": original_sha256, "certified_document_sha256": certified_document_sha256, "certified_file_package_sha256": certified_file_package_sha256}
-        return JSONResponse({"verified": True, "status": "found", "verification_status": "CERTIFICATE_RECORD_FOUND", "certificate_id": cid, "label": "TRUST MAIL CERTIFIED", "authenticity": "", "ai_score": "", "authenticity_score": "", "original_file": trust_filename, "upload_time": cert.get("upload_time", ""), "download_count": cert.get("download_count", 0), "certified_to": cert.get("email", ""), "media_type": "trust_mail", "file_type": "trust_mail", "record_type": "Certified Trust Mail", "download_type": "certified_trust_mail", "trust_mail": True, "status_label": "TRUST MAIL CERTIFIED", "display_status": "TRUST MAIL RECORD VERIFIED", "result_status": "TRUST MAIL CERTIFIED", "sha256": original_sha256, "original_sha256": original_sha256, "original_hash": original_sha256, "certified_document_sha256": certified_document_sha256, "certified_document_hash": certified_document_sha256, "certified_file_package_sha256": certified_file_package_sha256, "certified_file_package_hash": certified_file_package_sha256, "certified_evidence_package_hash": certified_file_package_sha256, "certified_file_hash": certified_file_hash, "certified_document_available": bool(document_available), "certified_file_package_available": bool(file_package_available), "certified_evidence_package_available": bool(file_package_available), "video_available": False, "audio_available": False, "photo_available": False, "download_url": trust_document_download_url or trust_package_url, "certified_document_url": trust_document_download_url, "certified_file_package_url": trust_package_url, "certified_evidence_package_url": trust_package_url, "evidence_package_url": trust_package_url, "download_all_certified_files_url": trust_package_url, "verification_report": verification_report})
+        return JSONResponse({"verified": True, "status": "found", "verification_status": "CERTIFICATE_RECORD_FOUND", "certificate_id": cid, "label": "TRUST MAIL CERTIFIED", "authenticity": "", "ai_score": "", "authenticity_score": "", "original_file": trust_filename, "upload_time": cert.get("upload_time", ""), "download_count": cert.get("download_count", 0), "certified_to": _public_certificate_email(cert.get("email", "")), "media_type": "trust_mail", "file_type": "trust_mail", "record_type": "Certified Trust Mail", "download_type": "certified_trust_mail", "trust_mail": True, "status_label": "TRUST MAIL CERTIFIED", "display_status": "TRUST MAIL RECORD VERIFIED", "result_status": "TRUST MAIL CERTIFIED", "sha256": original_sha256, "original_sha256": original_sha256, "original_hash": original_sha256, "certified_document_sha256": certified_document_sha256, "certified_document_hash": certified_document_sha256, "certified_file_package_sha256": certified_file_package_sha256, "certified_file_package_hash": certified_file_package_sha256, "certified_evidence_package_hash": certified_file_package_sha256, "certified_file_hash": certified_file_hash, "certified_document_available": bool(document_available), "certified_file_package_available": bool(file_package_available), "certified_evidence_package_available": bool(file_package_available), "video_available": False, "audio_available": False, "photo_available": False, "download_url": trust_document_download_url or trust_package_url, "certified_document_url": trust_document_download_url, "certified_file_package_url": trust_package_url, "certified_evidence_package_url": trust_package_url, "evidence_package_url": trust_package_url, "download_all_certified_files_url": trust_package_url, "verification_report": verification_report})
 
     media_type = "document" if document_available or certified_document_sha256 else (
         "audio" if audio_available or certified_audio_sha256 else
@@ -3623,7 +3639,7 @@ def verify_certificate_by_id(cid: str):
         "original_file": original_file,
         "upload_time": cert.get("upload_time", ""),
         "download_count": cert.get("download_count", 0),
-        "certified_to": cert.get("email", ""),
+        "certified_to": _public_certificate_email(cert.get("email", "")),
         "media_type": media_type,
         "file_type": media_type,
 
@@ -4010,7 +4026,7 @@ def certificate_lookup(cid: str):
             video_available = bool(r.exists(f"cert:{cid}"))
         except Exception:
             pass
-    certified_to = cert.get("email") or ""
+    certified_to = _public_certificate_email(cert.get("email"))
     return {
         "certificate_id":  cert["cert_id"],
         "label":           cert["label"],
