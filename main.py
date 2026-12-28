@@ -577,6 +577,8 @@ app.include_router(school_district_dashboard_router)
 app.include_router(school_district_registration_router)
 app.include_router(school_district_invitations_router)
 app.include_router(safety_practice_router)
+from safety_pair import router as two_device_demo_router
+app.include_router(two_device_demo_router)
 app.include_router(school_live_comms_router)
 app.include_router(school_comms_setup_router)
 app.include_router(school_staff_responses_router)
