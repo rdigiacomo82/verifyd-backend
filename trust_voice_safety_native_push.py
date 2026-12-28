@@ -1,5 +1,7 @@
 """Remote alert notifications for com.verifyd.safety, isolated from VoIP tokens."""
 import hashlib
+import secrets
+from fastapi.responses import JSONResponse
 import logging
 import os
 import re
@@ -18,6 +20,7 @@ log = logging.getLogger(__name__)
 
 
 class Registration(BaseModel):
+    background_refresh: bool = False
     installation: UUID
     transport: Literal["apns-production", "apns-sandbox", "fcm"]
     token: str = Field(min_length=32, max_length=4096)
@@ -59,6 +62,109 @@ def _token_details(body):
 def _installation_lock(cur, body, digest):
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("safety-token:"+digest,))
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("safety-installation:"+str(body.installation),))
+
+
+def _grants(cur):
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_push_renewals (
+        installation UUID PRIMARY KEY, identity_id TEXT NOT NULL, session_ref TEXT NOT NULL,
+        school_id TEXT, grant_hash TEXT UNIQUE NOT NULL, expires_at TIMESTAMPTZ NOT NULL)""")
+
+
+def _clear_renewal(cur,installation):
+    cur.execute("SELECT to_regclass('verifyd_safety_push_renewals') AS grants")
+    if cur.fetchone()["grants"]:
+        cur.execute("DELETE FROM verifyd_safety_push_renewals WHERE installation=%s",(str(installation),))
+
+
+def _receipt(cur,body,identity,session,school,digest):
+    _grants(cur)
+    secret=secrets.token_hex(32)
+    cur.execute("""INSERT INTO verifyd_safety_push_renewals
+        (installation,identity_id,session_ref,school_id,grant_hash,expires_at)
+        VALUES(%s,%s,%s,%s,%s,now()+interval '30 days')
+        ON CONFLICT(installation) DO UPDATE SET identity_id=EXCLUDED.identity_id,
+        session_ref=EXCLUDED.session_ref,school_id=EXCLUDED.school_id,
+        grant_hash=EXCLUDED.grant_hash,expires_at=EXCLUDED.expires_at""",
+        (str(body.installation),identity,session,school,hashlib.sha256(secret.encode()).hexdigest()))
+    return JSONResponse({"registered":True,"refresh_device":secret,"token_digest":digest},
+                        headers={"Cache-Control":"no-store"})
+
+
+class Renewal(BaseModel,extra="forbid"):
+    previous_digest: str=Field(pattern=r"^[a-f0-9]{64}$")
+    token: str=Field(min_length=32,max_length=4096,pattern=r"^[A-Za-z0-9_:.-]+$")
+
+
+@router.put("/devices/{installation}/fcm-refresh")
+def renew(installation:UUID, body:Renewal, secret:Optional[str]=Header(None,alias="X-VeriFYD-FCM-Refresh")):
+    """Refresh an existing FCM binding only. Never authorize, insert or restore a removed device."""
+    if not enabled():
+        raise HTTPException(503,"Safety push enrollment unavailable")
+    invalid=HTTPException(401,"Enrollment required")
+    if not secret or not re.fullmatch("[a-f0-9]{64}",secret):
+        raise invalid
+    from trust_voice_school_call_delivery import ensure_devices,check_fcm_registration
+    key=str(installation)
+    token=Registration(installation=installation,transport="fcm",token=body.token)
+    digest=hashlib.sha256(body.token.encode()).hexdigest()
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT to_regclass('verifyd_safety_push_renewals') AS grants")
+        if not cur.fetchone()["grants"]:
+            raise invalid
+        _installation_lock(cur,token,digest)
+        cur.execute("""SELECT * FROM verifyd_safety_push_renewals WHERE installation=%s
+            AND grant_hash=%s AND expires_at>now() FOR UPDATE""",(key,hashlib.sha256(secret.encode()).hexdigest()))
+        g=cur.fetchone()
+        if not g:
+            raise invalid
+        who,session,school=g["identity_id"],g["session_ref"],g["school_id"]
+        if school is not None:
+            if not student_enabled(school):
+                raise invalid
+            from trust_voice_school_student_device import _session_by_digest
+            ctx=_session_by_digest(session)
+            if ctx["student_id"]!=who or ctx["school_id"]!=school:
+                raise invalid
+            cur.execute("""SELECT digest FROM verifyd_safety_student_native_devices WHERE installation=%s
+                AND transport='fcm' AND identity_id=%s AND session_hash=%s AND school_id=%s FOR UPDATE""",
+                (key,who,session,school))
+        else:
+            cur.execute("""SELECT d.digest FROM verifyd_safety_native_devices d
+                JOIN verifyd_voice_sessions s USING(identity_id,session_id)
+                WHERE d.installation=%s AND d.transport='fcm' AND d.identity_id=%s
+                AND d.session_id=%s AND s.revoked_at IS NULL FOR UPDATE OF d""",(key,who,session))
+        row=cur.fetchone()
+        if not row:
+            raise invalid
+        old=row["digest"]
+        if old not in (body.previous_digest,digest):
+            raise HTTPException(409,"Stale enrollment")
+        ensure_devices(cur)
+        check_fcm_registration(cur,digest)
+        if old!=digest:
+            cur.execute("""SELECT 1 FROM verifyd_safety_native_devices WHERE transport='fcm' AND digest=%s
+                UNION ALL SELECT 1 FROM verifyd_safety_student_native_devices WHERE transport='fcm' AND digest=%s
+                UNION ALL SELECT 1 FROM verifyd_school_call_devices WHERE transport='fcm' AND digest=%s
+                AND (installation<>%s OR identity_id<>%s OR session_ref<>%s) LIMIT 1""",(digest,digest,digest,key,who,session))
+            if cur.fetchone():
+                raise HTTPException(409,"Registration conflict")
+            _,ciphertext=_token_details(token)
+            if school is not None:
+                cur.execute("""UPDATE verifyd_safety_student_native_devices SET digest=%s,ciphertext=%s
+                    WHERE installation=%s AND transport='fcm' AND digest=%s AND identity_id=%s
+                    AND session_hash=%s AND school_id=%s""",(digest,ciphertext,key,old,who,session,school))
+            else:
+                cur.execute("""UPDATE verifyd_safety_native_devices SET digest=%s,ciphertext=%s
+                    WHERE installation=%s AND transport='fcm' AND digest=%s AND identity_id=%s
+                    AND session_id=%s""",(digest,ciphertext,key,old,who,session))
+            # Preserve existing call authorization and handset credential. Never add a school or role.
+            cur.execute("""UPDATE verifyd_school_call_devices SET digest=%s,ciphertext=%s
+                WHERE installation=%s AND transport='fcm' AND digest=%s AND identity_id=%s
+                AND session_ref=%s AND student=%s AND (%s::text IS NULL OR school=%s)""",
+                (digest,ciphertext,key,old,who,session,school is not None,school,school))
+    log.info("Safety FCM renewal succeeded changed=%s",old!=digest)
+    return JSONResponse({"registered":True,"token_digest":digest},headers={"Cache-Control":"no-store"})
 
 
 @router.put("/devices")
@@ -105,6 +211,10 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
             identity_id=EXCLUDED.identity_id,session_id=EXCLUDED.session_id,
             digest=EXCLUDED.digest,ciphertext=EXCLUDED.ciphertext""",
                     (str(body.installation), body.transport, identity["id"], session["session_id"], digest, ciphertext))
+        if body.background_refresh and body.transport=="fcm":
+            return _receipt(cur,body,identity["id"],session["session_id"],None,digest)
+        if body.transport=="fcm":
+            _clear_renewal(cur,body.installation)
     return {"registered": True}
 
 
@@ -147,6 +257,10 @@ def register_student(body: Registration, session: Optional[str]=Header(None,alia
             identity_id=EXCLUDED.identity_id,school_id=EXCLUDED.school_id,session_hash=EXCLUDED.session_hash,
             digest=EXCLUDED.digest,ciphertext=EXCLUDED.ciphertext""",
             (str(body.installation),body.transport,ctx["student_id"],ctx["school_id"],session_hash,digest,ciphertext))
+        if body.background_refresh and body.transport=="fcm":
+            return _receipt(cur,body,ctx["student_id"],session_hash,ctx["school_id"],digest)
+        if body.transport=="fcm":
+            _clear_renewal(cur,body.installation)
     return {"registered":True}
 
 @router.delete("/student-devices/{installation}")
@@ -158,6 +272,8 @@ def unregister_student(installation: UUID,session: Optional[str]=Header(None,ali
         cur.execute("""DELETE FROM verifyd_safety_student_native_devices WHERE installation=%s
             AND school_id=%s AND identity_id=%s AND session_hash=%s""",
             (str(installation),ctx["school_id"],ctx["student_id"],session_hash))
+        if cur.rowcount:
+            _clear_renewal(cur,installation)
     return {"registered":False}
 
 def _student_devices(identity_id,school_id):
@@ -303,4 +419,6 @@ def unregister(installation: UUID, authorization: Optional[str] = Header(None)):
         cur.execute("""DELETE FROM verifyd_safety_native_devices WHERE installation=%s
                     AND identity_id=%s AND session_id=%s""",
                     (str(installation), identity["id"], session["session_id"]))
+        if cur.rowcount:
+            _clear_renewal(cur,installation)
     return {"registered": False}
