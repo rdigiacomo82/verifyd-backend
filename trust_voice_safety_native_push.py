@@ -3,6 +3,7 @@ import hashlib
 import secrets
 from fastapi.responses import JSONResponse
 import logging
+import android_delivery_timing as delivery_timing
 import os
 import re
 import time
@@ -372,9 +373,11 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                     if device["transport"] == "fcm":
                         stage = "fcm"
                         project = os.environ["VERIFYD_SAFETY_FCM_PROJECT_ID"]
+                        timed = delivery_timing.timed_data(android["data"],"A") if category in ("urgent","all_clear") else android["data"]
                         response = client.post(f"https://fcm.googleapis.com/v1/projects/{project}/messages:send",
                             headers={"Authorization": "Bearer " + _access_token()},
-                            json={"message": {"token": token, "android": android}})
+                            json={"message": {"token": token, "android": {**android,"data":timed}}})
+                        delivery_timing.provider_result(timed,response.status_code)
                         invalid = _fcm_error_code(response) == "UNREGISTERED" if not response.is_success else False
                     else:
                         stage = "apns_signing"
