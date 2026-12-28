@@ -2,6 +2,13 @@
 
 **Coordination target:** [VeriFYD Calling](https://chatgpt.com/g/g-p-6b31aec84d48819180e9e8904e84c411-verifyd-calling/c/6b31aecf-0e58-83e9-8d4c-7feb3e05f596). This is a shared engineering handoff, not a claim that a message was sent to another chat. It must be integrated with the current native calling branches, not the marketing work or unrelated website changes.
 
+## Latest integration update (December 28, 2026)
+The source patches below are historical and superseded by the current isolated native validation branch. **Do not apply those older patches to a signed build** because the native API now requires a monotonic `generation` on registration and unlink. A server-side ordered tombstone rejects stale PUTs and older DELETEs; it is bound to an installation and normal session, and remains effective after unlink. This prevents delayed enrollment from silently re-enabling opted-out reminders.
+- [Therapy Android and iOS native QA branch](https://github.com/rdigiacomo82/verifyd-safety-ios/tree/qa/therapy-calendar-native-20261228): exact Android Build 29 source subset (compile-only, not an APK), iOS after Teach VERA / Caller Check, explicit calendar UI and session ordering. First Android compile [52344776446](https://github.com/rdigiacomo82/verifyd-safety-ios/actions/runs/52344776446) and first iOS unsigned compile [52345501319](https://github.com/rdigiacomo82/verifyd-safety-ios/actions/runs/52345501319) passed before generation hardening; final paired compile required.
+- [Safety Android isolated QA branch](https://github.com/rdigiacomo82/verifyd-safety-android/tree/qa/safety-calendar-native-20261228): [offline emulator test 52344834717](https://github.com/rdigiacomo82/verifyd-safety-android/actions/runs/52344834717) passed 12/12, including scheduled TEST public/private label and routine isolation plus existing call controls; [protected baseline 52344834552](https://github.com/rdigiacomo82/verifyd-safety-android/actions/runs/52344834552) passed unmodified. SAFETY iOS delegate source forwards the APNs title, without rewriting it; live provider/device verification is still required.
+- Post-hardening: 12/12 disposable PG regressions, including stale PUT/DELETE rejection, and 10/10 synthetic provider-envelope tests passed. 10/10 JavaScript lifecycle tests passed. No real provider, device, signing, API deployment, frontend publication, or flags.
+- Physical testing remains mandatory; no native store submissions or production release. The shared Calling branch safeguards remain intact.
+
 ## Scope and source bases
 
 - Shared backend draft [PR #397](https://github.com/rdigiacomo82/verifyd-backend/pull/397), originally at `195377d129e950816e6f8f77a26430cdef2ba9b0`. No deployment or flag changes.

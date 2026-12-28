@@ -34,6 +34,7 @@ class Registration(BaseModel, extra="forbid"):
     app_id: Literal["com.verifyd.therapy"]
     token: str = Field(min_length=32,max_length=4096)
     opted_in: Literal[True]
+    generation: int = Field(ge=1,le=9007199254740991,strict=True)
 
 def schema(cur):
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_therapy_calendar_native_devices (
@@ -41,6 +42,26 @@ def schema(cur):
         session_id TEXT NOT NULL, digest TEXT NOT NULL, ciphertext TEXT NOT NULL,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         PRIMARY KEY(installation,transport), UNIQUE(transport,digest))""")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_therapy_calendar_native_order (
+        installation UUID NOT NULL, session_id TEXT NOT NULL, generation BIGINT NOT NULL,
+        opted_in BOOLEAN NOT NULL, PRIMARY KEY(installation,session_id))""")
+
+def ordered(cur,installation,sid,generation,opted_in):
+    # The caller holds the installation lock. A completed disconnect is a
+    # tombstone: it cannot be undone by a delayed or replayed PUT of the same
+    # or any older generation. A new explicit consent uses a newer generation.
+    cur.execute("""SELECT generation,opted_in FROM verifyd_therapy_calendar_native_order
+        WHERE installation=%s AND session_id=%s""",(str(installation),sid))
+    row=cur.fetchone()
+    if row and (generation<row["generation"] or
+        (generation==row["generation"] and opted_in and not row["opted_in"])):
+        raise HTTPException(409,"Calendar operation superseded")
+    cur.execute("""INSERT INTO verifyd_therapy_calendar_native_order
+        (installation,session_id,generation,opted_in) VALUES(%s,%s,%s,%s)
+        ON CONFLICT(installation,session_id) DO UPDATE SET
+        generation=EXCLUDED.generation,opted_in=EXCLUDED.opted_in""",
+        (str(installation),sid,generation,opted_in))
+
 
 def identity(authorization):
     from trust_voice_native_calls import _auth
@@ -77,6 +98,7 @@ def register(body: Registration, authorization: Optional[str]=Header(None)):
         cur.execute("""SELECT 1 FROM verifyd_voice_sessions WHERE session_id=%s
             AND identity_id=%s AND revoked_at IS NULL""",(sid,uid))
         if not cur.fetchone(): raise HTTPException(401,"Session no longer active")
+        ordered(cur,body.installation,sid,body.generation,True)
         cur.execute("""SELECT count(*) AS n FROM verifyd_therapy_calendar_native_devices d
             JOIN verifyd_voice_sessions s USING(identity_id,session_id)
             WHERE d.identity_id=%s AND s.revoked_at IS NULL
@@ -95,14 +117,17 @@ def register(body: Registration, authorization: Optional[str]=Header(None)):
     return {"registered":True,"identity_id":uid,"app_id":BUNDLE}
 
 @router.delete("/devices/{installation}")
-def unregister(installation: UUID, authorization: Optional[str]=Header(None)):
+def unregister(installation: UUID, generation: int, authorization: Optional[str]=Header(None)):
     uid,sid=identity(authorization)
+    if not 1<=generation<=9007199254740991:
+        raise HTTPException(422,"Invalid calendar operation")
     with get_db() as conn:
-        cur=conn.cursor()
-        cur.execute("SELECT to_regclass('verifyd_therapy_calendar_native_devices') AS devices")
-        if cur.fetchone()["devices"]:
-            cur.execute("""DELETE FROM verifyd_therapy_calendar_native_devices
-                WHERE installation=%s AND identity_id=%s AND session_id=%s""",(str(installation),uid,sid))
+        cur=conn.cursor();schema(cur)
+        for key in sorted({"therapy-cal-id:"+uid,"therapy-cal-install:"+str(installation)}):
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",(key,))
+        ordered(cur,installation,sid,generation,False)
+        cur.execute("""DELETE FROM verifyd_therapy_calendar_native_devices
+            WHERE installation=%s AND identity_id=%s AND session_id=%s""",(str(installation),uid,sid))
     return {"registered":False}
 
 def devices(uid):

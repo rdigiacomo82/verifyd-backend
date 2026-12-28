@@ -342,7 +342,7 @@ class CalendarPG(unittest.TestCase):
         path="/trust-voice/therapy/calendar-native/devices"
         install=str(uuid.uuid4())
         fixture="a"*121
-        body={"installation":install,"transport":"fcm","app_id":"com.verifyd.therapy","token":fixture,"opted_in":True}
+        body={"installation":install,"transport":"fcm","app_id":"com.verifyd.therapy","token":fixture,"opted_in":True,"generation":100}
         self.assertEqual(client.put(path,headers=headers("patient"),json=body).status_code,404)
         mode={"VERIFYD_THERAPY_CALENDAR_NATIVE_PUSH_ENABLED":"true",
             "VERIFYD_THERAPY_CALENDAR_PILOT_ENABLED":"1",
@@ -356,10 +356,10 @@ class CalendarPG(unittest.TestCase):
             d=native.devices("patient");self.assertEqual(len(d),1);self.assertNotEqual(d[0]["ciphertext"],fixture)
             self.assertEqual(native.devices("other"),[]);self.assertTrue(native.current(d[0],"patient"))
             # A different identity cannot remove this device.
-            self.assertEqual(client.delete(path+"/"+install,headers=headers("other")).status_code,200)
+            self.assertEqual(client.delete(path+"/"+install+"?generation=100",headers=headers("other")).status_code,200)
             self.assertTrue(native.current(d[0],"patient"))
             # Rebind same installation/token to the active session of the new account.
-            self.assertEqual(client.put(path,headers=headers("other"),json=body).status_code,200)
+            self.assertEqual(client.put(path,headers=headers("other"),json={**body,"generation":101}).status_code,200)
             self.assertFalse(native.current(d[0],"patient"));self.assertEqual(native.devices("patient"),[])
             d2=native.devices("other");self.assertEqual(len(d2),1)
             with db() as conn:conn.cursor().execute("UPDATE verifyd_voice_sessions SET revoked_at='test' WHERE session_id='fixture_other'")
@@ -368,8 +368,15 @@ class CalendarPG(unittest.TestCase):
                 self.assertEqual(client.put(path,headers=headers("other"),json=body).status_code,401)
             finally:
                 with db() as conn:conn.cursor().execute("UPDATE verifyd_voice_sessions SET revoked_at=NULL WHERE session_id='fixture_other'")
-            self.assertEqual(client.delete(path+"/"+install,headers=headers("other")).status_code,200)
+            self.assertEqual(client.delete(path+"/"+install+"?generation=101",headers=headers("other")).status_code,200)
             self.assertEqual(native.devices("other"),[])
+            self.assertEqual(client.put(path,headers=headers("other"),json={**body,"generation":101}).status_code,409)
+            self.assertEqual(client.put(path,headers=headers("other"),json={**body,"generation":100}).status_code,409)
+            self.assertEqual(native.devices("other"),[])
+            self.assertEqual(client.put(path,headers=headers("other"),json={**body,"generation":102}).status_code,200)
+            self.assertEqual(client.delete(path+"/"+install+"?generation=101",headers=headers("other")).status_code,409)
+            self.assertEqual(len(native.devices("other")),1)
+            self.assertEqual(client.delete(path+"/"+install+"?generation=102",headers=headers("other")).status_code,200)
 
     def test_zz_pilot_fails_closed_and_targets_only_approved_fixtures(self):
         # Deliberately create due jobs outside the pilot before toggling it.
