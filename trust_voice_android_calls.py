@@ -708,7 +708,8 @@ async def android_call_media(websocket: WebSocket, call_id: str):
         owner = uuid.uuid4().hex
         _native_resume_sockets[owner] = (identity_id, call_id, websocket)
         attempted_claim = True
-        await apply_call_action(call_id, identity_id, 'call_answer', android_socket=websocket, android_owner=owner)
+        await apply_call_action(call_id, identity_id, 'call_answer', android_socket=websocket, android_owner=owner,
+                                check_endpoint=[str(device.get("session_id") or ""),owner] if device.get("session_id") else None)
 
         # Recheck revocation on a monotonic schedule even on a busy connection.
         next_auth = time.monotonic() + 20
@@ -730,7 +731,14 @@ async def android_call_media(websocket: WebSocket, call_id: str):
             kind = message.get('type')
             if kind == 'call_end':
                 return
-            if kind == 'ping':
+            if kind == "caller_check":
+                import trust_voice_caller_check as checks
+                if await asyncio.to_thread(_paired_identity, authorization) != identity_id:
+                    await websocket.close(code=4403)
+                    return
+                await checks.handle(websocket,call_id,_device_scope(device),identity_id,
+                                    {"session_id":device.get("session_id"),"connection_id":owner},message)
+            elif kind == 'ping':
                 await websocket.send_json({'type': 'pong'})
             elif kind in ('webrtc_answer', 'webrtc_ice'):
                 await relay_call_media(call_id, identity_id, message, android_socket=websocket, android_owner=owner)
@@ -850,7 +858,10 @@ async def scoped_native_resume_media(websocket: WebSocket, call_id: str, platfor
                 raise HTTPException(409,detail={"error":"call_resume_rejected"})
             if not await asyncio.to_thread(voice._resume_sessions_valid,record):
                 raise HTTPException(403,detail={"error":"call_resume_rejected"})
-            if kind=="call_resume_heartbeat":
+            if kind=="caller_check":
+                import trust_voice_caller_check as checks
+                await checks.handle(websocket,call_id,record.get("app_scope","circle"),ctx["identity_id"],ctx,message)
+            elif kind=="call_resume_heartbeat":
                 updated=await verified("heartbeat")
                 peer=resume.leg_for(updated,updated["caller_id"])
                 await websocket.send_json({"type":"call_resume_alive","call_id":call_id,

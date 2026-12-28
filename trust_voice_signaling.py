@@ -59,6 +59,7 @@ from trust_voice_permissions import call_permission_decision
 from trust_voice_shared_state import enabled as _shared_state_enabled
 from trust_voice_shared_state import get_voice_shared_state
 import trust_voice_call_resume as resume_protocol
+import trust_voice_caller_check as caller_check
 
 log = logging.getLogger("verifyd.trust_voice.signaling")
 
@@ -2537,7 +2538,7 @@ async def relay_call_media(call_id: str, identity_id: str, message: dict, *,
 async def apply_call_action(call_id: str, identity_id: str, action: str, *,
                             android_socket: Optional[WebSocket] = None,
                             transport: str = "native_http", resume_binding=None, app_scope: Optional[str] = None,
-                            android_owner: Optional[str] = None) -> dict:
+                            android_owner: Optional[str] = None, check_endpoint=None) -> dict:
     """Atomically coordinate a call transition across backend instances."""
     if action not in {"call_answer", "call_decline", "call_end"}:
         raise HTTPException(400, detail={"error": "invalid_action"})
@@ -2606,6 +2607,8 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
     if action == "call_answer":
         if android_owner:
             changes["android_media_owner"] = android_owner
+        if call.get("check_from"):
+            changes["check_to"] = check_endpoint or caller_check.endpoint(resume_binding)
         caller_binding = call.get("resume_caller_offer")
         if transport in {"android_resume","ios_resume"} and (
             not resume_protocol.native_enabled(transport.split("_")[0]) or not _shared_state_enabled()
@@ -2640,6 +2643,8 @@ async def apply_call_action(call_id: str, identity_id: str, action: str, *,
                  call_id, "android_media" if android_socket is not None else transport,
                  bool(updated.get("resume_legs")))
         event = {"type": "call_answered", "call_id": call_id}
+        if caller_check.bound(updated,time.time()):
+            event["caller_check_v1"] = True
         if updated.get("resume_legs"):
             event["resume_enabled"] = True
             event["resume_heartbeat_seconds"] = resume_protocol.HEARTBEAT_SECONDS
@@ -2874,6 +2879,10 @@ async def signaling_ws(
                 )
             )
 
+            if msg_type == "caller_check":
+                await caller_check.handle(websocket,message.get("call_id"),app_scope,identity_id,
+                                          _connection_meta.get(id(websocket)),message)
+                continue
             if msg_type in {"call_resume", "call_resume_heartbeat"}:
                 try:
                     if not negotiated_protocol or token_payload.get("purpose") != "trust_voice_session":
@@ -3153,6 +3162,10 @@ async def signaling_ws(
                 if resume_protocol.enabled() and _shared_state_enabled() and negotiated_protocol and token_payload.get("purpose") == "trust_voice_session":
                     meta = _connection_meta.get(id(websocket), {})
                     call["resume_caller_offer"] = resume_protocol.binding(str(identity_id), meta.get("session_id"), meta.get("connection_id"), message.get("resume_key"))
+
+                if (message.get("caller_check_v1") is True and caller_check.enabled(app_scope)
+                        and _shared_state_enabled() and negotiated_protocol and token_payload.get("purpose") == "trust_voice_session"):
+                    call["check_from"] = caller_check.endpoint(_connection_meta.get(id(websocket)))
 
                 # Persist history before exposing the call to a fast answer.
                 _create_call_history(
@@ -4009,6 +4022,8 @@ async def signaling_ws(
                 call_id = str(message.get("call_id") or "").strip()
                 try:
                     kwargs = {}
+                    if msg_type == "call_answer" and negotiated_protocol and token_payload.get("purpose") == "trust_voice_session" and caller_check.enabled(app_scope):
+                        kwargs.update(check_endpoint=caller_check.endpoint(_connection_meta.get(id(websocket))), app_scope=app_scope)
                     if msg_type == "call_answer" and resume_protocol.enabled() and negotiated_protocol and token_payload.get("purpose") == "trust_voice_session":
                         meta = _connection_meta.get(id(websocket), {})
                         kwargs["resume_binding"] = resume_protocol.binding(str(identity_id), meta.get("session_id"), meta.get("connection_id"), message.get("resume_key"))
