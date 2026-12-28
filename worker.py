@@ -308,7 +308,7 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         sha256 = hashlib.sha256(file_bytes).hexdigest()
 
     try:
-        log.info("Worker: starting detection for job=%s email=%s", job_id, email)
+        log.info("Worker: starting detection for job=%s", job_id)
 
         # AI_SOURCE_PROVENANCE_PATCH: preserve original upload filename/source text.
         # Detection receives a temp/R2-staged path, so write a sidecar to keep
@@ -651,7 +651,7 @@ def process_audio_upload_job(file_key: str, filename: str, email: str, suppress_
                             log.info("Worker: audio certification email suppressed for child job=%s", job_id)
                         else:
                             sent = send_certification_email(email, job_id, authenticity, filename, download_url, is_audio=True)
-                        log.info("Worker: audio certification email sent=%s job=%s email=%s", sent, job_id, email)
+                        log.info("Worker: audio certification email sent=%s job=%s", sent, job_id)
                     except Exception as em:
                         log.warning("Worker: audio certification email failed for %s: %s", job_id, em)
 
@@ -925,7 +925,7 @@ def process_photo_upload_job(file_key: str, filename: str, email: str, suppress_
                         log.info("Worker: photo certification email suppressed for child job=%s", job_id)
                     else:
                         sent = send_certification_email(email, job_id, authenticity, filename, download_url, is_photo=True)
-                    log.info("Worker: photo certification email sent=%s job=%s email=%s", sent, job_id, email)
+                    log.info("Worker: photo certification email sent=%s job=%s", sent, job_id)
                 except Exception as em:
                     log.warning("Worker: photo certification email failed for %s: %s", job_id, em)
 
@@ -1104,7 +1104,7 @@ def process_photo_link_job(job_id: str, image_url: str, email: str) -> dict:
                             log.info("Worker: photo-link certification email suppressed for child job=%s", job_id)
                         else:
                             sent = send_certification_email(email, job_id, authenticity, image_url, download_url, is_photo=True)
-                        log.info("Worker: linked photo certification email sent=%s job=%s email=%s", sent, job_id, email)
+                        log.info("Worker: linked photo certification email sent=%s job=%s", sent, job_id)
                     except Exception as em:
                         log.warning("Worker: linked photo certification email failed for %s: %s", job_id, em)
 
@@ -1455,7 +1455,7 @@ def process_document_upload_job(file_key: str, filename: str, email: str, suppre
             r.delete(file_key)
             sha256 = _hashlib.sha256(file_bytes).hexdigest()
 
-        log.info("Worker: starting document detection job=%s email=%s filename=%s", job_id, email, filename)
+        log.info("Worker: starting document detection job=%s filename=%s", job_id, filename)
 
         image_document_exts = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif")
         if ext in image_document_exts:
@@ -1717,7 +1717,7 @@ def process_document_upload_job(file_key: str, filename: str, email: str, suppre
                                 log.info("Worker: document certification email suppressed for child job=%s", job_id)
                             else:
                                 _sent = send_certification_email(email, job_id, authenticity, filename, email_download_url, is_document=True)
-                            log.info("Worker: document certification email sent=%s job=%s email=%s", _sent, job_id, email)
+                            log.info("Worker: document certification email sent=%s job=%s", _sent, job_id)
                         except Exception as _em:
                             log.warning("Worker: document certification email failed for %s: %s", job_id, _em)
                 else:
@@ -2085,7 +2085,7 @@ def process_trust_desk_zip_job(
             raise ValueError("Trust Desk intake currently accepts ZIP files only")
 
         original_zip_sha256 = sha256_file(zip_path)
-        log.info("Trust Desk: starting ZIP intake, routing, and final assembly job=%s email=%s file=%s sha256=%s", job_id, email, filename, original_zip_sha256)
+        log.info("Trust Desk: starting ZIP intake, routing, and final assembly job=%s file=%s sha256=%s", job_id, filename, original_zip_sha256)
 
         try:
             increment_user_uses(email)
@@ -2246,7 +2246,7 @@ def process_trust_desk_zip_job(
                 download_url=download_url,
                 summary=summary,
             )
-            log.info("Trust Desk: consolidated ready email sent=%s job=%s email=%s", sent, job_id, email)
+            log.info("Trust Desk: consolidated ready email sent=%s job=%s", sent, job_id)
         except Exception as email_exc:
             log.warning("Trust Desk: consolidated ready email failed job=%s: %s", job_id, email_exc)
 
@@ -2356,7 +2356,7 @@ def process_trust_mail_job(file_key: str, filename: str, email: str, suppress_em
             r.delete(file_key)
             original_sha256 = _hashlib.sha256(file_bytes).hexdigest()
         from trust_mail import create_certified_trust_mail
-        log.info("Worker: starting Trust Mail job=%s email=%s file=%s", job_id, email, filename)
+        log.info("Worker: starting Trust Mail job=%s file=%s", job_id, filename)
         tm = create_certified_trust_mail(tmp_path, job_id, email=email, filename=filename)
         work_dir = tm.get("work_dir", "") or ""
         report_path = tm.get("report_path", "")
@@ -2366,7 +2366,7 @@ def process_trust_mail_job(file_key: str, filename: str, email: str, suppress_em
         try:
             increment_user_uses(email)
         except Exception as use_e:
-            log.warning("Worker: Trust Mail usage increment failed for %s: %s", email, use_e)
+            log.warning("Worker: Trust Mail usage increment failed job=%s: %s", job_id, type(use_e).__name__)
         insert_certificate(cert_id=job_id, email=email, original_file=f"TrustMail:{filename}", label="TRUST_MAIL", authenticity=100, ai_score=0, sha256=original_sha256, original_sha256=original_sha256, certified_document_sha256=report_sha256, certified_file_package_sha256=package_sha256)
         try:
             update_certificate_hashes(job_id, original_sha256=original_sha256, certified_document_sha256=report_sha256, certified_file_package_sha256=package_sha256)
@@ -2400,7 +2400,7 @@ def process_trust_mail_job(file_key: str, filename: str, email: str, suppress_em
                     from emailer import send_trust_mail_ready_email
                     sent = send_trust_mail_ready_email(to_email=email, certificate_id=job_id, subject=tm.get("subject", ""), sender=tm.get("from", ""), recipient=tm.get("to", ""), message_date=tm.get("message_date", ""), report_url=download_url, package_url=package_url, original_sha256=original_sha256, attachment_count=len(tm.get("attachments") or []))
                 result["email_sent"] = bool(sent)
-                log.info("Worker: Trust Mail ready email sent=%s job=%s email=%s", sent, job_id, email)
+                log.info("Worker: Trust Mail ready email sent=%s job=%s", sent, job_id)
             except Exception as em:
                 result["email_sent"] = False
                 log.warning("Worker: Trust Mail ready email failed for %s: %s", job_id, em)
@@ -2429,7 +2429,7 @@ def process_web_capture_job(job_id: str, url: str, email: str) -> dict:
     work_dir = ""
 
     try:
-        log.info("Worker: starting web capture job=%s email=%s url=%s", job_id, email, (url or '')[:180])
+        log.info("Worker: starting web capture job=%s", job_id)
         capture = create_certified_web_capture(url, job_id, email=email)
         work_dir = capture.get("work_dir", "") or ""
 
@@ -2442,7 +2442,7 @@ def process_web_capture_job(job_id: str, url: str, email: str) -> dict:
         try:
             increment_user_uses(email)
         except Exception as use_e:
-            log.warning("Worker: web capture usage increment failed for %s: %s", email, use_e)
+            log.warning("Worker: web capture usage increment failed job=%s: %s", job_id, type(use_e).__name__)
 
         insert_certificate(
             cert_id=job_id,
@@ -2547,11 +2547,11 @@ def process_web_capture_job(job_id: str, url: str, email: str) -> dict:
                     html_sha256=capture.get("html_sha256", ""),
                 )
                 result["email_sent"] = bool(sent)
-                log.info("Worker: web capture ready email sent=%s job=%s email=%s", sent, job_id, email)
+                log.info("Worker: web capture ready email sent=%s job=%s", sent, job_id)
             except Exception as email_exc:
                 result["email_sent"] = False
                 result["email_error"] = str(email_exc)[:200]
-                log.warning("Worker: web capture ready email failed job=%s email=%s error=%s", job_id, email, email_exc)
+                log.warning("Worker: web capture ready email failed job=%s error=%s", job_id, email_exc)
 
         _store_result(r, job_id, result)
         return result

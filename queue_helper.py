@@ -156,7 +156,7 @@ def _enqueue_file_job(
                 raise Rejected("duplicate delegated descriptor")
             descriptor=DELEGATED_MARKER
             return q.enqueue(process_quarantine_upload_job, descriptor, filename,
-                email, suppress_email, job_id=job_id,
+                email, suppress_email, job_id=job_id, description="VeriFYD media processing",
                 job_timeout=job_timeout + 420, result_ttl=RESULT_TTL_SECONDS)
         finally:
             _safe_remove(raw_path)
@@ -170,7 +170,7 @@ def _enqueue_file_job(
             filename,
             email,
             suppress_email,
-            job_id=job_id,
+            job_id=job_id, description="VeriFYD media processing",
             job_timeout=job_timeout,
             result_ttl=RESULT_TTL_SECONDS,
         )
@@ -183,7 +183,7 @@ def _enqueue_file_job(
         filename,
         email,
         suppress_email,
-        job_id=job_id,
+        job_id=job_id, description="VeriFYD media processing",
         job_timeout=job_timeout,
         result_ttl=RESULT_TTL_SECONDS,
     )
@@ -213,14 +213,14 @@ def enqueue_link(job_id: str, video_url: str, email: str, double_count: bool = F
 
     r = _get_redis(decode_responses=False)
     q = _get_queue(r, QUEUE_NAME)
-    log.info("Enqueue link job: job_id=%s queue=%s url=%s", job_id, QUEUE_NAME, video_url)
+    log.info("Enqueue link job: job_id=%s queue=%s", job_id, QUEUE_NAME)
     return q.enqueue(
         process_link_job,
         job_id,
         video_url,
         email,
         double_count,
-        job_id=job_id,
+        job_id=job_id, description="VeriFYD media processing",
         job_timeout=1200,
         result_ttl=RESULT_TTL_SECONDS,
     )
@@ -255,7 +255,7 @@ def enqueue_photo_link(job_id: str, image_url: str, email: str):
         job_id,
         image_url,
         email,
-        job_id=job_id,
+        job_id=job_id, description="VeriFYD media processing",
         job_timeout=600,
         result_ttl=RESULT_TTL_SECONDS,
     )
@@ -370,7 +370,7 @@ def enqueue_trust_desk_zip(
         submitter_name or "",
         case_number or "",
         notes or "",
-        job_id=job_id,
+        job_id=job_id, description="VeriFYD media processing",
         job_timeout=3600,
         result_ttl=RESULT_TTL_SECONDS,
     )
@@ -479,13 +479,13 @@ def enqueue_web_capture(job_id: str, url: str, email: str):
 
     r = _get_redis(decode_responses=False)
     q = _get_queue(r, QUEUE_NAME)
-    log.info("Enqueue web capture job: job_id=%s queue=%s url=%s", job_id, QUEUE_NAME, (url or '')[:120])
+    log.info("Enqueue web capture job: job_id=%s queue=%s", job_id, QUEUE_NAME)
     return q.enqueue(
         process_web_capture_job,
         job_id,
         url,
         email,
-        job_id=job_id,
+        job_id=job_id, description="VeriFYD media processing",
         job_timeout=900,
         result_ttl=RESULT_TTL_SECONDS,
     )
