@@ -1207,8 +1207,8 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
             _valid[_chosen_idx] = (_score, _ctx, _pct)
         return _valid
 
-    # For uploads, wait until local audio feature extraction has finished
-    # before running vision inference. Never retry a submitted audio request.
+    # Audio uses the original file, independently of selected clip inference.
+    # Join both before blending. Never retry a submitted audio request.
     def _read_audio_once(on_review=None):
         analyze, contribution = _get_audio_analyzer()
         if analyze and contribution:
@@ -1217,10 +1217,18 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
         return None, None
 
     audio_future = None
-    if os.getenv("VERIFYD_OVERLAP_AUDIO", "0") == "1":
+    parallel_short = (overlap_review and len(clips) == 1 and
+                      os.getenv("VERIFYD_SHORT_AUDIO_PARALLEL", "1") == "1")
+    if os.getenv("VERIFYD_OVERLAP_AUDIO", "0") == "1" or parallel_short:
+        import time as _clock
+        pair_start = _clock.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
             audio_future = audio_pool.submit(_read_audio_once)
             valid = _apply_heavy_models_once(valid)
+            visual_done = _clock.monotonic()
+        log.info("Parallel audio/vision total_ms=%d visual_ms=%d short=%s",
+                 1000 * (_clock.monotonic() - pair_start),
+                 1000 * (visual_done - pair_start), parallel_short)
     elif overlap_review:
         from threading import Event
         ready = Event()
