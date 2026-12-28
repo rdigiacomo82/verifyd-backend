@@ -169,6 +169,24 @@ def _initialize_voicemail_schema_if_enabled() -> None:
             os.environ["VERIFYD_VOICEMAIL_INTELLIGENCE_ENABLED"] = "0"
 
 
+def _preload_audio_imports() -> bool:
+    """Resolve lazy modules once. Never open a file or run a DSP kernel before fork."""
+    if os.getenv("VERIFYD_PRELOAD_AUDIO_IMPORTS", "1") != "1":
+        return False
+    started = time.monotonic()
+    try:
+        import librosa
+        # Access attributes to resolve librosa's lazy imports without doing inference.
+        _ = (librosa.load, librosa.stft, librosa.feature.rms,
+             librosa.feature.spectral_bandwidth, librosa.feature.zero_crossing_rate,
+             librosa.feature.melspectrogram, librosa.power_to_db)
+    except Exception as exc:
+        log.warning("Audio import preload unavailable (%s); using job imports", type(exc).__name__)
+        return False
+    log.info("Audio imports ready duration_ms=%d", 1000 * (time.monotonic() - started))
+    return True
+
+
 def main() -> int:
     from redis import Redis
     from rq import Queue, Worker
@@ -186,6 +204,8 @@ def main() -> int:
 
     _preload_dinov2()
     _preload_deepfake()
+    if "verifyd" in queue_names:
+        _preload_audio_imports()
 
     try:
         _log_voicemail_readiness(queue_names)
