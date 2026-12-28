@@ -1207,7 +1207,22 @@ def run_detection_multiclip(video_path: str) -> tuple:
             _valid[_chosen_idx] = (_score, _ctx, _pct)
         return _valid
 
-    valid = _apply_heavy_models_once(valid)
+    # Opt in only after measuring worker peak memory under concurrent load.
+    # Start only after clip validation. Join before cleanup and never retry an
+    # audio failure (the analyzer may already have submitted a model request).
+    def _read_audio_once():
+        analyze, contribution = _get_audio_analyzer()
+        if analyze and contribution:
+            return analyze(video_path), contribution
+        return None, None
+
+    audio_future = None
+    if os.getenv("VERIFYD_OVERLAP_AUDIO", "0") == "1":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as audio_pool:
+            audio_future = audio_pool.submit(_read_audio_once)
+            valid = _apply_heavy_models_once(valid)
+    else:
+        valid = _apply_heavy_models_once(valid)
 
     signal_scores = [score for score, _, _ in valid]
     all_signal_contexts = [ctx for _, ctx, _ in valid]  # all clip contexts for reasoning
@@ -1237,10 +1252,12 @@ def run_detection_multiclip(video_path: str) -> tuple:
     audio_result = {"available": False, "audio_ai_score": 50, "confidence": "unavailable", "evidence": []}
     audio_contribution = 0
     try:
-        analyze_audio, get_audio_contribution = _get_audio_analyzer()
-        if analyze_audio and get_audio_contribution:
+        audio_data, get_audio_contribution = (
+            audio_future.result() if audio_future is not None else _read_audio_once()
+        )
+        if get_audio_contribution:
             _tmp_content_context = (valid[0][1] if valid and len(valid[0]) > 1 else {})
-            audio_result = analyze_audio(video_path)
+            audio_result = audio_data
             audio_contribution = get_audio_contribution(
                 audio_result.get("audio_ai_score", 50),
                 audio_result.get("confidence", "low"),
