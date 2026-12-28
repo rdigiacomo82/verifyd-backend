@@ -891,6 +891,8 @@ def verification_status(email: str = ""):
 @app.post("/upload/")
 async def upload(file: UploadFile = File(...), email: str = Form(...)):
     # ── Email format validation ───────────────────────────────
+    from time import monotonic as _upload_clock
+    entered = _upload_clock()
     if not is_valid_email(email):
         return JSONResponse({"error": "Invalid email address."}, status_code=400)
     typo_response = _email_typo_json(email)
@@ -955,6 +957,7 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
     raw_path = upload_staging_path(UPLOAD_DIR, job_id, safe_name)
 
     # Stream to disk while enforcing size limit
+    authorized = _upload_clock()
     bytes_written = 0
     with open_upload_exclusive(raw_path) as f:
         while chunk := await file.read(1024 * 1024):
@@ -983,13 +986,18 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
             status_code=400,
         )
 
+    staged = _upload_clock()
     await require_path_scan("VIDEO", raw_path, discard_on_error=True)
+    scanned = _upload_clock()
 
     log.info("upload: saved %dMB file for %s (plan=%s limit=%dMB)",
              bytes_written // (1024*1024), email, user_plan, max_mb)
 
     try:
         enqueue_upload(job_id, raw_path, safe_name, email)
+        log.info("Video intake auth_ms=%d stage_ms=%d scan_ms=%d queue_ms=%d",
+                 (authorized-entered)*1000, (staged-authorized)*1000,
+                 (scanned-staged)*1000, (_upload_clock()-scanned)*1000)
         log.info("upload: queued job %s for %s file=%s", job_id, email, safe_name)
     except Exception as e:
         # Redis unavailable — fall back to synchronous processing

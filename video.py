@@ -1051,19 +1051,43 @@ def extract_clips_for_detection(video_path: str) -> list:
     """
     import concurrent.futures
 
-    if not is_valid_video(video_path):
-        raise ValueError("File does not appear to be a valid video.")
+    import json
+    import time
+    from fractions import Fraction
 
-    # Get duration
-    duration = 0.0
-    try:
-        probe = subprocess.run([
-            FFPROBE_BIN, "-v", "quiet", "-show_entries", "format=duration",
-            "-of", "csv=p=0", video_path
-        ], capture_output=True, text=True, timeout=10)
-        duration = float(probe.stdout.strip() or 0)
-    except Exception:
-        pass
+    started = time.monotonic()
+    # Keep stream validation and sampling metadata in a single local probe.
+    fast = os.getenv("VERIFYD_FAST_CLIP_PROBE", "1") == "1"
+    early_fps = False
+    duration = None
+    if fast:
+        try:
+            probe = subprocess.run([
+                FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type,avg_frame_rate,field_order:format=duration",
+                "-of", "json", video_path
+            ], capture_output=True, text=True, timeout=10, check=True)
+            info = json.loads(probe.stdout)
+            stream = info["streams"][0]
+            if stream["codec_type"] == "video":
+                duration = float(info["format"]["duration"])
+                # Only scale frames retained by the existing 30 fps sampler.
+                early_fps = (stream.get("field_order") == "progressive" and
+                             Fraction(stream.get("avg_frame_rate", "0")) > 30)
+        except (subprocess.SubprocessError, LookupError, ValueError, TypeError, ZeroDivisionError):
+            duration = None
+    if duration is None:
+        if not is_valid_video(video_path):
+            raise ValueError("File does not appear to be a valid video.")
+        duration = 0.0
+        try:
+            probe = subprocess.run([
+                FFPROBE_BIN, "-v", "quiet", "-show_entries", "format=duration",
+                "-of", "csv=p=0", video_path
+            ], capture_output=True, text=True, timeout=10)
+            duration = float(probe.stdout.strip() or 0)
+        except Exception:
+            pass
 
     if duration < 12.0:
         offsets = [0.20]
@@ -1091,7 +1115,8 @@ def extract_clips_for_detection(video_path: str) -> list:
             "-i", video_path,
             "-t", f"{clip_duration:.1f}",
             "-map", "0:v:0",
-            "-vf", "scale=320:-2:flags=lanczos,fps=30",
+            "-vf", ("fps=30,scale=320:-2:flags=lanczos" if early_fps else
+                    "scale=320:-2:flags=lanczos,fps=30"),
             "-c:v", "libx264",
             "-preset", "ultrafast",
             "-crf", "24",
@@ -1123,6 +1148,8 @@ def extract_clips_for_detection(video_path: str) -> list:
 
     # Sort by offset so results are in time order
     clips.sort(key=lambda x: x[1])
+    log.info("Clip extraction duration_ms=%d count=%d early_fps=%s",
+             1000 * (time.monotonic() - started), len(clips), early_fps)
     return clips
 
 

@@ -271,7 +271,10 @@ def analyze_deepfake(
 
     # ── Extract and score frames ──────────────────────────────
     try:
+        import time
+        started = time.monotonic()
         frames = _extract_frames(video_path, _MAX_FRAMES)
+        sampled = time.monotonic()
         if len(frames) < 2:
             signals["skipped_reason"] = f"insufficient frames ({len(frames)})"
             return 0, signals
@@ -282,6 +285,8 @@ def analyze_deepfake(
             if score is not None:
                 frame_scores.append(score)
 
+        log.info("Deepfake sample_ms=%d classify_ms=%d count=%d",
+                 1000 * (sampled - started), 1000 * (time.monotonic() - sampled), len(frame_scores))
         if not frame_scores:
             signals["skipped_reason"] = "no scoreable frames"
             return 0, signals
