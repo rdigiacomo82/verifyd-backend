@@ -6,11 +6,13 @@ on:
     paths:
       - 'trust_voice_signaling.py'
       - 'tests/test_video_session_email_binding.py'
+      - 'tests/video_session_email_login_integration.py'
       - '.github/workflows/video-session-email-binding.yml'
   pull_request:
     paths:
       - 'trust_voice_signaling.py'
       - 'tests/test_video_session_email_binding.py'
+      - 'tests/video_session_email_login_integration.py'
       - '.github/workflows/video-session-email-binding.yml'
 
 permissions:
@@ -39,7 +41,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install test-only dependencies
-        run: pip install 'fastapi>=0.109,<1' 'pydantic>=2,<3' 'httpx>=0.27,<1' 'psycopg2-binary>=2.9,<3'
+        run: pip install 'fastapi>=0.109,<1' 'pydantic>=2,<3' 'httpx>=0.27,<1' 'psycopg2-binary>=2.9,<3' 'redis>=5.2,<7' cryptography python-multipart resend 'requests>=2.31' 'websockets>=15,<16' 'uvicorn>=0.30'
       - name: Verify shared authentication and local fixture
         run: |
           python -m py_compile trust_voice_signaling.py
@@ -52,3 +54,9 @@ jobs:
           VERIFYD_VIDEO_SESSION_TEST_PG: '1'
           VIDEO_BINDING_CI_PASSWORD: video-binding-disposable-ci
         run: python -m unittest discover -s tests -p 'test_video_session_email_binding.py' -v
+      - name: Exercise real OTP login and logout with the full router
+        env:
+          VERIFYD_VIDEO_SESSION_TEST_PG: '1'
+          VIDEO_BINDING_CI_PASSWORD: video-binding-disposable-ci
+          DATABASE_URL: postgresql://video_binding_ci:video-binding-disposable-ci@127.0.0.1:5432/video_binding_ci
+        run: PYTHONPATH=. python tests/video_session_email_login_integration.py
