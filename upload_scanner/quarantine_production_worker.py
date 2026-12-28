@@ -8,6 +8,7 @@ upload route. This image is not deployed by this change.
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import tempfile
 import threading
 import time
@@ -87,10 +88,53 @@ def main():
     large_mode = os.getenv("VERIFYD_PRODUCTION_SCANNER_LARGE_FILES", "0")
     if large_mode not in ("0", "1"):
         raise Rejected("invalid large scanner configuration")
+    from upload_scanner.ready_scan import ReadyScan
+    ready = ReadyScan()
+    enabled = os.getenv("VERIFYD_READY_SCAN", "1") == "1"
+    if enabled:
+        try:
+            with tempfile.TemporaryDirectory(prefix="verifyd-ready-") as folder:
+                fixture = Path(folder) / "fixture"
+                for data, expected in ((BENIGN, "no_detection"), (EICAR, "blocked")):
+                    fixture.write_bytes(data)
+                    fixture.chmod(0o600)
+                    ready.prepare()
+                    if ready.scan(fixture) != expected:
+                        raise Rejected("preload check failed")
+            print("VERIFYD_ISOLATED_PRELOAD_TESTS_PASS", flush=True)
+        except Exception:
+            ready.close()
+            enabled = False
+            print("VERIFYD_PRELOAD_DISABLED_USING_STANDARD_SCAN", flush=True)
+
+    def replenish():
+        nonlocal enabled
+        if enabled:
+            try:
+                ready.prepare()
+            except Exception:
+                ready.close()
+                enabled = False
+                print("VERIFYD_PRELOAD_UNAVAILABLE", flush=True)
+
     def scan_candidate(path):
-        if path.stat().st_size <= ENGINE_LIMIT:
-            return scan_file(path)
-        return scan_file_large(path) if large_mode == "1" else "inconclusive"
+        if path.stat().st_size > ENGINE_LIMIT:
+            ready.close()
+            return scan_file_large(path) if large_mode == "1" else "inconclusive"
+        if enabled and ready.proc is not None:
+            path.chmod(0o600)
+            start = time.monotonic()
+            try:
+                result = ready.scan(path)
+            except (OSError, subprocess.SubprocessError):
+                return "inconclusive"
+            print("VERIFYD_ISOLATED_SCAN_MS", int((time.monotonic()-start)*1000), flush=True)
+            if result in ("blocked", "no_detection"):
+                return result
+            # Stale preloads must pass a fresh full scan. Never reinterpret
+            # a missing verdict, and never retry a positive detection.
+            print("VERIFYD_STANDARD_SCAN_REQUIRED", flush=True)
+        return scan_file(path)
     poller=_fixed_r2_poller(mailbox,scan_candidate,
                            scanner_limit=500*1024*1024 if large_mode == "1" else ENGINE_LIMIT)
     threading.Thread(target=refresh_loop,daemon=True).start()
@@ -113,6 +157,7 @@ def main():
     backoff=1
     while True:
         try:
+            replenish()
             counts=poller.tick()
             if counts["scanned"] or counts["failed"]:
                 print("VERIFYD_PRODUCTION_MAILBOX_TICK",counts,flush=True)
