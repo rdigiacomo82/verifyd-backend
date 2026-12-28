@@ -5,6 +5,8 @@ import re
 
 def notice_class(kind, data):
     detail = (data or {}).get("safety_notice")
+    if kind == "school_safety_scheduled_notice":
+        return "routine"
     if kind == "school_safety_principal_alert":
         if (data or {}).get("district_drill") is True:
             return "drill"
