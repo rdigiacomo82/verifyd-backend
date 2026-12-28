@@ -70,20 +70,18 @@ def _dct_grid_artifact(gray: np.ndarray, block_size: int = 8) -> float:
     if bh < block_size * 2 or bw < block_size * 2:
         return 1.0
     crop = gray[:bh, :bw].astype(np.float32)
-    border_vals, interior_vals = [], []
-    for row in range(0, bh, block_size):
-        for col in range(0, bw, block_size):
-            block = crop[row:row+block_size, col:col+block_size]
-            dct_block = cv2.dct(block)
-            interior = np.abs(dct_block[1:block_size-1, 1:block_size-1])
-            border   = np.concatenate([
-                np.abs(dct_block[0, :]).ravel(),
-                np.abs(dct_block[-1, :]).ravel(),
-                np.abs(dct_block[:, 0]).ravel(),
-                np.abs(dct_block[:, -1]).ravel(),
-            ])
-            border_vals.append(border.mean())
-            interior_vals.append(interior.mean() + 1e-10)
+    # Keep OpenCV's per-block transform and the original double-counted corners.
+    n = block_size
+    blocks = crop.reshape(bh // n, n, bw // n, n).transpose(0, 2, 1, 3).reshape(-1, n, n)
+    coeff = np.empty_like(blocks)
+    for src, dst in zip(blocks, coeff):
+        cv2.dct(src, dst)
+    values = np.abs(coeff)
+    border_vals = np.concatenate((values[:, 0], values[:, -1], values[:, :, 0],
+                                  values[:, :, -1]), axis=1).mean(axis=1)
+    interior = np.ascontiguousarray(values[:, 1:-1, 1:-1])
+    interior_vals = interior.reshape(len(blocks), -1).mean(axis=1)
+    interior_vals = interior_vals.astype(type(np.float32(0) + 1e-10)) + 1e-10
     ratio = np.mean(border_vals) / (np.mean(interior_vals) + 1e-10)
     return float(ratio)
 
@@ -105,13 +103,18 @@ def _gradient_orientation_entropy(gray: np.ndarray) -> float:
 
 def _local_texture_entropy(gray: np.ndarray, patch_size: int = 16) -> float:
     h, w = gray.shape
-    variances = []
-    for y in range(0, h - patch_size, patch_size):
-        for x in range(0, w - patch_size, patch_size):
-            patch = gray[y:y+patch_size, x:x+patch_size].astype(np.uint8)
-            variances.append(float(cv2.Laplacian(patch, cv2.CV_64F).var()))
-    if not variances:
+    # Preserve the exclusive upper bounds and reflect each patch independently.
+    n = patch_size
+    rows, cols = (h - 1) // n, (w - 1) // n
+    if min(rows, cols) < 1:
         return 0.0
+    crop = gray[:rows*n, :cols*n].astype(np.uint8, copy=False)
+    patches = crop.reshape(rows, n, cols, n).transpose(0, 2, 1, 3).reshape(-1, n, n)
+    patches = patches.astype(np.float64)
+    p = np.pad(patches, ((0, 0), (1, 1), (1, 1)), mode="reflect")
+    lap = (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2]
+           + p[:, 1:-1, 2:] - 4 * patches)
+    variances = lap.var(axis=(1, 2))
     return float(np.std(variances))
 
 
@@ -139,6 +142,10 @@ def _optical_flow_regularity(prev_gray: np.ndarray, curr_gray: np.ndarray) -> fl
         pyr_scale=0.5, levels=3, winsize=15,
         iterations=3, poly_n=5, poly_sigma=1.2, flags=0,
     )
+    return _flow_regularity(flow)
+
+
+def _flow_regularity(flow: np.ndarray) -> float:
     magnitude = np.sqrt(flow[..., 0]**2 + flow[..., 1]**2)
     return float(np.var(magnitude))
 
@@ -1004,24 +1011,25 @@ def detect_ai(video_path: str) -> int:
         all_sampled_means.append(float(gray.mean()))  # for scene cut counting
         noise_scores.append(_noise_score(gray))
         freq_scores.append(_frequency_score(gray))
-        edge_scores.append(_edge_quality(gray))
         edges_raw = cv2.Canny(gray, 50, 150)
-        edge_counts_temporal.append(float(np.sum(edges_raw > 0)))
+        edge_pixels = np.count_nonzero(edges_raw)
+        edge_counts_temporal.append(float(edge_pixels))
+        edge_scores.append(float(edge_pixels / edges_raw.size * 100))
         dct_grid_scores.append(_dct_grid_artifact(gray))
         grad_entropy_scores.append(_gradient_orientation_entropy(gray))
         texture_entropy_scores.append(_local_texture_entropy(gray))
         color_corr_scores.append(_color_channel_noise_correlation(frame))
         saturation_scores.append(_saturation_mean(frame))
-        sharpness_scores.append(_laplacian_sharpness(gray))
+        sharpness_scores.append(noise_scores[-1])
         texture_var_scores.append(_texture_patch_variance(gray))
 
         if prev_gray is not None:
             diff = cv2.absdiff(gray, prev_gray)
             motion_scores.append(float(np.mean(diff)))
-            flow_regularity_scores.append(_optical_flow_regularity(prev_gray, gray))
             # Flow direction entropy — low = unnaturally uniform crowd motion (AI)
             flow = cv2.calcOpticalFlowFarneback(
                 prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+            flow_regularity_scores.append(_flow_regularity(flow))
             _, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
             ang_hist, _ = np.histogram(ang.flatten(), bins=8, range=(0, 2 * np.pi))
             ang_hist = ang_hist / (ang_hist.sum() + 1e-10)
