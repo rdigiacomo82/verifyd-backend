@@ -1,0 +1,101 @@
+--- a/android/app/src/main/java/com/verifyd/therapy/calls/IncomingCallMessagingService.java
++++ b/android/app/src/main/java/com/verifyd/therapy/calls/IncomingCallMessagingService.java
+@@ -19,6 +19,10 @@
+     @Override public void onMessageReceived(RemoteMessage message) {
+         long elapsed=android.os.SystemClock.elapsedRealtime(), wall=System.currentTimeMillis();
+         if (android.os.Build.VERSION.SDK_INT < 26) return;
++        if ("therapy_calendar_notice".equals(message.getData().get("type"))) {
++            TherapyCalendarNotice.present(this, message.getData());
++            return;
++        }
+         DeliveryTiming.received(this,message,message.getData().get("call_id"),elapsed,wall);
+         NativeCallPayload invite = NativeCallPayload.parse(
+                 message.getData(), System.currentTimeMillis() / 1000L);
+--- a/android/app/src/main/java/com/verifyd/therapy/MainActivity.java
++++ b/android/app/src/main/java/com/verifyd/therapy/MainActivity.java
+@@ -22,6 +22,7 @@
+         // Capacitor falls back to JavascriptInterface if its main-frame web message
+         // listener cannot attach. Disable that fallback for this locally bundled app.
+         if (nativeCalls && getBridge() != null) getBridge().getWebView().removeJavascriptInterface("androidBridge");
++        com.verifyd.therapy.calls.TherapyCalendarNotice.prepare(this);
+         TherapyDeviceRefresh.onLaunch(this);
+     }
+ 
+--- a/android/app/src/main/java/com/verifyd/therapy/calls/TherapyCallApi.java
++++ b/android/app/src/main/java/com/verifyd/therapy/calls/TherapyCallApi.java
+@@ -216,6 +216,21 @@
+                 .putBoolean("paused", false).commit())
+             throw new IllegalStateException("Could not securely store device enrollment");
+         TherapyReachability.schedule(app,false);
++    }
++
++    // Same pinned, non-redirecting API origin as calling; distinct routine registry.
++    JSONObject calendarRegister(String session, String token, String expectedIdentity) throws Exception {
++        JSONObject result = request("PUT", "/therapy/calendar-native/devices", session,
++            new JSONObject().put("installation", installationId()).put("transport","fcm")
++                .put("app_id","com.verifyd.therapy").put("token",token).put("opted_in",true));
++        if (!result.optBoolean("registered") || !expectedIdentity.equals(result.optString("identity_id"))) {
++            request("DELETE","/therapy/calendar-native/devices/"+installationId(),session,null);
++            throw new IllegalStateException("Calendar session changed");
++        }
++        return result;
++    }
++    void calendarUnregister(String session) throws Exception {
++        request("DELETE","/therapy/calendar-native/devices/"+installationId(),session,null);
+     }
+ 
+     private JSONObject request(String method, String path, String bearer, JSONObject body) throws Exception {
+--- a/android/app/src/main/java/com/verifyd/therapy/calls/TherapyCallsPlugin.java
++++ b/android/app/src/main/java/com/verifyd/therapy/calls/TherapyCallsPlugin.java
+@@ -199,6 +199,51 @@
+         });
+     }
+ 
++    // Calendar opt-in does not enroll native calls or request full-screen access.
++    @PluginMethod public void registerCalendar(PluginCall call) {
++        trusted(call, () -> {
++            String id = identity(call);
++            String session = call.getString("sessionToken");
++            if (id == null) return;
++            if (!Boolean.TRUE.equals(call.getBoolean("optedIn")) || session == null
++                    || !session.matches("[A-Za-z0-9_.~-]{12,8192}")) {
++                call.reject("Sign in and enable Therapy calendar reminders first."); return;
++            }
++            Context app=getContext().getApplicationContext();
++            TherapyCalendarNotice.prepare(app);
++            NotificationManager nm=app.getSystemService(NotificationManager.class);
++            NotificationChannel channel=nm.getNotificationChannel("therapy-calendar");
++            if (!enabled(app) || !nm.areNotificationsEnabled() || channel==null ||
++                channel.getImportance()==NotificationManager.IMPORTANCE_NONE ||
++                (Build.VERSION.SDK_INT>=33 && app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)) {
++                call.reject("Allow Therapy calendar notifications first."); return;
++            }
++            TherapyCallApi.DEVICE_IO.execute(() -> {
++                try {
++                    String token=Tasks.await(FirebaseMessaging.getInstance().getToken(),15,TimeUnit.SECONDS);
++                    new TherapyCallApi(app).calendarRegister(session,token,id);
++                    JSObject r=new JSObject();r.put("registered",true);call.resolve(r);
++                } catch (Exception ignored) { call.reject("Calendar enrollment not verified."); }
++            });
++        });
++    }
++
++    @PluginMethod public void unregisterCalendar(PluginCall call) {
++        trusted(call, () -> {
++            String id=identity(call),session=call.getString("sessionToken");
++            if(id==null)return;
++            if(session==null || !session.matches("[A-Za-z0-9_.~-]{12,8192}")){call.reject("Active session required.");return;}
++            Context app=getContext().getApplicationContext();
++            TherapyCalendarNotice.clear(app);
++            TherapyCallApi.DEVICE_IO.execute(() -> {
++                try {
++                    new TherapyCallApi(app).calendarUnregister(session);
++                    JSObject r=new JSObject();r.put("registered",false);call.resolve(r);
++                } catch(Exception ignored) { call.reject("Calendar disconnection not verified; reconnect before switching accounts."); }
++            });
++        });
++    }
++
+     @PluginMethod public void dismissRinging(PluginCall call) {
+         trusted(call, () -> {
+             String id = identity(call);

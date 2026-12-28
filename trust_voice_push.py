@@ -47,6 +47,8 @@ router = APIRouter(
     tags=["Trust Voice Push Notifications"],
 )
 router.include_router(safety_native_router)
+from trust_voice_therapy_calendar_native import router as therapy_calendar_native_router
+router.include_router(therapy_calendar_native_router)
 
 FEATURE_VERSION = "0.1.0"
 _schema_ready = False
@@ -417,6 +419,14 @@ def notify_identity_push(
         from trust_voice_safety_native_push import deliver
         attempted_native, sent_native = deliver(identity_id, category, tag, ttl,
             **({"student_school_id":student_school_id} if student_school_id and notification_type in {"school_safety_principal_alert", "school_safety_scheduled_notice"} else {}))
+    if notification_type == "therapy_calendar_notice":
+        from trust_voice_therapy_calendar_native import deliver
+        attempted_native, sent_native = deliver(identity_id, (data or {}).get("calendar_kind"), tag, ttl)
+        # Never also send a browser copy when a dedicated native device was attempted.
+        # Ambiguous provider outcomes must not trigger a second route.
+        if attempted_native:
+            return {"configured": True, "attempted": attempted_native,
+                    "sent": sent_native, "failed": attempted_native - sent_native}
     web_available = _enabled() and _configured()
     subscriptions = _active_subscriptions(str(identity_id or "")) if web_available else []
     if web_available and student_school_id and notification_type in {"school_safety_principal_alert", "school_safety_scheduled_notice"}:

@@ -693,10 +693,11 @@ def _push_one(kinds):
                 body="Scheduled test only. Open Safety for the exercise notice." if row["kind"]=="school_test" else "Open Safety for a school update."
                 url="/Safety/student" if row["role_kind"]=="student" else "/Safety"
                 kw={"student_school_id": row["school_id"]} if row["role_kind"]=="student" else {}
+                if row["kind"]=="school_test": kw["data"]={"scheduled_test": True}
             else:
                 kind="therapy_calendar_notice"; title="VeriFYD Therapy"
                 body="An assignment is ready." if row["kind"]=="assignment" else "You have an appointment reminder."
-                url="/therapy"; kw={}
+                url="/therapy"; kw={"data":{"calendar_kind":row["kind"]}}
             r=notify_identity_push(uid,notification_type=kind,title=title,body=body,url=url,tag=jid,ttl=600,**kw)
             accepted=int(r.get("sent") or 0)
             state="accepted" if accepted else "unavailable"

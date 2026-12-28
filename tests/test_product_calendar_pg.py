@@ -84,7 +84,15 @@ os.environ.update(VERIFYD_THERAPY_CALENDAR_ENABLED="1",VERIFYD_SAFETY_CALENDAR_E
 import trust_voice_therapy_practice as practice
 import verifyd_product_calendars as cal
 from safety_notification_policy import notice_class,native_payloads
-app=FastAPI(); app.include_router(cal.router);app.include_router(practice.router)
+from cryptography.fernet import Fernet
+fixture_cipher=Fernet(Fernet.generate_key())
+def native_auth(auth,require_pilot=False):
+    row=who(auth);uid=row["id"]
+    return row, {"purpose":"trust_voice_session","session_id":"fixture_"+uid}
+stub("trust_voice_native_calls",_auth=native_auth,_token_cipher=lambda:fixture_cipher)
+import trust_voice_therapy_calendar_native as native
+
+app=FastAPI(); app.include_router(cal.router);app.include_router(practice.router);app.include_router(native.router,prefix="/trust-voice")
 client=TestClient(app)
 
 def headers(uid):return {"Authorization":"Bearer "+uid}
@@ -99,12 +107,14 @@ class CalendarPG(unittest.TestCase):
             c.cursor().execute("CREATE SCHEMA "+SCHEMA)
         with db() as c:
             cur=c.cursor();cur.execute("""CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,status TEXT,email_verified BOOLEAN);
+            CREATE TABLE verifyd_voice_sessions(session_id TEXT PRIMARY KEY,identity_id TEXT NOT NULL,revoked_at TEXT);
             CREATE TABLE verifyd_safety_training_members(school_id TEXT,identity_id TEXT,role TEXT,response_accepted_at TIMESTAMPTZ,staff_accepted_at TIMESTAMPTZ);
             CREATE TABLE verifyd_safety_school_admin_delegations(school_id TEXT,identity_id TEXT,accepted_at TIMESTAMPTZ,revoked_at TIMESTAMPTZ);
             CREATE TABLE verifyd_safety_training_signoffs(school_id TEXT,actor_id TEXT,subject_id TEXT,kind TEXT,policy_version TEXT,revoked_at TIMESTAMPTZ);
             CREATE TABLE verifyd_safety_training_guardians(school_id TEXT,guardian_id TEXT,child_id TEXT)""")
             for uid in ["therapist","patient","other","admin","backup","staff","response","guardian","student","outside","pending"]:
                 cur.execute("INSERT INTO verifyd_identities VALUES(%s,%s,TRUE)",(uid,"supervised_child" if uid=="student" else "active"))
+                cur.execute("INSERT INTO verifyd_voice_sessions VALUES(%s,%s,NULL)",("fixture_"+uid,uid))
             for school,uid,role,response,staff in [("one","admin","principal",None,None),("one","backup","responder",None,None),("one","staff","responder",None,cal.now()),("one","response","responder",cal.now(),None),("one","pending","responder",None,None),("one","student","student",None,None),("one","guardian","guardian",None,None),("two","outside","principal",None,None)]:
                 cur.execute("INSERT INTO verifyd_safety_training_members VALUES(%s,%s,%s,%s,%s)",(school,uid,role,response,staff))
             cur.execute("INSERT INTO verifyd_safety_school_admin_delegations VALUES('one','backup',NOW(),NULL)")
@@ -225,9 +235,10 @@ class CalendarPG(unittest.TestCase):
         while cal._push_one(["school_test"]):pass
         self.assertEqual(self.state(jid)["provider_accepted"],1)
         uid,kw=pushes[-1]; self.assertEqual(uid,"student");self.assertEqual(kw["student_school_id"],"one");self.assertIn("TEST",kw["title"])
-        cat=notice_class(kw["notification_type"],{});self.assertEqual(cat,"routine")
+        cat=notice_class(kw["notification_type"],kw["data"]);self.assertEqual(cat,"scheduled_test")
         apns,android=native_payloads(cat,kw["tag"],600,999999)
         self.assertEqual(android["priority"],"NORMAL");self.assertEqual(apns["aps"]["interruption-level"],"active")
+        self.assertIn("TEST",apns["aps"]["alert"]["title"]);self.assertIn("TEST",android["notification"]["title"])
 
     def appointment(self, uid, at, reminder=0, req=None):
         return client.post(P+"/therapy/appointments",headers=headers(uid),json={
@@ -326,6 +337,39 @@ class CalendarPG(unittest.TestCase):
         self.assertEqual(client.delete(path+"/"+jid,headers=headers("admin")).status_code,200)
         self.due(jid);cal.tick();self.assertEqual(self.state(jid)["state"],"cancelled")
         self.assertEqual(self.job_notices(jid),[])
+
+    def test_z_therapy_native_registration_owner_and_revocation(self):
+        path="/trust-voice/therapy/calendar-native/devices"
+        install=str(uuid.uuid4())
+        fixture="a"*121
+        body={"installation":install,"transport":"fcm","app_id":"com.verifyd.therapy","token":fixture,"opted_in":True}
+        self.assertEqual(client.put(path,headers=headers("patient"),json=body).status_code,404)
+        mode={"VERIFYD_THERAPY_CALENDAR_NATIVE_PUSH_ENABLED":"true",
+            "VERIFYD_THERAPY_CALENDAR_PILOT_ENABLED":"1",
+            "VERIFYD_THERAPY_CALENDAR_PILOT_IDENTITIES":"patient,other"}
+        with patch.dict(os.environ,mode):
+            self.assertEqual(client.put(path,json=body).status_code,401)
+            self.assertEqual(client.put(path,headers=headers("outside"),json=body).status_code,404)
+            self.assertEqual(client.put(path,headers=headers("patient"),json={**body,"app_id":"com.verifyd.circle"}).status_code,422)
+            self.assertEqual(client.put(path,headers=headers("patient"),json={**body,"opted_in":False}).status_code,422)
+            self.assertEqual(client.put(path,headers=headers("patient"),json=body).status_code,200)
+            d=native.devices("patient");self.assertEqual(len(d),1);self.assertNotEqual(d[0]["ciphertext"],fixture)
+            self.assertEqual(native.devices("other"),[]);self.assertTrue(native.current(d[0],"patient"))
+            # A different identity cannot remove this device.
+            self.assertEqual(client.delete(path+"/"+install,headers=headers("other")).status_code,200)
+            self.assertTrue(native.current(d[0],"patient"))
+            # Rebind same installation/token to the active session of the new account.
+            self.assertEqual(client.put(path,headers=headers("other"),json=body).status_code,200)
+            self.assertFalse(native.current(d[0],"patient"));self.assertEqual(native.devices("patient"),[])
+            d2=native.devices("other");self.assertEqual(len(d2),1)
+            with db() as conn:conn.cursor().execute("UPDATE verifyd_voice_sessions SET revoked_at='test' WHERE session_id='fixture_other'")
+            try:
+                self.assertEqual(native.devices("other"),[]);self.assertFalse(native.current(d2[0],"other"))
+                self.assertEqual(client.put(path,headers=headers("other"),json=body).status_code,401)
+            finally:
+                with db() as conn:conn.cursor().execute("UPDATE verifyd_voice_sessions SET revoked_at=NULL WHERE session_id='fixture_other'")
+            self.assertEqual(client.delete(path+"/"+install,headers=headers("other")).status_code,200)
+            self.assertEqual(native.devices("other"),[])
 
     def test_zz_pilot_fails_closed_and_targets_only_approved_fixtures(self):
         # Deliberately create due jobs outside the pilot before toggling it.
