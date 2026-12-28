@@ -10,6 +10,9 @@ import sys
 import types
 import unittest
 import uuid
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 from fastapi import HTTPException, FastAPI
 from fastapi.testclient import TestClient
@@ -225,5 +228,103 @@ class CalendarPG(unittest.TestCase):
         cat=notice_class(kw["notification_type"],{});self.assertEqual(cat,"routine")
         apns,android=native_payloads(cat,kw["tag"],600,999999)
         self.assertEqual(android["priority"],"NORMAL");self.assertEqual(apns["aps"]["interruption-level"],"active")
+
+    def appointment(self, uid, at, reminder=0, req=None):
+        return client.post(P+"/therapy/appointments",headers=headers(uid),json={
+            "request_id":str(req or uuid.uuid4()),"title":"Fictional appointment",
+            "start_at":at,"reminder_minutes":reminder})
+    def job_notices(self,jid):
+        with db() as c:
+            cur=c.cursor();cur.execute("SELECT recipient_id,push_state,provider_count FROM verifyd_calendar_notices WHERE job_id=%s",(jid,))
+            return cur.fetchall()
+    def test_z_phase2_feature_isolation(self):
+        with patch.dict(os.environ,{"VERIFYD_THERAPY_CALENDAR_ENABLED":"0","VERIFYD_SAFETY_CALENDAR_ENABLED":"0"}):
+            self.assertEqual(client.get(P+"/therapy/appointments",headers=headers("patient")).status_code,404)
+            self.assertEqual(client.get(P+"/safety/schools/one/events",headers=headers("admin")).status_code,404)
+            self.assertEqual(client.get(P+"/safety/notices",headers=headers("guardian")).status_code,404)
+            stop=cal.start_worker();stop.set()
+        with patch.dict(os.environ,{"VERIFYD_THERAPY_CALENDAR_ENABLED":"0","VERIFYD_SAFETY_CALENDAR_ENABLED":"1"}):
+            self.assertEqual(client.get(P+"/therapy/appointments",headers=headers("patient")).status_code,404)
+            self.assertEqual(client.get(P+"/safety/schools/one/events",headers=headers("admin")).status_code,200)
+    def test_z_phase2_timezone_edit_cancel(self):
+        at=datetime.now(timezone.utc)+timedelta(minutes=60)
+        offset=timezone(timedelta(hours=-5))
+        key=uuid.uuid4()
+        r=self.appointment("patient",at.astimezone(offset).isoformat(),15,key)
+        self.assertEqual(r.status_code,200,r.text)
+        j=r.json(); jid=j["job_id"]
+        self.assertEqual(datetime.fromisoformat(j["start_at"]),at)
+        self.assertEqual(datetime.fromisoformat(j["run_at"]),at-timedelta(minutes=15))
+        naive=at.replace(tzinfo=None).isoformat()
+        self.assertEqual(self.appointment("patient",naive).status_code,422)
+        self.assertEqual(self.appointment("patient",when(10),15).status_code,422)
+        self.assertEqual(self.appointment("patient",when(-1)).status_code,422)
+        shifted=at+timedelta(minutes=30)
+        body={"request_id":str(key),"title":"Fictional appointment revised","start_at":shifted.isoformat(),"reminder_minutes":30}
+        res=client.put(P+"/therapy/appointments/"+jid,headers=headers("patient"),json=body)
+        self.assertEqual(res.status_code,200,res.text)
+        self.assertEqual(datetime.fromisoformat(res.json()["start_at"]),shifted)
+        self.assertNotEqual(client.put(P+"/therapy/appointments/"+jid,headers=headers("other"),json=body).status_code,200)
+        self.assertEqual(client.delete(P+"/therapy/appointments/"+jid,headers=headers("patient")).status_code,200)
+        cal.tick();self.assertEqual(self.state(jid)["state"],"cancelled")
+        self.assertEqual(self.job_notices(jid),[])
+    def test_z_phase2_scheduler_wall_clock_and_concurrency(self):
+        # No simulated due timestamps: worker's actual clock and real polling loop.
+        tid=self.task(); at=(datetime.now(timezone.utc)+timedelta(seconds=10)).isoformat()
+        a=self.appointment("patient",at);self.assertEqual(a.status_code,200,a.text)
+        b=client.put(P+"/therapy/assignments/"+tid+"/schedule",headers=headers("therapist"),json={"program_id":"prog","release_at":at})
+        self.assertEqual(b.status_code,200,b.text)
+        c=client.post(P+"/safety/schools/one/events",headers=headers("admin"),json={
+            "request_id":str(uuid.uuid4()),"kind":"school_test","audience":"students_guardians",
+            "title":"Practice calendar test","body":"Fictional scheduled exercise notice","start_at":at,"confirmed":True})
+        self.assertEqual(c.status_code,200,c.text)
+        jobs=[a.json()["job_id"],b.json()["job_id"],c.json()["job_id"]]
+        with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(lambda _:cal.tick(),range(2)))
+        self.assertTrue(all(self.state(j)["state"]=="scheduled" and not self.job_notices(j) for j in jobs))
+        # Recreate the schema setup state as at restart; rows must persist.
+        cal._READY=False;cal.schema()
+        self.assertTrue(all(self.state(j)["state"]=="scheduled" for j in jobs))
+        stop1=cal.start_worker();stop2=cal.start_worker()
+        started=time.monotonic()
+        try:
+            while time.monotonic()-started<46:
+                if all(self.state(j)["state"]=="released" and all(n["push_state"]=="accepted" for n in self.job_notices(j)) for j in jobs):break
+                time.sleep(.8)
+            elapsed=round(time.monotonic()-started,2)
+        finally:
+            stop1.set();stop2.set()
+        all_targets=[{n["recipient_id"] for n in self.job_notices(j)} for j in jobs]
+        self.assertEqual(all_targets,[{"patient"},{"patient"},{"student","guardian"}])
+        self.assertTrue(all(self.state(j)["state"]=="released" for j in jobs))
+        self.assertTrue(all(self.state(j)["provider_accepted"]==n for j,n in zip(jobs,[1,1,2])))
+        with ThreadPoolExecutor(max_workers=3) as pool:list(pool.map(lambda _:cal.tick(),range(3)))
+        self.assertEqual([len(self.job_notices(j)) for j in jobs],[1,1,2])
+        print("Wall-clock concurrent worker result: %.2fs after worker start; exact 4 recipients, no duplicates."%elapsed,flush=True)
+    def test_z_phase2_uncertain_delivery_not_retried(self):
+        r=self.appointment("other",when(5));self.assertEqual(r.status_code,200,r.text)
+        jid=r.json()["job_id"];self.due(jid);cal._dispatch_due(["appointment"])
+        with patch("trust_voice_push.notify_identity_push",side_effect=TimeoutError("synthetic provider timeout")) as p:
+            self.assertTrue(cal._push_one(["appointment"]));self.assertEqual(p.call_count,1)
+        self.assertEqual(self.job_notices(jid)[0]["push_state"],"uncertain")
+        with patch("trust_voice_push.notify_identity_push") as p:
+            self.assertFalse(cal._push_one(["appointment"]));p.assert_not_called()
+        self.assertEqual(self.state(jid)["notice_count"],1)
+        self.assertTrue(any(n["job_id"]==jid for n in self.inbox("other")))
+    def test_z_phase2_no_emergency_override(self):
+        fields={"request_id":str(uuid.uuid4()),"kind":"school_test","audience":"students",
+            "title":"TEST only","body":"This is a fictional scheduled practice notification","start_at":when(),"confirmed":False}
+        path=P+"/safety/schools/one/events"
+        self.assertNotEqual(client.post(path,headers=headers("admin"),json=fields).status_code,200)
+        fields["confirmed"]=True
+        fields["kind"]="emergency"
+        self.assertNotEqual(client.post(path,headers=headers("admin"),json=fields).status_code,200)
+        fields["kind"]="school_test";fields["body"]="Call 911 for an emergency alert"
+        self.assertNotEqual(client.post(path,headers=headers("admin"),json=fields).status_code,200)
+        fields["body"]="This is fictional scheduled practice"
+        r=client.post(path,headers=headers("admin"),json=fields);self.assertEqual(r.status_code,200,r.text)
+        jid=r.json()["job_id"]
+        self.assertEqual(client.delete(path+"/"+jid,headers=headers("admin")).status_code,200)
+        self.due(jid);cal.tick();self.assertEqual(self.state(jid)["state"],"cancelled")
+        self.assertEqual(self.job_notices(jid),[])
 
 if __name__=="__main__":unittest.main(verbosity=2)
