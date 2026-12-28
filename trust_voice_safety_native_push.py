@@ -350,7 +350,7 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                 JOIN verifyd_voice_sessions s USING (session_id,identity_id)
                 WHERE d.identity_id=%s AND s.revoked_at IS NULL LIMIT 8""", (identity_id,))
             devices = [d for d in cur.fetchall() if not apns_only or d["transport"].startswith("apns-")]
-        if student_school_id and category in {"urgent","all_clear"}:
+        if student_school_id and (category in {"urgent","all_clear"} or (category=="routine" and tag.startswith("notice_"))):
             try:
                 devices.extend(d for d in _student_devices(identity_id,student_school_id)
                                if not apns_only or d["transport"].startswith("apns-"))
