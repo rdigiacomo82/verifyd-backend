@@ -103,3 +103,6 @@ app-store-server-library==3.1.2
 twilio>=9,<10
 # Optional user-verified passkeys for Circle and Therapy
 webauthn==3.1.0
+
+# Local QR generation for guest practice
+qrcode==8.3.1

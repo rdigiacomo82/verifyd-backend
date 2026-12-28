@@ -1,0 +1,104 @@
+<!doctype html><html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Two-device practice · VeriFYD Safety</title>
+<style nonce="NONCE_HERE">
+*{box-sizing:border-box}body{margin:0;background:#edf3fb;color:#122943;font:16px/1.45 system-ui,sans-serif}main{width:min(100%,480px);margin:auto;padding:20px 15px}header,footer{display:flex;justify-content:space-between;align-items:center;gap:10px}header{font-weight:750;margin-bottom:16px}
+b{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#754300;background:#ffe6b0;padding:6px 10px;border-radius:20px}
+article{background:white;border-radius:22px;padding:20px;box-shadow:0 10px 32px #163f7010;border:1px solid #dbe5f3}
+h1{font-size:25px;line-height:1.16;letter-spacing:-.7px;margin:0 0 10px}p{margin:8px 0 14px}small,footer,.hint{font-size:14px;color:#475972}
+button,input,select{width:100%;font:inherit;border-radius:12px;border:1px solid #9cadc2;min-height:48px;padding:10px;background:white;color:inherit;margin:6px 0}
+button{background:#1248b0;border:0;color:white;font-weight:700;cursor:pointer}button:disabled{background:#64758d;cursor:default}
+.secondary{color:#1248b0;background:#edf3ff}label{display:block;margin-top:8px;font-weight:600}input,#pin{text-transform:uppercase;letter-spacing:3px;font-weight:700;text-align:center;font-size:21px}
+#pin{font-size:26px}img{display:block;width:min(180px,100%);margin:auto}
+#info{border-radius:14px;background:#e9f7f7;padding:14px;margin:12px 0}#info.alert{background:#ffedc8;color:#623600}
+#msg{color:#952b23;font-weight:600}footer{margin:16px 0}a{color:#164799}hr{border:0;border-top:1px solid #dce4ef;margin:18px 0}
+[hidden]{display:none!important}#warning{font-size:14px;padding:0 4px}#end{width:auto}#id{overflow-wrap:anywhere}
+</style></head><body><main>
+<header>VeriFYD / Safety <b>Practice only</b></header>
+<article>
+<section id="home">
+<h1>Try with two devices</h1><p>No account needed. Keep both screens open for this 10-minute practice.</p>
+<div id="first"><button id="start">Start as admin</button><hr></div>
+<form id="join"><label for="code">Join as receiver</label>
+<input id="code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Pairing code" aria-label="Pairing code">
+<label for="role">Receive as</label><select id="role"><option>Staff</option><option>Student</option><option>Guardian</option></select>
+<button type="submit" class="secondary">Join practice</button></form>
+</section>
+<section id="room" hidden>
+<small id="id"></small>
+<div id="invite" hidden><h1>Pair your second device</h1><p>Scan with its camera, or open this demo there and enter the code.</p>
+<img id="qr" alt="Scan on the receiving device"><div id="pin"></div><p class="hint">Share only with your practice partner. The first device to join takes the receiver spot.</p></div>
+<div id="info" role="status" aria-live="polite"><h1 id="heading"></h1><span id="summary"></span></div>
+<small id="peer"></small>
+<button id="act" hidden></button>
+<footer><span id="timer"></span><button class="secondary" id="end">End practice</button></footer>
+</section><div role="alert" id="msg"></div>
+</article>
+<p id="warning"><strong>Simulation only.</strong> No school, family or emergency service is contacted. Keep this page visible and your device unlocked. Native incoming call notifications require full account setup in the app and notification permissions.</p>
+<footer><a href="https://vfvid.com/safety" target="_top">Return to Safety</a><span>Temporary IDs only</span></footer>
+</main>
+<script nonce="NONCE_HERE">
+const el=id=>document.getElementById(id), show=(id,value)=>el(id).hidden=!value;
+let session=null,busy=false,seq=0,action='',until=0,next=0;
+const code=location.hash.slice(1).toUpperCase();
+if(/^[A-Z2-9]{8}$/.test(code)){el('code').value=code;show('first',false);history.replaceState(null,'',location.pathname)}
+try{session=JSON.parse(sessionStorage.getItem('pairDemo'))}catch{}
+function save(){try{if(session)sessionStorage.setItem('pairDemo',JSON.stringify(session));else sessionStorage.removeItem('pairDemo')}catch{}}
+function reset(reason){
+ session=null;until=0;save();show('room',false);show('home',true);show('first',true);
+ el('code').value='';el('qr').removeAttribute('src');el('pin').textContent='';
+ el('msg').textContent=reason;action='';seq=0;
+}
+function render(s){
+ show('home',false);show('room',true);seq=s.seq;until=Date.now()+s.remaining*1000;
+ const admin=s.side==='admin',waiting=s.stage==='waiting';
+ el('id').textContent=(admin?'Practice admin':s.role)+' · '+s.myId;
+ show('invite',waiting);
+ if(waiting){el('pin').textContent=session.code.slice(0,4)+' '+session.code.slice(4);
+ if(session.image)el('qr').src='data:image/png;base64,'+session.image}
+ else if(session.image){delete session.image;save();el('qr').removeAttribute('src');el('pin').textContent=''}
+ const labels={
+ waiting:['Waiting for receiver','One more device can join.'],
+ ready:['Paired',admin?'Send a practice distress alert to the receiver.':'Ready to receive a practice alert.'],
+ alert:admin?['Test alert sent','Waiting for acknowledgement.']:['Practice distress alert','Your practice admin sent a test. Tap below to confirm receipt.'],
+ ack:['Acknowledged',admin?s.role+' acknowledged your test.':'Your practice admin can see your response.'],
+ clear:['Practice all clear',admin?'The test has ended. You can send another.':'Your practice admin cleared the test.']
+ };
+ const [head,detail]=labels[s.stage];
+ if(el('heading').textContent!==head){el('heading').textContent=head;el('summary').textContent=detail}
+ el('info').className=s.stage==='alert'?'alert':'';
+ el('peer').textContent=waiting?'':(admin?s.role:'Admin')+' · '+s.peerId+(s.online?' · Connected':' · Waiting for reconnection');
+ action=admin&&!waiting?(['alert','ack'].includes(s.stage)?'clear':'send'):(!admin&&s.stage==='alert'?'ack':'');
+ show('act',!!action);el('act').disabled=action==='send'&&!s.online;
+ el('act').textContent=({send:'Send practice distress',ack:'Acknowledge test',clear:'Send practice all clear'})[action]||'';
+}
+async function run(op){
+ if(!op)return;if(busy){if(op!=='status')el('msg').textContent='Updating. Tap again in a moment.';return}busy=true;el('msg').textContent='';
+ const body={op,seq,...(session?{code:session.code,token:session.token}:{})};
+ if(op==='join'){body.code=el('code').value.toUpperCase().replace(/\s/g,'');body.role=el('role').value;
+ if(!/^[A-Z2-9]{8}$/.test(body.code)){busy=false;el('msg').textContent='Enter the eight-character code.';return}}
+ const control=new AbortController(),timer=setTimeout(()=>control.abort(),6500);
+ try{
+ const r=await fetch('/safety-demo',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'omit',body:JSON.stringify(body),signal:control.signal});
+ const s=await r.json();
+ if(!r.ok){if(r.status===404&&session)return reset('Practice ended or expired.');
+ throw Error(typeof s.detail==='string'?s.detail:'Practice unavailable.')}
+ if(s.ended)return reset('Practice ended for both devices.');
+ if(s.token){session={token:s.token,code:s.code,image:s.image};save()}
+ render(s);
+ }catch(e){el('msg').textContent=e.name==='Error'?e.message:'Connection interrupted. Check both screens.';
+ el('act').disabled=true}
+ finally{clearTimeout(timer);busy=false;next=Date.now()+2000}
+}
+el('join').onsubmit=e=>{e.preventDefault();run('join')};
+el('start').onclick=()=>run('start');el('act').onclick=()=>run(action);
+el('end').onclick=()=>run('end');
+function tick(){
+ if(!session)return;
+ if(until){const left=Math.max(0,Math.ceil((until-Date.now())/1000));
+ el('timer').textContent=Math.floor(left/60)+':'+String(left%60).padStart(2,'0')+' left';
+ if(!left&&!busy)return reset('Practice expired.')}
+ if(!document.hidden&&Date.now()>=next)run('status')
+}
+document.addEventListener('visibilitychange',()=>{next=0;tick()});setInterval(tick,500);tick();
+</script></body></html>
