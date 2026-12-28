@@ -34,20 +34,36 @@ def digest_file(path, expected_size):
             raise ValueError("private upload changed")
         return hashlib.file_digest(f,"sha256").hexdigest()
 
-def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.sleep):
+def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.sleep, video=False):
     """Authenticate the scan verdict and bind it to the exact private source."""
     if mailbox_factory is None:
         from upload_scanner.quarantine_production_candidate import _mailbox
         mailbox_factory=lambda:_mailbox("producer")
+    start=clock()
     mailbox=mailbox_factory()
     job=mailbox.submit(path,authorized_limit=limit())
-    deadline=clock()+290
+    submitted=clock()
+    deadline=submitted+290
+    fast=video and os.getenv("VERIFYD_VIDEO_FAST_POLL","1")=="1"
+    polls=0
     while clock()<deadline:
         try:
+            polls+=1
             verdict=mailbox.verdict(job)
+            received=clock()
             break
         except Pending:
-            sleep(min(2,max(0,deadline-clock())))
+            now=clock()
+            # Concentrate reads around normal completion. Back off for longer
+            # jobs, retaining the 290s deadline and the original poll budget.
+            elapsed=now-submitted
+            interval=2
+            if fast:
+                if 6 <= elapsed < 16:
+                    interval=0.5
+                elif elapsed >= 30:
+                    interval=2.5
+            sleep(min(interval,max(0,deadline-now)))
     else:
         raise ValueError("inspection deadline")
     try:
@@ -57,8 +73,13 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
             raise ValueError("private upload changed")
         return verdict
     finally:
+        checked=clock()
         try: mailbox.store.cleanup_completed_job(job.job_id)
         except Exception: pass
+        if video:
+            LOG.info("Video scan submit_ms=%d wait_ms=%d check_ms=%d cleanup_ms=%d polls=%d",
+                     1000*(submitted-start),1000*(received-submitted),
+                     1000*(checked-received),1000*(clock()-checked),polls)
 
 def require(flow,path):
     """Invoked only within the existing route, before any content parsing."""
@@ -76,7 +97,7 @@ def require(flow,path):
         if not BUSY.acquire(blocking=False):
             raise _error("upload_scan_unavailable",503)
         try:
-            verdict=inspect(path)
+            verdict=inspect(path, video=True) if flow=="VIDEO" else inspect(path)
             if verdict=="blocked":
                 raise _error("upload_scan_blocked",422)
             if verdict!="no_detection":

@@ -776,6 +776,24 @@ _PREVIEW_FILTER = "scale='min(iw,720)':'min(ih,1280)',scale=trunc(iw/2)*2:trunc(
 
 
 def _preview_offset(input_path: str) -> int:
+    # Verify the selected stream and obtain the same container duration
+    # in one ffprobe process. Keep the original path for unusual formats.
+    if os.getenv("VERIFYD_VIDEO_PREVIEW_PROBE", "1") == "1":
+        import json
+        import math
+        try:
+            probe = subprocess.run([
+                FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type:format=duration",
+                "-of", "json", input_path,
+            ], capture_output=True, text=True, timeout=10, check=True)
+            info = json.loads(probe.stdout)
+            duration = float(info["format"]["duration"])
+            if (info["streams"][0]["codec_type"] == "video"
+                    and math.isfinite(duration) and duration >= 0):
+                return int(duration * 0.20) if duration > 12.0 else 0
+        except (subprocess.SubprocessError, LookupError, ValueError, TypeError):
+            pass
     if not is_valid_video(input_path):
         raise ValueError(
             "File does not appear to be a valid video. "
