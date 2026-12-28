@@ -265,7 +265,7 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
     """Background job: retrieve uploaded video, analyze it, store result."""
     from rq import get_current_job
     from detection import run_detection_multiclip
-    from video import clip_first_6_seconds, stamp_video
+    from video import stamp_preview
     from database import insert_certificate, increment_user_uses, update_certificate_hashes
     from config import BASE_URL
     from emailer import send_certification_email
@@ -328,7 +328,10 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         except Exception as _sidecar_exc:
             log.warning("Worker: could not write upload source sidecar for %s: %s", job_id, _sidecar_exc)
 
-        authenticity, label, detail = run_detection_multiclip(tmp_path)
+        import time
+        started = time.monotonic()
+        overlap = os.getenv("VERIFYD_VIDEO_REVIEW_OVERLAP", "1") == "1"
+        authenticity, label, detail = run_detection_multiclip(tmp_path, overlap_review=overlap)
         content_credentials_report = _content_credentials_report_for_path(tmp_path, filename, "video")
         ui_text, color, certify = LABEL_UI.get(label, ("VIDEO UNDETERMINED", "blue", False))
         authenticity, label, detail, certify = _apply_content_credentials_ai_override(
@@ -383,42 +386,47 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
             result["download_url"] = f"{BASE_URL}/download/{job_id}"
             result["certification_status"] = "processing"
         _store_result(r, job_id, result)
+        analyzed = time.monotonic()
+        log.info("Video verdict duration_ms=%d overlap_review=%s", 1000 * (analyzed-started), overlap)
 
         if certify:
             certified_path = os.path.join(tempfile.gettempdir(), f"cert_{job_id}.mp4")
             download_url = f"{BASE_URL}/download/{job_id}"
             try:
-                clip_path = clip_first_6_seconds(tmp_path)
-                stamp_video(clip_path, certified_path, job_id)
-                if os.path.exists(clip_path):
-                    os.remove(clip_path)
+                stamp_preview(tmp_path, certified_path, job_id)
 
-                if os.path.exists(certified_path):
-                    from database import get_user_status as _gus
-                    try:
-                        _plan = _gus(email).get("plan", "free")
-                    except Exception:
-                        _plan = "free"
+                if not os.path.isfile(certified_path) or not os.path.getsize(certified_path):
+                    raise RuntimeError("Certified preview unavailable")
+                from database import get_user_status as _gus
+                try:
+                    _plan = _gus(email).get("plan", "free")
+                except Exception:
+                    _plan = "free"
 
-                    _stored_in_r2 = False
-                    try:
-                        from storage import upload_certified, r2_available
-                        if r2_available():
-                            upload_certified(job_id, certified_path, _plan)
-                            os.remove(certified_path)
-                            _stored_in_r2 = True
-                            log.info("Worker: certified video stored in R2: job=%s plan=%s", job_id, _plan)
-                    except Exception as _r2e:
-                        log.warning("R2 cert upload failed, falling back to Redis: %s", _r2e)
-
-                    if not _stored_in_r2 and os.path.exists(certified_path):
-                        _cert_ttl = {"free": 86400, "creator": 259200, "pro": 604800, "enterprise": 2592000}.get(_plan, 86400)
-                        with open(certified_path, "rb") as vf:
-                            cert_bytes = vf.read()
-                        if str(job_id).startswith(("docs-", "docschild-")):
-                            raise RuntimeError("Private Docs artifact storage failed")
-                        r.setex(f"cert:{job_id}", _cert_ttl, cert_bytes)
+                _stored_in_r2 = False
+                try:
+                    from storage import upload_certified, r2_available
+                    if r2_available():
+                        upload_certified(job_id, certified_path, _plan)
                         os.remove(certified_path)
+                        _stored_in_r2 = True
+                        log.info("Worker: certified video stored in R2: job=%s plan=%s", job_id, _plan)
+                except Exception as _r2e:
+                    log.warning("R2 cert upload failed, falling back to Redis: %s", _r2e)
+
+                if not _stored_in_r2:
+                    _cert_ttl = {"free": 86400, "creator": 259200, "pro": 604800, "enterprise": 2592000}.get(_plan, 86400)
+                    with open(certified_path, "rb") as vf:
+                        cert_bytes = vf.read()
+                    if str(job_id).startswith(("docs-", "docschild-")):
+                        raise RuntimeError("Private Docs artifact storage failed")
+                    r.setex(f"cert:{job_id}", _cert_ttl, cert_bytes)
+                    os.remove(certified_path)
+
+                result["video_ready"] = True
+                result["certification_status"] = "ready"
+                _store_result(r, job_id, result)
+                log.info("Certified preview duration_ms=%d", 1000 * (time.monotonic()-analyzed))
 
                 if email and "@" in email:
                     try:
@@ -429,9 +437,6 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
                     except Exception as e:
                         log.warning("Worker: email failed for %s: %s", job_id, e)
 
-                result["video_ready"] = True
-                result["certification_status"] = "ready"
-                _store_result(r, job_id, result)
             except Exception as e:
                 log.error("Worker: stamp failed for %s: %s", job_id, e)
                 result["video_ready"] = False
