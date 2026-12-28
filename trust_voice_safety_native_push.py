@@ -31,6 +31,7 @@ def enabled():
 
 
 def schema(cur):
+    _grants(cur)
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_native_devices (
         installation UUID NOT NULL, transport TEXT NOT NULL, identity_id TEXT NOT NULL,
         session_id TEXT NOT NULL, digest TEXT NOT NULL, ciphertext TEXT NOT NULL,
@@ -71,13 +72,10 @@ def _grants(cur):
 
 
 def _clear_renewal(cur,installation):
-    cur.execute("SELECT to_regclass('verifyd_safety_push_renewals') AS grants")
-    if cur.fetchone()["grants"]:
-        cur.execute("DELETE FROM verifyd_safety_push_renewals WHERE installation=%s",(str(installation),))
+    cur.execute("DELETE FROM verifyd_safety_push_renewals WHERE installation=%s",(str(installation),))
 
 
 def _receipt(cur,body,identity,session,school,digest):
-    _grants(cur)
     secret=secrets.token_hex(32)
     cur.execute("""INSERT INTO verifyd_safety_push_renewals
         (installation,identity_id,session_ref,school_id,grant_hash,expires_at)
