@@ -183,7 +183,29 @@ def _detect_face_crop(frame_bgr: np.ndarray) -> Optional[np.ndarray]:
         return frame_bgr
 
 
-def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
+class _ClipScores:
+    """Exact FP32 inputs only. Lifetime is a single six-frame clip."""
+    def __init__(self):
+        self.scores = {}
+        self.hits = 0
+
+    @staticmethod
+    def key(inputs):
+        try:
+            import torch
+            if _df_model.training or set(inputs) != {"pixel_values"}:
+                return None
+            pixels = inputs["pixel_values"]
+            if (pixels.device.type == "cpu" and pixels.dtype == torch.float32 and
+                    tuple(pixels.shape) == (1, 3, _IMG_SIZE, _IMG_SIZE)):
+                # Store a private snapshot, independent of processor buffer reuse.
+                return pixels.detach().numpy().tobytes()
+        except Exception:
+            pass  # Unsupported inputs still use the regular model.
+        return None
+
+
+def _score_frame(frame_bgr: np.ndarray, previous=None) -> Optional[float]:
     """
     Run ViT deepfake classifier on a single frame.
     Returns probability 0.0-1.0 that the frame is a deepfake,
@@ -205,6 +227,11 @@ def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
 
         # Preprocess with ViT processor
         inputs = _df_processor(images=pil_img, return_tensors="pt")
+
+        key = previous.key(inputs) if previous is not None else None
+        if key is not None and key in previous.scores:
+            previous.hits += 1
+            return previous.scores[key]
 
         # Keep single-frame FP32 scoring. Inference mode avoids autograd
         # version tracking without changing tensor shapes or precision.
@@ -236,6 +263,8 @@ def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
             fake_idx = 1 if probs[1] > probs[0] else 0
 
         fake_prob = float(probs[fake_idx].item())
+        if key is not None and 0.0 <= fake_prob <= 1.0:
+            previous.scores[key] = fake_prob
         return fake_prob
 
     except Exception as e:
@@ -300,17 +329,23 @@ def analyze_deepfake(
             return 0, signals
 
         frame_scores = []
+        # No shared cache, frame skipping, or similarity threshold. Each
+        # sample is prepared independently and retains its original weight.
+        previous = _ClipScores() if os.getenv("VERIFYD_VIDEO_EXACT_REUSE", "1") == "1" else None
         try:
             for frame in frames:
-                score = _score_frame(frame)
+                score = _score_frame(frame, previous)
                 if score is not None:
                     frame_scores.append(score)
         finally:
+            if previous is not None:
+                previous.scores.clear()
             # OpenCV may retain working buffers. Never share across clips.
             _face_local.cascade = None
 
-        log.info("Deepfake sample_ms=%d classify_ms=%d count=%d",
-                 1000 * (sampled - started), 1000 * (time.monotonic() - sampled), len(frame_scores))
+        log.info("Deepfake sample_ms=%d classify_ms=%d count=%d reused=%d",
+                 1000 * (sampled - started), 1000 * (time.monotonic() - sampled),
+                 len(frame_scores), previous.hits if previous is not None else 0)
         if not frame_scores:
             signals["skipped_reason"] = "no scoreable frames"
             return 0, signals
