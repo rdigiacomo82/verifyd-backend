@@ -49,6 +49,7 @@
 
 import os
 import logging
+import threading
 import numpy as np
 from typing import List, Tuple, Dict, Optional
 
@@ -60,6 +61,7 @@ _df_processor = None
 _df_loaded    = False
 _df_available = None   # None=unknown, True=available, False=unavailable
 
+_face_local = threading.local()
 _MAX_FRAMES = 6        # frames per clip to analyze (fast, face-focused)
 _IMG_SIZE   = 224      # ViT standard input size
 
@@ -138,9 +140,18 @@ def _detect_face_crop(frame_bgr: np.ndarray) -> Optional[np.ndarray]:
         import cv2
         # Try Haar cascade face detection (fast, no extra deps)
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        face_cascade = cv2.CascadeClassifier(
-            cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
-        )
+        # Reuse the XML classifier only on its owning job thread.
+        # Never cache user frames, crops or scores.
+        reuse = os.getenv("VERIFYD_VIDEO_REUSE_CASCADE", "1") == "1"
+        owner = (os.getpid(), id(cv2))
+        face_cascade = getattr(_face_local, "cascade", None) if reuse else None
+        if face_cascade is None or getattr(_face_local, "owner", None) != owner:
+            face_cascade = cv2.CascadeClassifier(
+                cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+            )
+            if reuse:
+                _face_local.cascade = face_cascade
+                _face_local.owner = owner
         faces = face_cascade.detectMultiScale(
             gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
         )
@@ -159,7 +170,7 @@ def _detect_face_crop(frame_bgr: np.ndarray) -> Optional[np.ndarray]:
             if crop.size > 0:
                 return crop
     except Exception:
-        pass
+        _face_local.cascade = None
 
     # Fallback: center crop (works if face is centered, common in portrait videos)
     try:
@@ -195,8 +206,17 @@ def _score_frame(frame_bgr: np.ndarray) -> Optional[float]:
         # Preprocess with ViT processor
         inputs = _df_processor(images=pil_img, return_tensors="pt")
 
+        # Keep single-frame FP32 scoring. Inference mode avoids autograd
+        # version tracking without changing tensor shapes or precision.
         with torch.no_grad():
-            outputs = _df_model(**inputs)
+            if os.getenv("VERIFYD_VIDEO_INFERENCE_MODE", "1") == "1":
+                try:
+                    with torch.inference_mode():
+                        outputs = _df_model(**inputs)
+                except (AttributeError, RuntimeError, TypeError):
+                    outputs = _df_model(**inputs)
+            else:
+                outputs = _df_model(**inputs)
             logits  = outputs.logits
             probs   = torch.nn.functional.softmax(logits, dim=-1).squeeze()
 
@@ -280,10 +300,14 @@ def analyze_deepfake(
             return 0, signals
 
         frame_scores = []
-        for frame in frames:
-            score = _score_frame(frame)
-            if score is not None:
-                frame_scores.append(score)
+        try:
+            for frame in frames:
+                score = _score_frame(frame)
+                if score is not None:
+                    frame_scores.append(score)
+        finally:
+            # OpenCV may retain working buffers. Never share across clips.
+            _face_local.cascade = None
 
         log.info("Deepfake sample_ms=%d classify_ms=%d count=%d",
                  1000 * (sampled - started), 1000 * (time.monotonic() - sampled), len(frame_scores))
