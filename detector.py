@@ -145,12 +145,22 @@ def _local_texture_entropy(gray: np.ndarray, patch_size: int = 16, *, compact=Fa
     return float(np.std(variances))
 
 
-def _color_channel_noise_correlation(frame_bgr: np.ndarray) -> float:
+def _three_correlations(first, second, third):
+    # Keep channel order, float64 centering and normalization. Each pair
+    # is an upper triangle entry of the same three-channel correlation.
+    matrix = np.corrcoef((first, second, third))
+    return (abs(float(matrix[0, 1])) + abs(float(matrix[0, 2])) +
+            abs(float(matrix[1, 2]))) / 3.0
+
+
+def _color_channel_noise_correlation(frame_bgr: np.ndarray, *, joint=False) -> float:
     b, g, r = cv2.split(frame_bgr.astype(np.float32))
     def residual(ch):
         blur = cv2.GaussianBlur(ch, (5, 5), 0)
         return (ch - blur).ravel()
     rb, rg, rr = residual(b), residual(g), residual(r)
+    if joint:
+        return 1.0 - _three_correlations(rb, rg, rr)
     corr_bg = float(np.corrcoef(rb, rg)[0, 1])
     corr_br = float(np.corrcoef(rb, rr)[0, 1])
     corr_gr = float(np.corrcoef(rg, rr)[0, 1])
@@ -905,6 +915,22 @@ def _hf_laplacian_kurtosis(video_path: str, n_frames: int = 15) -> float:
         return 0.0
 
 
+def _sensor_measurement(frame, optimize_visual):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    h, w = gray.shape
+    block = 16
+    if optimize_visual and min(h, w) > block and gray.size <= 512 * 1024:
+        block_stds = _luma_blocks(gray).std(axis=1).tolist()
+    else:
+        block_stds = [gray[y:y+block, x:x+block].std()
+                      for y in range(0, h - block, block)
+                      for x in range(0, w - block, block)]
+    if block_stds:
+        block_stds.sort()
+        n_flat = max(1, len(block_stds) // 7)
+        return float(np.mean(block_stds[:n_flat]))
+
+
 def _flat_region_sensor_noise(video_path: str, n_frames: int = 20, *, optimize_visual=False) -> float:
     """
     Measure noise level in the flattest (most uniform) regions of each frame.
@@ -928,21 +954,9 @@ def _flat_region_sensor_noise(video_path: str, n_frames: int = 20, *, optimize_v
             ret, frame = cap.read()
             if not ret:
                 break
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float64)
-            h, w = gray.shape
-            block = 16
-            if optimize_visual and min(h, w) > block and gray.size <= 512 * 1024:
-                block_stds = _luma_blocks(gray).std(axis=1).tolist()
-            else:
-                block_stds = []
-                for y in range(0, h - block, block):
-                    for x in range(0, w - block, block):
-                        patch = gray[y:y+block, x:x+block]
-                        block_stds.append(patch.std())
-            if block_stds:
-                block_stds.sort()
-                n_flat = max(1, len(block_stds) // 7)
-                flat_noises.append(float(np.mean(block_stds[:n_flat])))
+            value = _sensor_measurement(frame, optimize_visual)
+            if value is not None:
+                flat_noises.append(value)
             count += 1
         cap.release()
         return float(np.mean(flat_noises)) if flat_noises else 0.0
@@ -995,7 +1009,7 @@ def _silent_clip_streams(video_path):
     return None
 
 
-def detect_ai(video_path: str, *, optimize_visual=False) -> int:
+def detect_ai(video_path: str, *, optimize_visual=False, _retry=False) -> int:
     """
     Analyze video for AI-generation signals.
     Returns 0-100 where HIGH = likely AI, LOW = likely real.
@@ -1081,13 +1095,46 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     hf_step = max(1, total_frames // 15)
     hf_indices = range(0, min(total_frames, 15 * hf_step), hf_step)
     hf_values = [] if reuse and total_frames >= 5 else None
+    # Only the locally encoded silent 30fps H.264 upload path qualifies.
+    # Gather both first-20-frame measurements on the original BGR frames,
+    # before any resize. Converting nonsampled frames to BGR isn't needed.
+    single_pass = (reuse and not _retry and total_frames >= 20 and
+                   os.getenv("VERIFYD_VIDEO_SENSOR_PASS", "1") == "1")
+    sensor_values, channel_values = [], []
+    flow_buffer = None
     log.info("Frame sampling: every %dth frame (fps=%.0f)", _sample_every, fps)
 
     while True:
+        if (single_pass and 20 <= frame_count < total_frames and
+                (frame_count + 1) % _sample_every and frame_count not in hf_indices):
+            try:
+                if cap.grab() and cap.get(cv2.CAP_PROP_POS_FRAMES) == frame_count + 1:
+                    frame_count += 1
+                    continue
+            except Exception:
+                pass
+            cap.release()
+            return detect_ai(video_path, optimize_visual=optimize_visual, _retry=True)
         ret, frame = cap.read()
         if not ret:
             break
         frame_count += 1
+        if single_pass:
+            try:
+                single_pass = (cap.get(cv2.CAP_PROP_POS_FRAMES) == frame_count and
+                               frame.shape == (cap_h, cap_w, 3))
+                if single_pass and frame_count <= 20:
+                    value = _sensor_measurement(frame, True)
+                    if value is not None:
+                        sensor_values.append(value)
+                    b, g, r = cv2.split(frame.astype(np.float32))
+                    b -= b.mean(); g -= g.mean(); r -= r.mean()
+                    channel_values.append(_three_correlations(r.ravel(), g.ravel(), b.ravel()))
+            except Exception:
+                single_pass = False
+            if not single_pass and frame_count > 20:
+                cap.release()
+                return detect_ai(video_path, optimize_visual=optimize_visual, _retry=True)
         if hf_values is not None and frame_count - 1 in hf_indices:
             # Use the untouched decoder frame before the primary resize.
             try:
@@ -1121,7 +1168,7 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
         dct_grid_scores.append(_dct_grid_artifact(gray, optimize_visual=optimize_visual))
         grad_entropy_scores.append(_gradient_orientation_entropy(gray))
         texture_entropy_scores.append(_local_texture_entropy(gray, compact=reuse))
-        color_corr_scores.append(_color_channel_noise_correlation(frame))
+        color_corr_scores.append(_color_channel_noise_correlation(frame, joint=single_pass))
         saturation_scores.append(_saturation_mean(frame))
         sharpness_scores.append(noise_scores[-1])
         texture_var_scores.append(_texture_patch_variance(gray))
@@ -1131,7 +1178,10 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
             motion_scores.append(float(np.mean(diff)))
             # Flow direction entropy — low = unnaturally uniform crowd motion (AI)
             flow = cv2.calcOpticalFlowFarneback(
-                prev_gray, gray, None, 0.5, 3, 15, 3, 5, 1.2, 0)
+                prev_gray, gray, flow_buffer, 0.5, 3, 15, 3, 5, 1.2, 0)
+            if single_pass:
+                # flags=0, so OpenCV overwrites this buffer from scratch.
+                flow_buffer = flow
             flow_regularity_scores.append(_flow_regularity(flow))
             _, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
             ang_hist, _ = np.histogram(ang.flatten(), bins=8, range=(0, 2 * np.pi))
@@ -1165,6 +1215,9 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
                 v9_edges.append(edges_raw)
 
     cap.release()
+
+    if single_pass and frame_count != total_frames:
+        return detect_ai(video_path, optimize_visual=optimize_visual, _retry=True)
 
     if not noise_scores:
         log.warning("No frames analyzed")
@@ -1539,7 +1592,8 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     # Physics: shot noise + PRNU both scale with sensor characteristics.
     # Validated 8/8: Real=1.55-2.54, AI=0.54-1.33. Threshold=1.40.
     # Guard: skip for very short clips — not enough flat regions to sample
-    _flat_noise = _flat_region_sensor_noise(video_path, optimize_visual=optimize_visual)
+    _flat_noise = (float(np.mean(sensor_values)) if single_pass and sensor_values
+                   else _flat_region_sensor_noise(video_path, optimize_visual=optimize_visual))
     log.info("FLAT_NOISE (PRNU proxy): %.4f", _flat_noise)
     # FLAT_NOISE scoring — graduated thresholds to avoid binary cliff edges
     # that cause large swings from small encode differences.
@@ -1627,7 +1681,8 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     _is_high_noise_real = (avg_noise > 1200 and _px_count >= 1280 * 720)
     _chan_corr_skip = _is_short_clip or _is_hevc_hd or _is_high_noise_real
 
-    _chan_corr = _color_channel_correlation(video_path)
+    _chan_corr = (float(np.mean(channel_values)) if single_pass and len(channel_values) == 20
+                  else _color_channel_correlation(video_path))
     log.info("CHAN_CORR: inter-channel correlation=%.4f (skip=%s hevc_hd=%s hi_noise=%s short=%s)",
              _chan_corr, _chan_corr_skip, _is_hevc_hd, _is_high_noise_real, _is_short_clip)
 

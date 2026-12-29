@@ -76,6 +76,17 @@ def take_preview_plan(path):
     return None, False
 
 
+def pending_phone_key(path):
+    """Keep the normal preview plan intact until the final verdict."""
+    saved = _offset.get()
+    if (saved and saved[2] and saved[0] == probe_key(path)
+            and 0 < saved[0][-1][-1] <= 32 * 1024 * 1024
+            and tune_upload("CERT_PHONE") and tune_upload("PREVIEW")
+            and tune_upload("PENDING") and os.getenv("VERIFYD_FAST_PREVIEW", "1") == "1"):
+        return saved[0]
+    return None
+
+
 def take_offset(path):
     return take_preview_plan(path)[0]
 

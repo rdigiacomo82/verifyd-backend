@@ -911,7 +911,7 @@ def _encode_upload(cmd, stage, *, tuned, complex_filter=False, phone_graph=None)
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
-def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=False) -> None:
+def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=False, pending=None) -> None:
     """
     Burn VeriFYD logo watermark into the video.
     Bottom-right corner, 85% opacity, scales to 25% of video width.
@@ -949,6 +949,8 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
     log.info("stamp_video: logo_src=%s", logo_src)
 
     if not logo_src:
+        if pending is not None:
+            return
         log.warning("Logo not found - falling back to text watermark bottom-right")
         vf = (
             "drawtext=text=\'VeriFYD\':"
@@ -1002,6 +1004,10 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
             phone_graph = ("[1:v]format=rgba[logo];"
                            "[0:v:0]scale='min(iw,720)':'min(ih,1280)'[scaled];"
                            "[scaled][logo]overlay=W-w-10:H-h-10[vout]")
+        if pending is not None:
+            if phone_graph and reused_logo and tune_preview:
+                pending.launch(cmd, phone_graph, tmp_logo.name)
+            return
         r = _encode_upload(cmd, "preview", tuned=tune_preview, complex_filter=True,
                            phone_graph=phone_graph)
         if r.returncode != 0:
@@ -1256,8 +1262,21 @@ def _shared_clip_plan(video_path, info, second_start):
                     not 20 <= packet.get("duration", 0) * tb * 1000 <= 50):
                 return decline("irregular")
             end += packet["duration"]
-        if end != origin + stream["duration_ts"] or pts[-1] * tb < Fraction(second_start) + 8:
+        if pts[-1] * tb < Fraction(second_start) + 8:
             return decline("duration")
+        if end != origin + duration:
+            # A phone MP4 can declare a track one tick shorter than its
+            # sample table. The demuxer may retain the last packet's full
+            # duration. Require exact agreement of that packet end with
+            # the nominal timeline, with no tolerance at either seek.
+            # The tail guard already placed this final packet beyond both
+            # windows. Both outputs still require full decoded PTS proof.
+            if (not tail or not check_fields or end != nominal or end - duration != 1
+                    or tb > Fraction(1, 90000)
+                    or os.getenv("VERIFYD_VIDEO_HEVC_ONE_TICK", "1") != "1"):
+                log.info("Video clip packet end_ticks=%d track_ticks=%d", end, origin + duration)
+                return decline("duration")
+            log.info("Video clip verified unsampled HEVC tail correction_ticks=1")
     if any(((t - shift) * tb * 30).denominator == 2 for t in pts):
         return decline("rounding")
 
@@ -1306,6 +1325,8 @@ def _independent_avc(video_path, packets, *, hevc=False, verified_fields=False):
         needed = 7 if hevc else 5
         for packet in packets:
             if packet.get("side_data_list"):
+                if hevc and verified_fields:
+                    log.info("Video HEVC boundary rejected reason=packet_side_data")
                 return False
             offset, size = int(packet["pos"]), int(packet["size"])
             end = offset + size
@@ -1338,6 +1359,12 @@ def _independent_avc(video_path, packets, *, hevc=False, verified_fields=False):
                             or bool(header[6] & 0x80) != (picture is None)
                             or (picture is not None and picture != header[4:6])
                             or kind not in ((19, 20) if "K" in packet["flags"] else (0, 1))):
+                        if verified_fields:
+                            # Fixed categories only. Never log NAL bytes or arbitrary SEI.
+                            reason = ("random_access" if kind == 21 else
+                                      "parameter_set" if kind in (32, 33, 34) else
+                                      "metadata" if kind in (39, 40) else "picture_layout")
+                            log.info("Video HEVC boundary rejected reason=%s", reason)
                         return False
                     if offset == end:
                         break

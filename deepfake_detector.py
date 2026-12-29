@@ -104,7 +104,7 @@ def _load_model() -> bool:
         return False
 
 
-def _extract_frames(video_path: str, max_frames: int) -> List[np.ndarray]:
+def _extract_frames(video_path: str, max_frames: int, *, canonical_clip=False) -> List[np.ndarray]:
     """Extract evenly-spaced BGR frames from video."""
     try:
         import cv2
@@ -115,8 +115,18 @@ def _extract_frames(video_path: str, max_frames: int) -> List[np.ndarray]:
             return []
 
         step = max(1, total // max_frames)
+        indices = range(0, min(total, max_frames * step), step)
+        if canonical_clip and os.getenv("VERIFYD_VIDEO_FACE_SAMPLING", "1") == "1":
+            # Same zero-based six positions, one sequential decode of a
+            # generated clip. Discard every partial sample before retrying.
+            from video_cpu import read_clip_frames
+            sampled = read_clip_frames(cap, indices)
+            cap.release()
+            if sampled is not None and len(sampled) == len(indices):
+                return sampled
+            cap = cv2.VideoCapture(video_path)
         frames = []
-        for i in range(0, min(total, max_frames * step), step):
+        for i in indices:
             if len(frames) >= max_frames:
                 break
             cap.set(cv2.CAP_PROP_POS_FRAMES, i)
@@ -336,6 +346,8 @@ def analyze_deepfake(
     video_path: str,
     content_type: str = "cinematic",
     skin_ratio: float = 0.0,
+    *,
+    canonical_clip: bool = False,
 ) -> Tuple[int, Dict]:
     """
     Run ViT deepfake detection on sampled frames of a video clip.
@@ -382,7 +394,8 @@ def analyze_deepfake(
     try:
         import time
         started = time.monotonic()
-        frames = _extract_frames(video_path, _MAX_FRAMES)
+        frames = (_extract_frames(video_path, _MAX_FRAMES, canonical_clip=True)
+                  if canonical_clip else _extract_frames(video_path, _MAX_FRAMES))
         sampled = time.monotonic()
         if len(frames) < 2:
             signals["skipped_reason"] = f"insufficient frames ({len(frames)})"

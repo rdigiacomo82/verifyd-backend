@@ -1181,6 +1181,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
                     _clip_path,
                     content_type=_ct,
                     skin_ratio=_skin,
+                    **canonical,
                 )
                 _ctx["deepfake_score"]   = df_score
                 _ctx["deepfake_signals"] = df_signals
@@ -1442,6 +1443,11 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
                 f"Signal scores varied significantly ({min(signal_scores)}-{max(signal_scores)}), "
                 f"suggesting mixed content — some segments real, some AI-generated."
             )
+        # Scheduling only. These values never authorize a certificate or
+        # change the visual prompt, model route, verdict or access checks.
+        pending = getattr(review, "pending", None)
+        if pending is not None and optimize_visual and len(clips) == 2:
+            pending.arm(signal_scores, len(all_frames), hybrid_flag)
         gpt_result = gpt_vision_score_with_context(all_frames, signal_context, **review_options)
 
     # Clean up the frame extraction executor
