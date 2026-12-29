@@ -1,7 +1,7 @@
 """Private Therapy appointments, deferred task release and in-app notices.
 
-Use the existing database and lifespan. Notification rows are the final delivery
-channel here. No web push, native provider, mail or school integration.
+The in-app inbox is always delivered first. An isolated, opt-in native worker
+can send generic reminders to enrolled Therapy installations.
 """
 
 from __future__ import annotations
@@ -17,10 +17,11 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from database import get_db
+import trust_voice_therapy_calendar_native as native
 from trust_voice_messages import _identity_from_bearer
 from trust_voice_blocking import identities_blocked
 
-router = APIRouter(prefix="/trust-voice/calendar", tags=["Therapy calendar"])
+calendar_routes = APIRouter(prefix="/trust-voice/calendar", tags=["Therapy calendar"])
 log = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _READY = False
@@ -138,7 +139,7 @@ def _job_view(cur, job_id):
     return dict(cur.fetchone())
 
 
-@router.get("/therapy/appointments")
+@calendar_routes.get("/therapy/appointments")
 def list_appointments(authorization: Optional[str] = Header(None)):
     uid = _therapy_user(authorization)
     with get_db() as conn:
@@ -152,7 +153,7 @@ def list_appointments(authorization: Optional[str] = Header(None)):
         return {"events": [dict(r) for r in cur.fetchall()]}
 
 
-@router.post("/therapy/appointments")
+@calendar_routes.post("/therapy/appointments")
 def add_appointment(payload: Appointment, authorization: Optional[str] = Header(None)):
     uid = _therapy_user(authorization)
     start = future(payload.start_at)
@@ -202,7 +203,7 @@ def add_appointment(payload: Appointment, authorization: Optional[str] = Header(
         return _job_view(cur, jid)
 
 
-@router.put("/therapy/appointments/{job_id}")
+@calendar_routes.put("/therapy/appointments/{job_id}")
 def edit_appointment(
     job_id: str, payload: Appointment, authorization: Optional[str] = Header(None)
 ):
@@ -225,7 +226,7 @@ def edit_appointment(
         return _job_view(cur, job_id)
 
 
-@router.delete("/therapy/appointments/{job_id}")
+@calendar_routes.delete("/therapy/appointments/{job_id}")
 def cancel_appointment(job_id: str, authorization: Optional[str] = Header(None)):
     uid = _therapy_user(authorization)
     with get_db() as conn:
@@ -249,7 +250,7 @@ def _schedule_owner(cur, program, uid):
     _owner(cur, program, uid)
 
 
-@router.get("/therapy/assignments")
+@calendar_routes.get("/therapy/assignments")
 def list_assignments(authorization: Optional[str] = Header(None)):
     uid = _therapy_user(authorization)
     _prepare_assignments()
@@ -275,7 +276,7 @@ def list_assignments(authorization: Optional[str] = Header(None)):
         return {"events": [dict(r) for r in cur.fetchall()]}
 
 
-@router.put("/therapy/assignments/{task_id}/schedule")
+@calendar_routes.put("/therapy/assignments/{task_id}/schedule")
 def schedule_assignment(
     task_id: str, payload: AssignmentSchedule, authorization: Optional[str] = Header(None)
 ):
@@ -317,7 +318,7 @@ def schedule_assignment(
         return _job_view(cur, jid)
 
 
-@router.delete("/therapy/assignments/{task_id}/schedule")
+@calendar_routes.delete("/therapy/assignments/{task_id}/schedule")
 def cancel_assignment(task_id: str, authorization: Optional[str] = Header(None)):
     uid = _therapy_user(authorization)
     _prepare_assignments()
@@ -418,15 +419,16 @@ def _inbox(uid, notice=None):
                 (notice, uid),
             )
             return {"read": True}
+        native.statuses(cur, rows)
         return {"notices": rows, "unread_count": sum(r["read_at"] is None for r in rows)}
 
 
-@router.get("/therapy/notices")
+@calendar_routes.get("/therapy/notices")
 def therapy_notices(authorization: Optional[str] = Header(None)):
     return _inbox(_therapy_user(authorization))
 
 
-@router.post("/therapy/notices/{notice_id}/read")
+@calendar_routes.post("/therapy/notices/{notice_id}/read")
 def therapy_read(notice_id: str, authorization: Optional[str] = Header(None)):
     return _inbox(_therapy_user(authorization), notice=notice_id)
 
@@ -555,4 +557,10 @@ def start_worker():
     if enabled():
         threading.Thread(target=loop, daemon=True, name="therapy-calendar").start()
         log.info("Therapy calendar in-app scheduler started")
+        native.start_worker(stop)
     return stop
+
+
+router = APIRouter()
+router.include_router(calendar_routes)
+router.include_router(native.router)
