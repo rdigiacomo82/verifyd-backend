@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
+import trust_voice_reviewer_login as review_login
 
 router = APIRouter(prefix="/trust-voice/apple-iap", tags=["Circle Apple IAP"])
 log = logging.getLogger("verifyd.circle.apple_iap")
@@ -42,6 +43,16 @@ def _flag(name: str) -> bool:
 def _enabled() -> bool:
     return _flag("VERIFYD_CIRCLE_APPLE_IAP_ENABLED")
 
+def _review_sandbox() -> bool:
+    return _flag("VERIFYD_CIRCLE_APPLE_REVIEW_SANDBOX_ENABLED")
+
+def _sandbox_only() -> bool:
+    return _review_sandbox() and not _enabled()
+
+def _verification_environments() -> tuple[str, ...]:
+    # Never even instantiate the Production verifier in review-only mode.
+    return ("Sandbox",) if _sandbox_only() else ("Production", "Sandbox")
+
 def _notifications_on() -> bool:
     return _flag("VERIFYD_CIRCLE_APPLE_IAP_NOTIFICATIONS_ENABLED")
 
@@ -50,18 +61,24 @@ def _roots() -> list[str]:
 
 def _configured() -> bool:
     """Do not advertise checkout before signed notifications and verifier exist."""
-    if not (_enabled() and _notifications_on() and _roots()):
+    if not ((_enabled() or _review_sandbox()) and _notifications_on() and _roots()):
         return False
     if not all(Path(p).is_file() for p in _roots()):
         return False
     try:
         import appstoreserverlibrary  # noqa: F401
-    except ImportError:
+        if _sandbox_only():
+            # Fail closed before presenting checkout if roots or verifier are invalid.
+            _load_verifier("Sandbox")
+    except Exception:
         return False
     return True
 
-def _require_ready() -> None:
-    if not _configured():
+def _configured_for(actor: dict) -> bool:
+    return _configured() and (_enabled() or _sandbox_allowed(str(actor["id"]), actor))
+
+def _require_ready(actor: Optional[dict] = None) -> None:
+    if not (_configured() if actor is None else _configured_for(actor)):
         raise HTTPException(503, detail={"error": "apple_iap_not_configured"})
 
 def _user(authorization: Optional[str]) -> dict:
@@ -70,21 +87,41 @@ def _user(authorization: Optional[str]) -> dict:
         raise HTTPException(401, detail={"error": "signed_in_circle_account_required"})
     return identity
 
-def _sandbox_allowed(identity_id: str) -> bool:
+def _sandbox_allowed(identity_id: str, actor: Optional[dict] = None) -> bool:
     # App Review and test purchases may use a valid signed Sandbox transaction.
     # A sandbox receipt must not unlock ordinary production accounts.
     permitted = {s.strip() for s in os.getenv(
         "VERIFYD_CIRCLE_APPLE_IAP_SANDBOX_ACCOUNT_IDS", "").split(",") if s.strip()}
-    return bool(identity_id in permitted)
+    if identity_id in permitted:
+        return True
+    # _identity_from_bearer verifies the session, then reloads the active
+    # verifyd_identities row. Never use client fields, token claims or a handle alone.
+    return bool(
+        _review_sandbox()
+        and actor
+        and identity_id
+        and str(actor.get("id") or "") == identity_id
+        and actor.get("status") == "active"
+        and actor.get("email_verified") in (True, 1)
+        and actor.get("email_lower") == review_login._REVIEW_EMAIL
+        and actor.get("handle_lower") == review_login._REVIEW_HANDLE
+        and review_login._review_enabled()
+        and review_login._password_spec() is not None
+    )
 
 def _verifier(environment: str):
-    if environment not in ("Production", "Sandbox"):
+    if environment not in _verification_environments():
         raise ValueError("invalid_apple_environment")
     _require_ready()
+    return _load_verifier(environment)
+
+def _load_verifier(environment: str):
+    if environment not in _verification_environments():
+        raise ValueError("invalid_apple_environment")
     # No network download or unverified roots; use Apple's official DER certs.
     from appstoreserverlibrary.models.Environment import Environment
     from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
-    key = (environment, tuple(_roots()))
+    key = (environment, tuple(_roots()), _sandbox_only())
     if key not in _verifiers:
         # Accept the packaged Apple G3 certificate as PEM, retaining configured DER roots.
         from ssl import PEM_cert_to_DER_cert
@@ -92,8 +129,10 @@ def _verifier(environment: str):
         certificates = []
         for p in _roots():
             cert = Path(p).read_bytes()
-            if cert.startswith(b"-----BEGIN CERTIFICATE-----"):
+            is_pem = cert.startswith(b"-----BEGIN CERTIFICATE-----")
+            if is_pem:
                 cert = PEM_cert_to_DER_cert(cert.decode("ascii"))
+            if is_pem or _sandbox_only():
                 if sha256(cert).hexdigest() != "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179":
                     raise ValueError("invalid_apple_root")
             certificates.append(cert)
@@ -106,7 +145,7 @@ def _verifier(environment: str):
 
 def _verify_signed_transaction(jws: str):
     """Verify cryptographic JWS, chain, bundle, app, environment and dates."""
-    for environment in ("Production", "Sandbox"):
+    for environment in _verification_environments():
         try:
             transaction = _verifier(environment).verify_and_decode_signed_transaction(jws)
         except Exception:
@@ -198,7 +237,8 @@ def _record(cur, owner: str, tx: dict, revoked_override: bool = False):
     if cur.rowcount != 1:
         raise HTTPException(409, detail={"error": "apple_transaction_owner_conflict"})
 
-def _status_for(cur, user_id: str):
+def _status_for(cur, actor: dict):
+    user_id = str(actor["id"])
     # Latest verified renewal per original transaction; no falling back to an
     # older, unrevoked transaction if a newer renewal was refunded.
     cur.execute("""
@@ -211,27 +251,28 @@ def _status_for(cur, user_id: str):
         )
         SELECT environment,expires_at FROM latest
         WHERE expires_at>NOW() AND revoked=FALSE
-          AND (environment='Production' OR %s=TRUE)
+          AND ((environment='Production' AND %s=TRUE)
+               OR (environment='Sandbox' AND %s=TRUE))
         ORDER BY expires_at DESC LIMIT 1
-        """, (user_id, _sandbox_allowed(user_id)))
+        """, (user_id, _enabled(), _sandbox_allowed(user_id, actor)))
     return cur.fetchone()
 
 @router.get("/config")
 def config(authorization: Optional[str] = Header(None)):
     # Authentication is required, even for readiness, to avoid confusing
     # public /voice browsing with an active iOS native subscription.
-    _user(authorization)
+    actor = _user(authorization)
     return {"product_id": PRODUCT, "bundle_id": BUNDLE,
-            "verification_ready": _configured(),
+            "verification_ready": _configured_for(actor),
             "purchase_method": "apple_storekit_only"}
 
 @router.get("/status")
 def status(authorization: Optional[str] = Header(None)):
     actor = _user(authorization)
-    _require_ready()
+    _require_ready(actor)
     _schema()
     with get_db() as conn:
-        row = _status_for(conn.cursor(), str(actor["id"]))
+        row = _status_for(conn.cursor(), actor)
     return {"product_id": PRODUCT, "entitlement_active": bool(row),
             "environment": row["environment"] if row else None,
             "expires_at": row["expires_at"].isoformat() if row else None}
@@ -239,9 +280,11 @@ def status(authorization: Optional[str] = Header(None)):
 @router.post("/verify")
 def verify(payload: TransactionClaim, authorization: Optional[str] = Header(None)):
     actor = _user(authorization)
-    _require_ready()
+    _require_ready(actor)
     tx = _verify_signed_transaction(payload.transaction_jws)
-    if tx["environment"] == "Sandbox" and not _sandbox_allowed(str(actor["id"])):
+    if tx["environment"] not in _verification_environments():
+        raise HTTPException(400, detail={"error": "apple_environment_mismatch"})
+    if tx["environment"] == "Sandbox" and not _sandbox_allowed(str(actor["id"]), actor):
         raise HTTPException(403, detail={"error": "sandbox_account_not_authorized"})
     if tx["expires"] <= datetime.now(timezone.utc) or tx["revoked"]:
         raise HTTPException(403, detail={"error": "apple_subscription_inactive"})
@@ -270,7 +313,7 @@ def verify(payload: TransactionClaim, authorization: Optional[str] = Header(None
         if not record or str(record["circle_identity_id"]) != str(actor["id"]):
             raise HTTPException(409, detail={"error": "apple_purchase_claimed_by_other_account"})
         _record(cur, str(actor["id"]), tx)
-        row = _status_for(cur, str(actor["id"]))
+        row = _status_for(cur, actor)
     return {"entitlement_active": bool(row), "product_id": PRODUCT,
             "environment": tx["environment"],
             "expires_at": row["expires_at"].isoformat() if row else None}
@@ -281,7 +324,7 @@ def signed_notification(payload: NotificationRequest):
     _require_ready()
     matched = None
     environment = None
-    for name in ("Production", "Sandbox"):
+    for name in _verification_environments():
         try:
             matched = _verifier(name).verify_and_decode_notification(payload.signedPayload)
             environment = name
