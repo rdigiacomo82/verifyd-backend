@@ -24,6 +24,9 @@ LOG=logging.getLogger(__name__)
 # Spend the first four reads near scan completion instead of issuing a
 # result GET immediately after submitting the full video.
 VIDEO_READ_TIMES=(2.0,3.3,4.7,6.0)
+# Replace the early 2s read on larger videos with a check between 4.7
+# and 6s. Same four-read budget and unchanged long-job backoff.
+VIDEO_LATER_READ_TIMES=(3.3,4.7,5.35,6.0)
 
 def selected(flow):
     return flow in FLOWS and os.getenv("VERIFYD_UPLOAD_SCAN_EXTENDED_PATHS","0")=="1"
@@ -47,13 +50,16 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
             mailbox_factory=lambda:_mailbox("producer")
     start=clock()
     mailbox=mailbox_factory()
+    prepared=clock()
     job=mailbox.submit(path,authorized_limit=limit())
     submitted=clock()
     deadline=submitted+290
     fast=video and os.getenv("VERIFYD_VIDEO_FAST_POLL","1")=="1"
     slots=()
     if fast and 8*MIB <= job.size <= SMALL:
-        slots=tuple(submitted+t for t in VIDEO_READ_TIMES)
+        later=(job.size >= 16*MIB and os.getenv("VERIFYD_VIDEO_LATER_POLL","1")=="1")
+        times=VIDEO_LATER_READ_TIMES if later else VIDEO_READ_TIMES
+        slots=tuple(submitted+t for t in times)
         sleep(max(0,slots[0]-clock()))
     polls=0
     while clock()<deadline and polls<145:
@@ -95,9 +101,11 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
         if video:
             # The first API request can precede the worker logging setup.
             logging.getLogger("uvicorn.error").info(
-                "Video scan submit_ms=%d wait_ms=%d check_ms=%d cleanup_ms=%d polls=%d",
+                "Video scan submit_ms=%d wait_ms=%d check_ms=%d cleanup_ms=%d polls=%d "
+                "setup_ms=%d transfer_ms=%d",
                 1000*(submitted-start),1000*(received-submitted),
-                1000*(checked-received),1000*(clock()-checked),polls)
+                1000*(checked-received),1000*(clock()-checked),polls,
+                1000*(prepared-start),1000*(submitted-prepared))
 
 def require(flow,path):
     """Invoked only within the existing route, before any content parsing."""

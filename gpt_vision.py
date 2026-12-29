@@ -611,7 +611,7 @@ Respond ONLY with this exact JSON — no markdown, no preamble, no extra text:
 # ─────────────────────────────────────────────────────────────
 def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
                              content_type: str = "cinematic",
-                             model: str | None = None) -> dict:
+                             model: str | None = None, *, review=None) -> dict:
     """
     Send frames to GPT-4o for 12-dimension rubric scoring.
     Returns dict: ai_probability, scores, reasoning, flags, generator_guess.
@@ -674,8 +674,10 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
         with _gpt_semaphore:
             for attempt in range(4):
                 try:
-                    with urllib.request.urlopen(req, timeout=60) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
+                    from video_review import read_review
+                    body = read_review(req, timeout=60, review=review,
+                                       stage="mini" if model == GPT_MINI_MODEL else "full")
+                    data = json.loads(body.decode("utf-8"))
                     break
                 except urllib.error.HTTPError as e:
                     if e.code == 429 and attempt < 3:
@@ -1773,7 +1775,7 @@ def gpt_vision_score(video_path: str) -> dict:
     return result
 
 
-def gpt_vision_score_with_context(frames_b64: list, physics_context: dict) -> dict:
+def gpt_vision_score_with_context(frames_b64: list, physics_context: dict, *, review=None) -> dict:
     """
     Primary entry point — with signal detector context.
     physics_context dict contains measured signals from detector.py.
@@ -1788,11 +1790,12 @@ def gpt_vision_score_with_context(frames_b64: list, physics_context: dict) -> di
     content_type    = physics_context.get("content_type", "cinematic")
     physics_summary = _build_physics_summary(physics_context)
 
+    review_options = {"review": review} if review is not None else {}
     _use_mini, _route_reason = _vfyd_mini_easy_case(physics_context)
     if _use_mini:
         log.info("GPT_MODEL_ROUTE: model=%s reason=%s", GPT_MINI_MODEL, _route_reason)
         result = analyze_frames_with_gpt(
-            frames_b64, physics_summary, content_type, model=GPT_MINI_MODEL
+            frames_b64, physics_summary, content_type, model=GPT_MINI_MODEL, **review_options
         )
         _escalate, _escalate_reason = _vfyd_mini_requires_full_gpt(result)
         if _escalate:
@@ -1801,7 +1804,7 @@ def gpt_vision_score_with_context(frames_b64: list, physics_context: dict) -> di
                 GPT_MINI_MODEL, GPT_MODEL, _escalate_reason,
             )
             result = analyze_frames_with_gpt(
-                frames_b64, physics_summary, content_type, model=GPT_MODEL
+                frames_b64, physics_summary, content_type, model=GPT_MODEL, **review_options
             )
             result["model_route"] = f"mini_escalated:{_escalate_reason}"
         else:
@@ -1809,7 +1812,7 @@ def gpt_vision_score_with_context(frames_b64: list, physics_context: dict) -> di
     else:
         log.info("GPT_MODEL_ROUTE: model=%s reason=%s", GPT_MODEL, _route_reason)
         result = analyze_frames_with_gpt(
-            frames_b64, physics_summary, content_type, model=GPT_MODEL
+            frames_b64, physics_summary, content_type, model=GPT_MODEL, **review_options
         )
         result["model_route"] = f"full:{_route_reason}"
     # VERIFYD_SURREAL_ANIMAL_OBJECT_GPT_GUARD_V2
