@@ -240,32 +240,37 @@ def cancel_appointment(job_id: str, authorization: Optional[str] = Header(None))
         return {"cancelled": True}
 
 
-def _professional_owner(cur, program, uid):
-    from trust_voice_therapy_practice import _owner, _professional
+def _schedule_owner(cur, program, uid):
+    # A schedule defers the same action as publishing directly. Recheck the
+    # group's actual owner and current eligibility again at delivery. Credential
+    # review remains a separate requirement for professional-only groups.
+    from trust_voice_therapy_practice import _owner
 
-    _professional(uid)
-    rec = _owner(cur, program, uid)
-    if rec.get("organizer_role") is not None:
-        fail(403, "calendar_therapist_only")
+    _owner(cur, program, uid)
 
 
 @router.get("/therapy/assignments")
 def list_assignments(authorization: Optional[str] = Header(None)):
     uid = _therapy_user(authorization)
     _prepare_assignments()
-    from trust_voice_therapy_practice import _professional
+    from trust_voice_therapy_practice import _eligible_educator, _is_professional
 
-    _professional(uid)
+    professional = _is_professional(uid)
     with get_db() as conn:
         cur = conn.cursor()
+        educational = _eligible_educator(cur, uid)
+        if not (professional or educational):
+            fail(403, "calendar_organizer_required")
         cur.execute(
             """SELECT j.job_id,j.program_id,j.task_id,j.title,j.start_at,j.state,j.reason
             FROM verifyd_therapy_calendar_jobs j
             JOIN verifyd_therapy_programs p ON p.program_id=j.program_id AND p.professional_id=j.owner_id
             LEFT JOIN verifyd_therapy_educational_groups g ON g.program_id=p.program_id
-            WHERE j.owner_id=%s AND j.kind='assignment' AND g.program_id IS NULL
+            WHERE j.owner_id=%s AND j.kind='assignment'
+              AND ((g.program_id IS NULL AND %s)
+                OR (g.program_id IS NOT NULL AND NOT g.suspended AND %s))
             ORDER BY (j.state='scheduled') DESC, j.start_at DESC LIMIT 500""",
-            (uid,),
+            (uid, professional, educational),
         )
         return {"events": [dict(r) for r in cur.fetchall()]}
 
@@ -280,7 +285,7 @@ def schedule_assignment(
     jid = "assignment_" + task_id
     with get_db() as conn:
         cur = conn.cursor()
-        _professional_owner(cur, payload.program_id, uid)
+        _schedule_owner(cur, payload.program_id, uid)
         cur.execute(
             """SELECT title,due_at,status,scheduled_release_at FROM verifyd_therapy_tasks
           WHERE task_id=%s AND program_id=%s AND author_id=%s FOR UPDATE""",
@@ -328,7 +333,7 @@ def cancel_assignment(task_id: str, authorization: Optional[str] = Header(None))
         r = cur.fetchone()
         if not r:
             fail(409, "calendar_assignment_not_draft")
-        _professional_owner(cur, r["program_id"], uid)
+        _schedule_owner(cur, r["program_id"], uid)
         cur.execute(
             """UPDATE verifyd_therapy_calendar_jobs SET state='cancelled',resolved_at=NOW()
             WHERE job_id=%s AND owner_id=%s AND state IN ('scheduled','blocked') RETURNING job_id""",
@@ -455,7 +460,7 @@ def _release(cur, job):
         return _make_notices(cur, job, {job["owner_id"]})
     if job["kind"] == "assignment":
         try:
-            _professional_owner(cur, job["program_id"], job["owner_id"])
+            _schedule_owner(cur, job["program_id"], job["owner_id"])
             targets = _assignment_recipients(
                 cur, job["task_id"], job["program_id"], job["owner_id"]
             )
