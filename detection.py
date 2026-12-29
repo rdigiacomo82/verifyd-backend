@@ -942,7 +942,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
     """
     Multi-clip detection entry point.
     Extracts 1-3 clips from different positions, runs signal detection
-    on each in parallel, runs GPT once with frames from all clips combined,
+    on each, runs GPT once with frames from all clips combined,
     then merges results with content-aware reasoning.
 
     Returns: (authenticity, label, detail)
@@ -983,11 +983,16 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
     n_clips = len(clips)
     log.info("Multi-clip detection: %d clips extracted", n_clips)
 
-    # ── Run signal detection on all clips in parallel ─────────
+    # Resolve scope here, before moving any work off the RQ job thread.
+    from video_cpu import one_thread, tune_upload
+    optimize_visual = tune_upload("VISUAL")
+    canonical = {"canonical_clip": True} if optimize_visual else {}
+
     def _detect_one(clip_path_offset):
         clip_path, offset_pct = clip_path_offset
         try:
-            _raw = detect_ai(clip_path)
+            _raw = (detect_ai(clip_path, optimize_visual=True) if optimize_visual
+                    else detect_ai(clip_path))
             if isinstance(_raw, tuple):
                 score, context = _raw
             else:
@@ -1002,7 +1007,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
             try:
                 analyze_npr, get_npr_contribution = _get_npr_analyzer()
                 if analyze_npr:
-                    npr_score, npr_signals = analyze_npr(clip_path)
+                    npr_score, npr_signals = analyze_npr(clip_path, **canonical)
 
                     # Detect social media compression via noise level + source
                     # TikTok re-encoding creates trc artifacts (0.70+) on real videos
@@ -1073,31 +1078,39 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
             log.warning("Signal detection failed for clip @%.0f%%: %s", offset_pct * 100, e)
             return None, {}, offset_pct
 
-    # ── Start frame extraction in background BEFORE signal detection ──
-    # This is the parallelization: frame extraction (~1-2s) overlaps with
-    # signal detection (~8-12s), saving time without changing any logic.
-    # The frames are retrieved later in the GPT section via _frame_future.result()
+    # Preserve the number and order of GPT frames in both scheduling modes.
     _frames_per_clip_pre = 6 if len(clips) <= 2 else 4
     def _extract_all_frames():
         """Extract frames from all clips for GPT. Runs in background thread."""
         _frames = []
         for _cp, _ in clips:
             try:
-                _f = extract_key_frames(_cp, n_frames=_frames_per_clip_pre)
+                _f = extract_key_frames(_cp, n_frames=_frames_per_clip_pre, **canonical)
                 _frames.extend(_f)
             except Exception as _e:
                 log.debug("Background frame extraction failed for clip: %s", _e)
         return _frames
 
-    _frame_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    _frame_future = _frame_executor.submit(_extract_all_frames)
-
-    # ── Run signal detection on all clips in parallel ─────────
     clip_results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-        futures = [ex.submit(_detect_one, c) for c in clips]
-        for f in concurrent.futures.as_completed(futures):
-            clip_results.append(f.result())
+    if optimize_visual:
+        import cv2
+        from time import monotonic
+        started = monotonic()
+        # A single-vCPU upload job gets one clip at a time. Change OpenCV
+        # settings only while no pool is active, and restore before inference.
+        with one_thread(cv2.getNumThreads, cv2.setNumThreads):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _frame_executor:
+                _frame_future = _frame_executor.submit(_extract_all_frames)
+                clip_results.extend(_frame_executor.map(_detect_one, clips))
+        log.info("Video local analysis clips=%d duration_ms=%d serial=True",
+                 n_clips, 1000 * (monotonic() - started))
+    else:
+        _frame_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        _frame_future = _frame_executor.submit(_extract_all_frames)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            futures = [ex.submit(_detect_one, c) for c in clips]
+            for f in concurrent.futures.as_completed(futures):
+                clip_results.append(f.result())
 
     # Sort by offset for consistency
     clip_results.sort(key=lambda x: x[2])
@@ -1140,7 +1153,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         try:
             analyze_dinov2, get_dino_contribution = _get_dino_analyzer()
             if analyze_dinov2 and 35 <= _score <= 72:
-                dino_score, dino_signals = analyze_dinov2(_clip_path)
+                dino_score, dino_signals = analyze_dinov2(_clip_path, **canonical)
                 dino_contribution = get_dino_contribution(dino_score, _score)
                 _ctx["dino_score"] = dino_score
                 _ctx["dino_signals"] = dino_signals
@@ -1394,14 +1407,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
 
     # ── GPT vision — single call with frames from all clips ───
     #
-    # PARALLELIZATION: Frame extraction runs in a background thread that was
-    # started BEFORE signal detection completed (see _frame_future below).
-    # This overlaps the ~1-2s frame extraction with the tail end of signal
-    # detection, saving time without changing any logic.
-    #
-    # The GPT API call itself still waits for signal_context to be fully
-    # populated (hybrid_flag, signal_scores, etc.) before being sent.
-    # Zero change to detection accuracy or blend logic.
+    # The GPT request still waits for the completed signal context.
     all_frames = []
     try:
         # Retrieve pre-extracted frames from the background thread

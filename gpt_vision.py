@@ -177,7 +177,7 @@ def _scores_to_ai_probability(scores: dict, content_type: str) -> int:
 # ─────────────────────────────────────────────────────────────
 #  Frame extraction
 # ─────────────────────────────────────────────────────────────
-def extract_key_frames(video_path: str, n_frames: int = MAX_FRAMES) -> list:
+def extract_key_frames(video_path: str, n_frames: int = MAX_FRAMES, *, canonical_clip=False) -> list:
     """
     Extract n evenly-spaced frames from the video.
     Returns list of base64-encoded JPEG strings.
@@ -225,12 +225,22 @@ def extract_key_frames(video_path: str, n_frames: int = MAX_FRAMES) -> list:
     end     = min(total_frames - 1, int(total_frames * 0.95))
     indices = [int(start + (end - start) * i / (n_frames - 1)) for i in range(n_frames)]
 
+    sampled = None
+    if canonical_clip:
+        from video_cpu import read_clip_frames
+        sampled = read_clip_frames(cap, indices)
+        if sampled is None:
+            cap.release()
+            cap = cv2.VideoCapture(video_path)
     frames_b64 = []
-    for idx in indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ret, frame = cap.read()
-        if not ret:
-            continue
+    for pos, idx in enumerate(indices):
+        if sampled is not None:
+            frame = sampled[pos]
+        else:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ret, frame = cap.read()
+            if not ret:
+                continue
 
         h, w = frame.shape[:2]
         if max(h, w) > MAX_DIMENSION:

@@ -1078,11 +1078,114 @@ def stamp_photo(input_path: str, output_path: str, cert_id: str) -> None:
     log.info("stamp_photo: success output=%s size=%d", output_path, sz)
 
 
+def _shared_clip_plan(video_path, info, second_start):
+    """Only share a decode when both accurate seeks start at the same keyframe."""
+    import json
+    from fractions import Fraction
+
+    stream, fmt = info["streams"][0], info["format"]
+    if (not 0 < os.path.getsize(video_path) <= 128 * 1024 * 1024 or
+            stream["codec_tag_string"] != "avc1" or stream["codec_name"] != "h264" or
+            stream["pix_fmt"] != "yuv420p" or stream["field_order"] != "progressive" or
+            stream.get("side_data_list") or stream["start_pts"] != 0 or
+            stream.get("tags", {}).get("language", "und") != "und" or
+            "mp4" not in fmt["format_name"].split(",") or float(fmt["start_time"]) != 0 or
+            not 640 <= stream["width"] <= 4096 or
+            not 360 <= stream["height"] <= min(4096, 2 * stream["width"])):
+        return None
+
+    rate = Fraction(stream["avg_frame_rate"])
+    tb = Fraction(stream["time_base"])
+    count = int(stream["nb_frames"])
+    if (rate not in (24, 25, 30, Fraction(30000, 1001), Fraction(24000, 1001)) or
+            rate != Fraction(stream["r_frame_rate"]) or tb.numerator != 1 or
+            not 1 <= tb.denominator <= 1_000_000 or not 1 <= count <= 560):
+        return None
+    step = 1 / (rate * tb)
+    seek = Fraction(second_start) / tb
+    if (step.denominator != 1 or seek.denominator == 2 or
+            count * step != stream["duration_ts"] or
+            count * step < seek + 8 / tb + 2 * step):
+        return None
+    # Match the demuxer's rounded seek in stream ticks. Keep fractional
+    # sample phase for fps=30 instead of resetting to the first frame.
+    shift = round(seek)
+    if any(((i * step - shift) * tb * 30).denominator == 2 for i in range(count)):
+        return None
+
+    # Container averages alone cannot establish constant frame timing.
+    # Read at most one packet beyond the bounded count, without decoding.
+    probe = subprocess.run([
+        FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+        "-read_intervals", "%+#561", "-show_entries", "packet=pts,dts,duration,flags",
+        "-of", "json", video_path,
+    ], capture_output=True, text=True, timeout=5, check=True)
+    packets = json.loads(probe.stdout)["packets"]
+    if (probe.stderr or len(packets) != count or packets[0]["pts"] != 0 or
+            packets[0]["dts"] > 0 or packets[0]["dts"] < -16 * step or
+            "K" not in packets[0]["flags"] or
+            sorted(p["pts"] for p in packets) != list(range(0, count * int(step), int(step)))):
+        return None
+    for i, packet in enumerate(packets):
+        if (packet["duration"] != step or packet["dts"] != packets[0]["dts"] + i * step or
+                packet["flags"].strip("K_") or
+                (i and "K" in packet["flags"] and min(packet["pts"], packet["dts"]) <= shift)):
+            return None
+    # Preserve the first frame's fractional phase. A nonzero seek may
+    # therefore produce 239 frames instead of 240 on the second output.
+    first_pts = (-shift) % step
+    return shift, 240 - round(first_pts * tb * 30)
+
+
+def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
+    """Decode and Lanczos-scale overlapping windows once, or retry both independently."""
+    paths = []
+    success = False
+    try:
+        plan = _shared_clip_plan(video_path, info, second_start)
+        if plan is None:
+            return None
+        shift, second_frames = plan
+        paths = [os.path.join(TMP_DIR, f"{uuid.uuid4()}.mp4") for _ in offsets]
+        graph = ("[0:v:0]scale=320:-2:flags=lanczos,split=2[a][b];"
+                 "[a]fps=30,trim=end=8[first];"
+                 f"[b]trim=start_pts={shift},setpts=PTS-{shift},fps=30,trim=end=8[second]")
+        cmd = [
+            FFMPEG_BIN, "-nostdin", "-y", "-v", "error", "-xerror", "-threads:v:0", "1",
+            "-filter_complex_threads", "1", "-ss", "0.000", "-i", video_path,
+            "-filter_complex", graph,
+            "-map", "[first]", "-t", "8.0", *encoder, paths[0],
+            "-map", "[second]", "-t", "8.0", *encoder, paths[1],
+        ]
+        result = subprocess.run(cmd, capture_output=True, timeout=60, check=True)
+        if result.stderr:
+            return None
+        for path, expected in zip(paths, (240, second_frames)):
+            check = subprocess.run([
+                FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_frames", "-of", "csv=p=0", path,
+            ], capture_output=True, text=True, timeout=5, check=True)
+            if check.stderr or check.stdout.strip() != str(expected):
+                return None
+        success = True
+        return list(zip(paths, offsets))
+    except (OSError, subprocess.SubprocessError, LookupError, ValueError, TypeError, ArithmeticError):
+        log.info("Shared clip path unavailable; extracting both windows independently")
+        return None
+    finally:
+        if not success:
+            for path in paths:
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pass
+
+
 def extract_clips_for_detection(video_path: str) -> list:
     """
     Extract 1-3 clips from different positions in the video for multi-clip detection.
     Returns list of (clip_path, offset_pct) tuples.
-    Clips are extracted in parallel for speed.
+    Eligible overlapping uploads share one decode, otherwise clips run in parallel.
 
     Strategy:
       < 12s  → 1 clip at 20%
@@ -1105,7 +1208,10 @@ def extract_clips_for_detection(video_path: str) -> list:
         try:
             probe = subprocess.run([
                 FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_type,codec_name,avg_frame_rate,field_order:format=duration",
+                "-show_entries", "stream=codec_type,codec_name,avg_frame_rate,field_order,"
+                "r_frame_rate,codec_tag_string,pix_fmt,width,height,start_pts,nb_frames,"
+                "time_base,duration_ts:stream_side_data=rotation:stream_tags=language:"
+                "format=duration,start_time,format_name",
                 "-of", "json", video_path
             ], capture_output=True, text=True, timeout=10, check=True)
             info = json.loads(probe.stdout)
@@ -1142,16 +1248,34 @@ def extract_clips_for_detection(video_path: str) -> list:
         # Avoids clustering in middle, catches variety across full video
         offsets = [0.10, 0.45, 0.80]
 
+    # Keep the exact same encoder, compression and temporal windows on both
+    # paths. Audio analysis continues to read the untouched original file.
+    def _start(offset):
+        center = duration * offset if duration > 0 else 4.0
+        start = max(0.0, center - 4.0)
+        return min(start, duration - 8.0) if duration > 8.0 else start
+
+    encoder = [
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+        "-pix_fmt", "yuv420p", "-an", "-avoid_negative_ts", "make_zero",
+    ]
+    if (tune_clip and not early_fps and len(offsets) == 2 and
+            os.getenv("VERIFYD_VIDEO_SHARED_CLIPS", "1") == "1"):
+        second_start = f"{_start(offsets[1]):.3f}"
+        if _start(offsets[0]) == 0 and 0 < float(second_start) < 8.0:
+            shared = _shared_upload_clips(video_path, info, second_start, offsets, encoder)
+            if shared:
+                log.info("Clip extraction duration_ms=%d count=2 early_fps=False shared=True",
+                         1000 * (time.monotonic() - started))
+                return shared
+
     def _extract_one(offset_pct):
         # VERIFYD_SOCIAL_LINK_SAMPLING_PARITY_V1
         # Treat configured offsets as clip centers. Re-encode instead of stream-copying:
         # keyframe-aligned copies can begin early, retain source timestamps, and produce
         # variable 9-12 second samples from social-platform renditions.
         clip_duration = 8.0
-        center_sec = (duration * offset_pct) if duration > 0 else clip_duration / 2.0
-        start_sec = max(0.0, center_sec - clip_duration / 2.0)
-        if duration > clip_duration:
-            start_sec = min(start_sec, duration - clip_duration)
+        start_sec = _start(offset_pct)
         out_path = os.path.join(TMP_DIR, f"{uuid.uuid4()}.mp4")
         cmd = [
             FFMPEG_BIN, "-y",
@@ -1161,12 +1285,7 @@ def extract_clips_for_detection(video_path: str) -> list:
             "-map", "0:v:0",
             "-vf", ("fps=30,scale=320:-2:flags=lanczos" if early_fps else
                     "scale=320:-2:flags=lanczos,fps=30"),
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-crf", "24",
-            "-pix_fmt", "yuv420p",
-            "-an",              # audio detection runs once on the untouched full file
-            "-avoid_negative_ts", "make_zero",
+            *encoder,
             out_path,
         ]
         r = _encode_upload(cmd, "clip", tuned=tune_clip)
