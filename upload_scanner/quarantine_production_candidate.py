@@ -48,7 +48,10 @@ def _key(name):
 def _video_producer_store(pid, account, access, secret):
     # Cache only restricted producer connections in this process. No jobs,
     # signing keys, payloads or verdicts are shared across inspections.
-    return R2ProductionStore(account, access, secret)
+    from video_put import configure_video_put
+    store = R2ProductionStore(account, access, secret)
+    configure_video_put(store.client, account, store.bucket, quarantine=True)
+    return store
 
 
 def _mailbox(role, *, reuse_store=False):

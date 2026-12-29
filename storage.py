@@ -78,7 +78,10 @@ def docs_storage_target(job_id):
 def _video_client(pid, endpoint, bucket, access_key, secret_key):
     # The ordinary R2 settings above are fixed at import. Never share an
     # inherited connection pool with a forked RQ worker.
-    return _get_client()
+    from video_put import configure_video_put
+    client = _get_client()
+    configure_video_put(client, ACCOUNT_ID, bucket)
+    return client
 
 
 def _fast_video(job_id, enabled):
