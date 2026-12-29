@@ -151,9 +151,11 @@ class Tests(unittest.TestCase):
     def test_approval_then_fulfillment(self):
         self.enroll();self.consent();self.earn()
         rid=self.check('POST','/requests','child',202,json=cart(('pencils',1)))['request']['request_id']
-        self.check('POST',f'/guardian/child/requests/{rid}/approve','guardian',200)
+        self.check('POST',f'/guardian/child/requests/{rid}/approve','guardian',422)
+        self.check('POST',f'/guardian/child/requests/{rid}/approve','guardian',200,json={'shipping':TEST_SHIPPING})
         self.check('POST',f'/operator/requests/{rid}/review','op',200,json={'status':'approved'})
         self.check('POST',f'/operator/requests/{rid}/review','op',200,json={'status':'fulfilled'})
+        self.check('GET',f'/operator/requests/{rid}/shipping','op',404)
         self.assertEqual(points('child')['points_spent'],200)
         self.assertEqual(points('child')['points_available'],100)
 if __name__=='__main__':unittest.main(verbosity=2)
