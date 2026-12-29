@@ -6,11 +6,11 @@ import "./RewardsShop.css";
 const fmt = n => new Intl.NumberFormat().format(n);
 const labels = {requested:"Pending review",approved:"Approved",fulfilled:"Fulfilled",cancelled:"Cancelled — points returned",declined:"Declined — points returned"};
 
-export function RewardsShop({identityKey, token, apiBase = "https://verifyd-backend.onrender.com", profileOnly = false}) {
+export function RewardsShop({identityKey, token, apiBase = "https://verifyd-backend.onrender.com", profileOnly = false, onOptOut}) {
   // Remount on account changes. Forget every cart, receipt and request key.
-  return <ShopSession key={identityKey || "signed-out"} {...{identityKey,token,apiBase,profileOnly}} />;
+  return <ShopSession key={identityKey || "signed-out"} {...{identityKey,token,apiBase,profileOnly,onOptOut}} />;
 }
-function ShopSession({identityKey,token,apiBase,profileOnly}) {
+function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
   const [catalog,setCatalog] = useState(null);
   const [account,setAccount] = useState(null);
   const [cart,setCart] = useState({});
@@ -18,6 +18,7 @@ function ShopSession({identityKey,token,apiBase,profileOnly}) {
   const [loading,setLoading] = useState(false);
   const [sending,setSending] = useState(false);
   const [uncertain,setUncertain] = useState(false);
+  const [confirmOptOut,setConfirmOptOut]=useState(false);
   const [error,setError] = useState("");
   const pending=useRef(null);
   const busy=useRef(false);
@@ -107,6 +108,12 @@ function ShopSession({identityKey,token,apiBase,profileOnly}) {
     catch(e){if(live.current&&generation.current===g){setNotice("Could not confirm cancellation. Refresh request history before retrying.");await refresh();}}
     finally{busy.current=false;if(live.current)setSending(false);}
   }
+  async function optOut(){
+    if(busy.current||pending.current)return;busy.current=true;setSending(true);
+    try{await api("/k12/opt-out",{method:"POST"});if(live.current){setAccount(null);setCatalog(null);setCart({});setNotice("Participation stopped. Unfulfilled requests were released.");onOptOut?.();}}
+    catch{if(live.current){setNotice("Could not confirm withdrawal. Refresh before retrying.");await refresh();}}
+    finally{busy.current=false;if(live.current)setSending(false);}
+  }
   if(!identityKey||!token)return null;
   return <section className="vfr-shop" aria-label={profileOnly?"Your reward points":"VeriFYD Rewards Shop"}>
     {!profileOnly&&<><h2>Rewards Shop</h2><p>Trade earned activity points for school supplies, creative activities and games. Your lifetime activity rank stays the same.</p></>}
@@ -140,13 +147,14 @@ function ShopSession({identityKey,token,apiBase,profileOnly}) {
       {products.filter(p=>cart[p.sku]).map(p=><div className="vfr-line" key={p.sku}><span>{p.name} × {cart[p.sku]}</span>
         <button aria-label={"Remove one "+p.name} disabled={sending||uncertain} onClick={()=>change(p.sku,-1)}>−</button></div>)}
       <p><strong>{fmt(total)} points</strong>{account&&" · "+fmt(Math.max(0,account.balance.points_available-total))+" left if requested"}</p>
-      <p>Requests reserve points immediately. Fulfillment is subject to stock and manual approval. No payment or shipping details are collected here.</p>
+      <p>Requests reserve points immediately. Fulfillment is subject to stock and manual approval. No payment or shipping details are collected here.{catalog.guardian_review_required&&" A verified guardian must also approve each request."}</p>
       <button disabled={sending||(!uncertain&&(!count||!enough||loading))} onClick={submit}>{uncertain?"Retry same request":sending?"Submitting…":"Submit purchase request"}</button>
       <p role="status" aria-live="polite">{notice}</p></aside></>}
     {!profileOnly&&account&&<><h3>My requests</h3>{!account.requests.length&&<p>No requests yet.</p>}
-      {account.requests.map(r=><article className="vfr-request" key={r.request_id}><strong>{labels[r.status]||r.status}</strong>
+      {account.requests.map(r=><article className="vfr-request" key={r.request_id}><strong>{r.guardian_approval_required&&r.status==="requested"?"Awaiting guardian approval":labels[r.status]||r.status}</strong>
       <p>{r.items.map(x=>x.quantity+" × "+x.name).join(" · ")} · {fmt(r.points)} points</p>
       {r.status==="requested"&&<button disabled={sending||uncertain} onClick={()=>cancel(r.request_id)}>Cancel request</button>}</article>)}
-      <button disabled={loading||sending} onClick={refresh}>Refresh balance and requests</button></>}
+      <button disabled={loading||sending} onClick={refresh}>Refresh balance and requests</button>
+      {account.guardian_review_required&&<div><p>This program is optional and does not affect your schooling, care or rank.</p>{confirmOptOut?<><p>Stop participation and release all unfulfilled requests?</p><button disabled={sending||uncertain} onClick={optOut}>Confirm withdrawal</button> <button onClick={()=>setConfirmOptOut(false)}>Keep participating</button></>:<button disabled={sending||uncertain} onClick={()=>setConfirmOptOut(true)}>Stop participating</button>}</div>}</>}
   </section>;
 }

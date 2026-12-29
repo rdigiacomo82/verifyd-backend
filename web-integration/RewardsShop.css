@@ -14,3 +14,5 @@
 .vfr-cart,.vfr-request{margin:1rem 0}.vfr-line{display:flex;justify-content:space-between;align-items:center;gap:.4rem;margin:.5rem 0}
 
 .vfr-champion{border:2px solid #a88b3d;border-radius:12px;padding:1rem;margin:1rem 0}.vfr-progress-list{display:grid;gap:.65rem}.vfr-progress-list label{display:block;font-weight:600}.vfr-progress-list progress{width:100%;height:14px;accent-color:#a88b3d}.vfr-products article.vfr-premium{border:2px solid #a88b3d}
+
+.vfr-shop{box-sizing:border-box;overflow-wrap:anywhere}.vfr-shop *{box-sizing:border-box}.vfr-shop button+button{margin-inline-start:.35rem}.vfr-shop select{max-width:100%;min-height:44px}.vfr-shop img{max-width:100%}

@@ -23,6 +23,11 @@ PUBLIC = "VERIFYD_REWARDS_SHOP_PUBLIC_ENABLED"
 CHAMPION_FLAG = "VERIFYD_REWARDS_CHAMPION_ENABLED"
 CHAMPION_START = "VERIFYD_REWARDS_CHAMPION_START_DATE"
 THERAPY_CHAMPION_PILOT_FLAG = "VERIFYD_REWARDS_CHAMPION_THERAPY_PILOT_ENABLED"
+# No public rollout: named fictional cohorts only, with separate guardian controls.
+K12_FLAG = "VERIFYD_REWARDS_K12_TEST_ENABLED"
+K12_POLICY = "rewards-k12-v1-test"
+K12_IDS = "VERIFYD_REWARDS_K12_TEST_IDS"
+GUARDIAN_IDS = "VERIFYD_REWARDS_K12_TEST_GUARDIAN_IDS"
 CHAMPION_POINTS = 5000
 CHAMPION_WEEKS = 28
 CHAMPION_STRETCH_WEEKS = 12
@@ -150,14 +155,27 @@ def _ids(name):
 
 
 def _eligible(user):
-    return _flag(PUBLIC) or user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS")
+    return (user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS") and user not in _ids(K12_IDS)
+            and user not in _ids(GUARDIAN_IDS)) or _minor_pilot(user)
+
+
+def _minor_pilot(user):
+    return (_flag(K12_FLAG) and not _flag(PUBLIC) and user in _ids(K12_IDS)
+            and user not in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS")
+            and user not in _ids(GUARDIAN_IDS) and user not in _ids("VERIFYD_REWARDS_SHOP_ADMIN_IDS"))
+
+
+def _guardian_pilot(user):
+    return (_flag(K12_FLAG) and not _flag(PUBLIC) and user in _ids(GUARDIAN_IDS)
+            and user not in _ids(K12_IDS) and user not in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS")
+            and user not in _ids("VERIFYD_REWARDS_SHOP_ADMIN_IDS"))
 
 
 def fail(code, reason):
     raise HTTPException(code, detail={"error": reason})
 
 
-def _owner(authorization, admin=False):
+def _owner(authorization, admin=False, guardian=False, access_probe=False):
     from trust_voice_ranks import enabled as ranking_enabled
     from trust_voice_signaling import _verify_token, _identity_by_id
     if not enabled() or not ranking_enabled():
@@ -177,7 +195,10 @@ def _owner(authorization, admin=False):
     if admin:
         if user not in _ids("VERIFYD_REWARDS_SHOP_ADMIN_IDS"):
             fail(403, "shop_operator_required")
-    elif not _eligible(user):
+    elif guardian:
+        if not _guardian_pilot(user):
+            fail(403, "shop_guardian_required")
+    elif not access_probe and not _eligible(user):
         fail(403, "rewards_shop_pilot_only")
     schema()
     return user
@@ -240,6 +261,16 @@ def schema():
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
             cur.execute("""ALTER TABLE verifyd_shop_inventory_events
                 ADD COLUMN IF NOT EXISTS premium_budget_reviewed BOOLEAN NOT NULL DEFAULT FALSE""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_k12_enrollment(
+                identity_id TEXT PRIMARY KEY REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                guardian_id TEXT REFERENCES verifyd_identities(id) ON DELETE SET NULL,
+                grade SMALLINT NOT NULL CHECK(grade BETWEEN 0 AND 12),
+                review_ref UUID NOT NULL UNIQUE, reviewed_by TEXT NOT NULL,
+                reviewed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                consent_version TEXT, consented_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ,
+                CHECK(guardian_id IS NULL OR guardian_id <> identity_id))""")
+            cur.execute("""ALTER TABLE verifyd_shop_requests ADD COLUMN IF NOT EXISTS k12_guardian_required BOOLEAN NOT NULL DEFAULT FALSE,
+                ADD COLUMN IF NOT EXISTS guardian_approved_at TIMESTAMPTZ""")
             # Account deletion must not be blocked or strand reserved inventory.
             cur.execute("""CREATE OR REPLACE FUNCTION verifyd_shop_release_on_delete()
                 RETURNS trigger LANGUAGE plpgsql AS $$
@@ -300,7 +331,7 @@ def therapy_champion_pilot_eligible(user):
     # identity, even if the ordinary shop is widened. Public/minor eligibility
     # requires a separate, reviewed consent and privacy implementation.
     return (_flag(THERAPY_CHAMPION_PILOT_FLAG) and not _flag(PUBLIC)
-            and user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS"))
+            and user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS") and user not in _ids(K12_IDS))
 
 
 def sync_champion(cur,user):
@@ -312,6 +343,9 @@ def sync_champion(cur,user):
     start=champion_start(cur)
     if start is None:
         return False
+    enrollment=_enrollment(cur,user)
+    # Do not qualify weeks before affirmative consent. Start at the next full local week.
+    earliest=enrollment["consented_at"] if enrollment else None
     cur.execute("""SELECT date_trunc('week',created_at AT TIME ZONE 'America/New_York')::date AS week_start,
         COUNT(*) FILTER(WHERE kind='challenge' AND
             ((challenge_id LIKE 'classroom:%%' AND evidence_ref LIKE 'classroom-review:%%')
@@ -329,8 +363,9 @@ def sync_champion(cur,user):
               AND (challenge_id LIKE '%%:explorer' OR challenge_id LIKE '%%:expert')))) AS advanced_games
         FROM verifyd_circle_rank_awards
         WHERE identity_id=%s AND created_at >= (%s::date::timestamp AT TIME ZONE 'America/New_York')
+          AND (%s::timestamptz IS NULL OR created_at >= ((date_trunc('week',%s::timestamptz AT TIME ZONE 'America/New_York') + interval '1 week') AT TIME ZONE 'America/New_York'))
           AND created_at < (date_trunc('week',NOW() AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York')
-        GROUP BY 1 ORDER BY 1""", (therapy_champion_pilot_eligible(user),user,start))
+        GROUP BY 1 ORDER BY 1""", (therapy_champion_pilot_eligible(user),user,start,earliest,earliest))
     for row in cur.fetchall():
         qualified,stretch=week_qualification(row["assignments"],row["games"],row["advanced_games"])
         if qualified:
@@ -344,15 +379,21 @@ def balance(cur, user):
     # Lock in the same order for reads that reconcile earned credits and writes
     # that reserve or return points. This avoids cross-request lock inversion.
     _lock_user(cur,user)
+    enrollment=_access(cur,user)
     sync_champion(cur,user)
     # Bonus points are redeemable shop credits, never public rank or Nova points.
     # Keep credits earned even if the premium program is subsequently paused.
     cur.execute("""SELECT
-        (SELECT COALESCE(SUM(points),0) FROM verifyd_circle_rank_awards WHERE identity_id=%s) AS rank_points,
+        (SELECT COALESCE(SUM(points),0) FROM verifyd_circle_rank_awards WHERE identity_id=%s
+          AND (%s::timestamptz IS NULL OR (created_at >= %s::timestamptz AND (
+            (kind='challenge' AND ((challenge_id LIKE 'classroom:%%' AND evidence_ref LIKE 'classroom-review:%%')
+              OR (challenge_id LIKE 'homework:%%' AND evidence_ref LIKE 'verified-homework:%%')))
+            OR (kind='game' AND ((challenge_id LIKE 'arcade-%%' AND evidence_ref LIKE 'arcade-session:%%')
+              OR (challenge_id LIKE 'mission:%%' AND evidence_ref LIKE 'ranked-mission-session:%%'))))))) AS rank_points,
         (SELECT COALESCE(SUM(points),0) FROM verifyd_shop_champion_weeks WHERE identity_id=%s) AS shop_bonus_points,
         COALESCE(SUM(points) FILTER (WHERE status IN ('requested','approved')),0) AS points_reserved,
         COALESCE(SUM(points) FILTER (WHERE status='fulfilled'),0) AS points_spent
-        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,user,user))
+        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,enrollment["consented_at"] if enrollment else None,enrollment["consented_at"] if enrollment else None,user,user))
     data = {k:int(v) for k,v in cur.fetchone().items()}
     return {**summarize(data["rank_points"]+data["shop_bonus_points"], data["points_reserved"], data["points_spent"]),
             "rank_points":data["rank_points"],"shop_bonus_points":data["shop_bonus_points"]}
@@ -398,6 +439,37 @@ def _lock_user(cur, user):
     row = cur.fetchone()
     if not row or row["status"] != "active" or row["email_verified"] is not True:
         fail(401,"session_required")
+
+
+def _enrollment(cur,user):
+    cur.execute("SELECT * FROM verifyd_shop_k12_enrollment WHERE identity_id=%s",(user,))
+    return cur.fetchone()
+
+
+def _access(cur,user):
+    # Caller holds the account row lock; all consent and request mutations use it too.
+    enrollment=_enrollment(cur,user)
+    if enrollment or user in _ids(K12_IDS):
+        if not _minor_pilot(user) or not enrollment or not enrollment["guardian_id"] or enrollment["revoked_at"] or not enrollment["consented_at"] or enrollment["consent_version"] != K12_POLICY:
+            fail(403,"guardian_consent_required")
+        if not _guardian_pilot(enrollment["guardian_id"]):
+            fail(403,"guardian_consent_required")
+        cur.execute("SELECT status,email_verified FROM verifyd_identities WHERE id=%s",(enrollment["guardian_id"],))
+        guardian=cur.fetchone()
+        if not guardian or guardian["status"] != "active" or guardian["email_verified"] is not True:
+            fail(403,"guardian_consent_required")
+        return enrollment
+    if not _eligible(user):
+        fail(403,"rewards_shop_pilot_only")
+    return None
+
+
+def _grade_ok(sku,enrollment):
+    if not enrollment:return True
+    match=re.search(r"Grades (K|[0-9]+)–([0-9]+)",CATALOG[sku]["grades"])
+    if not match:return False
+    minimum=0 if match.group(1)=="K" else int(match.group(1))
+    return minimum<=enrollment["grade"]<=int(match.group(2))
 
 
 def private_balance(authorization):
@@ -446,7 +518,19 @@ def _event(cur, rid, actor, state):
 
 
 def _receipt(row):
-    return {k:row[k] for k in ("request_id","items","points","status","created_at","updated_at")}
+    return {**{k:row[k] for k in ("request_id","items","points","status","created_at","updated_at")},
+            "guardian_approval_required":bool(row.get("k12_guardian_required") and not row.get("guardian_approved_at"))}
+
+
+@router.get("/access")
+def access(response: Response, authorization: str | None = Header(None)):
+    user=_owner(authorization,access_probe=True)
+    response.headers["Cache-Control"]="no-store"
+    if _guardian_pilot(user):return {"identity_id":user,"role":"guardian"}
+    if not _eligible(user):fail(403,"rewards_shop_pilot_only")
+    with get_db() as conn:
+        cur=conn.cursor();_lock_user(cur,user);_access(cur,user)
+        return {"identity_id":user,"role":"participant"}
 
 
 @router.get("/catalog")
@@ -459,8 +543,10 @@ def catalog(response: Response, authorization: str | None = Header(None)):
         rows = {r["sku"]:r for r in cur.fetchall()}
         wallet=balance(cur,user)
         champion=champion_progress(cur,user,wallet["points_available"])
+        enrollment=_enrollment(cur,user)
         products = []
         for sku, d in CATALOG.items():
+            if not _grade_ok(sku,enrollment):continue
             row = rows.get(sku,{})
             img = row.get("approved_image")
             products.append(dict(sku=sku,name=d["name"],category=d["category"],grades=d["grades"],description=d["description"],
@@ -469,7 +555,7 @@ def catalog(response: Response, authorization: str | None = Header(None)):
                                            img and row.get("landed_cents") and
                                            (sku not in PREMIUM_SKUS or champion["ready"]))))
         return dict(products=products, balance=wallet, champion=champion, cart_max=CART_MAX,
-                    request_only=True, fulfillment="manual_review")
+                    request_only=True, fulfillment="manual_review", guardian_review_required=bool(enrollment))
 
 
 @router.get("/me")
@@ -479,12 +565,12 @@ def me(response: Response, authorization: str | None = Header(None),
     response.headers["Cache-Control"] = "no-store"
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT request_id,items,points,status,created_at,updated_at FROM verifyd_shop_requests
+        cur.execute("""SELECT request_id,items,points,status,created_at,updated_at,k12_guardian_required,guardian_approved_at FROM verifyd_shop_requests
                        WHERE identity_id=%s ORDER BY created_at DESC,request_id LIMIT %s OFFSET %s""",
                     (user,limit,offset))
-        requests = [dict(r) for r in cur.fetchall()]
+        requests = [_receipt(r) for r in cur.fetchall()]
         wallet=balance(cur,user)
-        return dict(balance=wallet,champion=champion_progress(cur,user,wallet["points_available"]),requests=requests)
+        return dict(balance=wallet,champion=champion_progress(cur,user,wallet["points_available"]),requests=requests, guardian_review_required=bool(_enrollment(cur,user)))
 
 
 @router.post("/requests",status_code=202)
@@ -498,6 +584,8 @@ def submit(payload: Cart, response: Response, authorization: str | None = Header
         # Serialize every movement of this user's points; concurrent earn operations
         # only increase them. Sorted inventory locks avoid multi-SKU deadlocks.
         _lock_user(cur,user)
+        enrollment=_access(cur,user)
+        if any(not _grade_ok(sku,enrollment) for sku in lines):fail(403,"grade_unavailable")
         cur.execute("SELECT * FROM verifyd_shop_requests WHERE identity_id=%s AND idempotency_key=%s",(user,key))
         existing = cur.fetchone()
         if existing:
@@ -526,9 +614,9 @@ def submit(payload: Cart, response: Response, authorization: str | None = Header
             snapshots.append(dict(sku=sku,name=CATALOG[sku]["name"],quantity=qty,unit_points=CATALOG[sku]["points"]))
         rid=str(uuid.uuid4())
         cur.execute("""INSERT INTO verifyd_shop_requests
-                       (request_id,identity_id,idempotency_key,fingerprint,items,points)
-                       VALUES(%s,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
-                    (rid,user,key,fp,json.dumps(snapshots),total))
+                       (request_id,identity_id,idempotency_key,fingerprint,items,points,k12_guardian_required)
+                       VALUES(%s,%s,%s,%s,%s::jsonb,%s,%s) RETURNING *""",
+                    (rid,user,key,fp,json.dumps(snapshots),total,bool(enrollment)))
         rec=cur.fetchone()
         _event(cur,rid,user,"requested")
         return dict(request=_receipt(rec),balance=balance(cur,user),replayed=False)
@@ -550,6 +638,11 @@ def transition(cur, rid, actor, target, owner_only):
         if not cur.fetchone(): fail(404,"request_not_found")
     cur.execute("SELECT * FROM verifyd_shop_requests WHERE request_id=%s FOR UPDATE",(rid,))
     row=cur.fetchone()
+    if target in {"approved","fulfilled"}:
+        _lock_user(cur,user)
+        _access(cur,user)
+        if row["k12_guardian_required"] and not row["guardian_approved_at"]:
+            fail(409,"guardian_request_approval_required")
     if row["status"] == target:
         return row
     allowed={"requested":{"cancelled"} if owner_only else {"approved","declined"},
@@ -600,6 +693,138 @@ def review(rid: uuid.UUID,payload: Review,response: Response,authorization: str 
     response.headers["Cache-Control"]="no-store"
     with get_db() as conn:
         return {"request":_receipt(transition(conn.cursor(),str(rid),actor,payload.status,False))}
+
+
+class Enrollment(Strict):
+    learner_id: str = Field(min_length=1,max_length=100)
+    guardian_id: str = Field(min_length=1,max_length=100)
+    grade: int = Field(ge=0,le=12,strict=True)
+    review_ref: uuid.UUID
+    fictional_accounts_verified: Literal[True]
+    guardian_relationship_reviewed: Literal[True]
+    privacy_notice_reviewed: Literal[True]
+
+
+class GuardianConsent(Strict):
+    policy: Literal["rewards-k12-v1-test"]
+    optional_program: Literal[True]
+
+
+@router.post("/operator/k12/enroll",status_code=201)
+def enroll(payload: Enrollment,response: Response,authorization: str | None = Header(None)):
+    actor=_owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    if not _minor_pilot(payload.learner_id) or not _guardian_pilot(payload.guardian_id):
+        fail(403,"fictional_cohort_required")
+    with get_db() as conn:
+        cur=conn.cursor()
+        _lock_user(cur,payload.learner_id)
+        _lock_user(cur,payload.guardian_id)
+        # Do not convert an adult pilot with any previous shop activity.
+        cur.execute("SELECT 1 FROM verifyd_shop_requests WHERE identity_id=%s UNION ALL SELECT 1 FROM verifyd_shop_champion_weeks WHERE identity_id=%s LIMIT 1",(payload.learner_id,payload.learner_id))
+        if cur.fetchone():fail(409,"prior_shop_activity")
+        cur.execute("""INSERT INTO verifyd_shop_k12_enrollment(identity_id,guardian_id,grade,review_ref,reviewed_by)
+            VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING identity_id""",
+            (payload.learner_id,payload.guardian_id,payload.grade,str(payload.review_ref),actor))
+        if not cur.fetchone():fail(409,"enrollment_exists")
+        return {"state":"awaiting_guardian"}
+
+
+def _guardian_enrollment(cur,learner,guardian):
+    _lock_user(cur,learner)
+    row=_enrollment(cur,learner)
+    if not row or row["guardian_id"]!=guardian:fail(404,"enrollment_not_found")
+    return row
+
+
+@router.get("/guardian/enrollments")
+def guardian_enrollments(response: Response,authorization: str | None = Header(None)):
+    guardian=_owner(authorization,guardian=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT identity_id,consented_at,revoked_at FROM verifyd_shop_k12_enrollment WHERE guardian_id=%s ORDER BY reviewed_at",(guardian,))
+        return {"enrollments":[{"learner_id":r["identity_id"],"state":"revoked" if r["revoked_at"] else "consented" if r["consented_at"] else "awaiting_guardian"} for r in cur.fetchall()],"policy":K12_POLICY}
+
+
+@router.post("/guardian/{learner}/consent")
+def guardian_consent(learner: str,payload: GuardianConsent,response: Response,authorization: str | None = Header(None)):
+    guardian=_owner(authorization,guardian=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor();row=_guardian_enrollment(cur,learner,guardian)
+        if row["revoked_at"] or not _minor_pilot(learner):fail(409,"enrollment_inactive")
+        cur.execute("UPDATE verifyd_shop_k12_enrollment SET consent_version=%s,consented_at=COALESCE(consented_at,NOW()) WHERE identity_id=%s",(payload.policy,learner))
+        return {"state":"consented"}
+
+
+@router.get("/guardian/{learner}/requests")
+def guardian_requests(learner: str,response: Response,authorization: str | None = Header(None)):
+    guardian=_owner(authorization,guardian=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor();_guardian_enrollment(cur,learner,guardian)
+        cur.execute("SELECT * FROM verifyd_shop_requests WHERE identity_id=%s AND k12_guardian_required ORDER BY created_at DESC LIMIT 100",(learner,))
+        return {"requests":[_receipt(r) for r in cur.fetchall()]}
+
+
+@router.post("/guardian/{learner}/requests/{rid}/approve")
+def guardian_approve(learner: str,rid: uuid.UUID,response: Response,authorization: str | None = Header(None)):
+    guardian=_owner(authorization,guardian=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor();_guardian_enrollment(cur,learner,guardian);_access(cur,learner)
+        cur.execute("SELECT * FROM verifyd_shop_requests WHERE identity_id=%s AND request_id=%s AND k12_guardian_required FOR UPDATE",(learner,str(rid)))
+        row=cur.fetchone()
+        if not row:fail(404,"request_not_found")
+        if row["status"]!="requested":fail(409,"invalid_request_transition")
+        if not row["guardian_approved_at"]:
+            cur.execute("UPDATE verifyd_shop_requests SET guardian_approved_at=NOW(),updated_at=NOW() WHERE request_id=%s RETURNING *",(str(rid),))
+            row=cur.fetchone();_event(cur,str(rid),guardian,"guardian_approved")
+        return {"request":_receipt(row)}
+
+
+@router.post("/guardian/{learner}/requests/{rid}/decline")
+def guardian_decline(learner: str,rid: uuid.UUID,response: Response,authorization: str | None = Header(None)):
+    guardian=_owner(authorization,guardian=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor();_guardian_enrollment(cur,learner,guardian)
+        cur.execute("SELECT 1 FROM verifyd_shop_requests WHERE identity_id=%s AND request_id=%s AND k12_guardian_required",(learner,str(rid)))
+        if not cur.fetchone():fail(404,"request_not_found")
+        return {"request":_receipt(transition(cur,str(rid),guardian,"declined",False))}
+
+
+def _revoke(cur,learner,actor):
+    cur.execute("UPDATE verifyd_shop_k12_enrollment SET revoked_at=COALESCE(revoked_at,NOW()) WHERE identity_id=%s",(learner,))
+    cur.execute("SELECT request_id FROM verifyd_shop_requests WHERE identity_id=%s AND status IN ('requested','approved') ORDER BY request_id",(learner,))
+    pending=cur.fetchall()
+    # Lock all involved stock in SKU order before releasing any of it.
+    cur.execute("""SELECT sku FROM verifyd_shop_inventory WHERE sku IN
+      (SELECT item->>'sku' FROM verifyd_shop_requests r CROSS JOIN LATERAL jsonb_array_elements(r.items) item
+       WHERE r.identity_id=%s AND r.status IN ('requested','approved')) ORDER BY sku FOR UPDATE""",(learner,))
+    cur.fetchall()
+    for row in pending:transition(cur,row["request_id"],actor,"declined",False)
+    return {"state":"revoked","released_requests":len(pending)}
+
+
+@router.post("/k12/opt-out")
+def opt_out(response: Response,authorization: str | None = Header(None)):
+    user=_owner(authorization)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor();_lock_user(cur,user)
+        if not _enrollment(cur,user):fail(404,"enrollment_not_found")
+        return _revoke(cur,user,user)
+
+
+@router.post("/guardian/{learner}/revoke")
+def guardian_revoke(learner: str,response: Response,authorization: str | None = Header(None)):
+    guardian=_owner(authorization,guardian=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor();_guardian_enrollment(cur,learner,guardian)
+        return _revoke(cur,learner,guardian)
 
 
 class Inventory(Strict):

@@ -8,13 +8,14 @@ on:
       - 'trust_voice_therapy_achievements.py'
       - 'trust_voice_therapy_professionals.py'
       - 'tests/test_rewards_shop_*.py'
+      - 'web-integration/**'
       - '.github/workflows/rewards-shop-tests.yml'
 permissions:
   contents: read
 jobs:
   isolated:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 18
     services:
       postgres:
         image: postgres:16
@@ -36,5 +37,17 @@ jobs:
         env:
           PGPASSWORD: synthetic_test_only
       - run: python tests/test_rewards_shop_therapy_pg.py
+        env:
+          PGPASSWORD: synthetic_test_only
+      - run: python tests/test_rewards_shop_k12_pg.py
+        env:
+          PGPASSWORD: synthetic_test_only
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save --no-package-lock --prefix web-integration react@18.3.1 react-dom@18.3.1 esbuild@0.25.0 playwright@1.51.1
+      - run: web-integration/node_modules/.bin/playwright install --with-deps chromium webkit
+      - run: python -m pip install 'uvicorn>=0.30,<1'
+      - run: node web-integration/browser-test.mjs
         env:
           PGPASSWORD: synthetic_test_only
