@@ -22,6 +22,7 @@ FLAG = "VERIFYD_REWARDS_SHOP_ENABLED"
 PUBLIC = "VERIFYD_REWARDS_SHOP_PUBLIC_ENABLED"
 CHAMPION_FLAG = "VERIFYD_REWARDS_CHAMPION_ENABLED"
 CHAMPION_START = "VERIFYD_REWARDS_CHAMPION_START_DATE"
+THERAPY_CHAMPION_PILOT_FLAG = "VERIFYD_REWARDS_CHAMPION_THERAPY_PILOT_ENABLED"
 CHAMPION_POINTS = 5000
 CHAMPION_WEEKS = 28
 CHAMPION_STRETCH_WEEKS = 12
@@ -293,6 +294,15 @@ def week_qualification(assignments, games, advanced_games):
     return qualified, stretch
 
 
+def therapy_champion_pilot_eligible(user):
+    # Existing Therapy Practice is an adult-only, nonclinical pilot. This
+    # additional qualification path is restricted to a named shop pilot
+    # identity, even if the ordinary shop is widened. Public/minor eligibility
+    # requires a separate, reviewed consent and privacy implementation.
+    return (_flag(THERAPY_CHAMPION_PILOT_FLAG) and not _flag(PUBLIC)
+            and user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS"))
+
+
 def sync_champion(cur,user):
     """Credit only finished New York weeks of actual server-issued awards.
     Existing rank awards are unique per challenge and identity. No clinical
@@ -305,7 +315,10 @@ def sync_champion(cur,user):
     cur.execute("""SELECT date_trunc('week',created_at AT TIME ZONE 'America/New_York')::date AS week_start,
         COUNT(*) FILTER(WHERE kind='challenge' AND
             ((challenge_id LIKE 'classroom:%%' AND evidence_ref LIKE 'classroom-review:%%')
-              OR (challenge_id LIKE 'homework:%%' AND evidence_ref LIKE 'verified-homework:%%'))) AS assignments,
+              OR (challenge_id LIKE 'homework:%%' AND evidence_ref LIKE 'verified-homework:%%')
+              OR (%s AND points BETWEEN 1 AND 5
+                  AND challenge_id ~ '^therapy:practice:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+                  AND evidence_ref = 'practice-review:' || split_part(challenge_id,':',3) || ':' || identity_id))) AS assignments,
         COUNT(*) FILTER(WHERE kind='game' AND
             ((challenge_id LIKE 'arcade-%%' AND evidence_ref LIKE 'arcade-session:%%')
               OR (challenge_id LIKE 'mission:%%' AND evidence_ref LIKE 'ranked-mission-session:%%'))) AS games,
@@ -317,7 +330,7 @@ def sync_champion(cur,user):
         FROM verifyd_circle_rank_awards
         WHERE identity_id=%s AND created_at >= (%s::date::timestamp AT TIME ZONE 'America/New_York')
           AND created_at < (date_trunc('week',NOW() AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York')
-        GROUP BY 1 ORDER BY 1""", (user,start))
+        GROUP BY 1 ORDER BY 1""", (therapy_champion_pilot_eligible(user),user,start))
     for row in cur.fetchall():
         qualified,stretch=week_qualification(row["assignments"],row["games"],row["advanced_games"])
         if qualified:
@@ -375,8 +388,9 @@ def champion_progress(cur,user,available):
         FROM verifyd_shop_requests r CROSS JOIN LATERAL jsonb_array_elements(r.items) item
         WHERE r.identity_id=%s AND r.status IN ('requested','approved','fulfilled')
         AND item->>'sku' IN ('paddlezlam-pro-set','spikeball-standard-kit')""",(user,))
-    return champion_goals(int(weeks["weeks"]),int(weeks["stretch"]),int(cur.fetchone()["claims"]),
-                          available,start is not None)
+    return {**champion_goals(int(weeks["weeks"]),int(weeks["stretch"]),int(cur.fetchone()["claims"]),
+                          available,start is not None),
+            "therapy_practice_pilot":bool(start is not None and therapy_champion_pilot_eligible(user))}
 
 
 def _lock_user(cur, user):

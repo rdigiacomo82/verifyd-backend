@@ -4,6 +4,9 @@ on:
     paths:
       - 'verifyd_rewards_shop.py'
       - 'trust_voice_ranks.py'
+      - 'trust_voice_therapy_practice.py'
+      - 'trust_voice_therapy_achievements.py'
+      - 'trust_voice_therapy_professionals.py'
       - 'tests/test_rewards_shop_*.py'
       - '.github/workflows/rewards-shop-tests.yml'
 permissions:
@@ -30,5 +33,8 @@ jobs:
       - run: python -m pip install 'fastapi>=0.115,<1' 'httpx>=0.27,<1' 'psycopg2-binary>=2.9,<3'
       - run: python tests/test_rewards_shop_unit.py
       - run: python tests/test_rewards_shop_pg.py
+        env:
+          PGPASSWORD: synthetic_test_only
+      - run: python tests/test_rewards_shop_therapy_pg.py
         env:
           PGPASSWORD: synthetic_test_only

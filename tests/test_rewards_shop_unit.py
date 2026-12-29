@@ -58,6 +58,15 @@ class Tests(unittest.TestCase):
         self.assertTrue(all(max(d["cost_range_cents"]) < 1000 and d["moq"] <= 10 for sku,d in shop.CATALOG.items() if sku not in shop.PREMIUM_SKUS))
         self.assertEqual(set(shop.PREMIUM_SKUS),{"paddlezlam-pro-set","spikeball-standard-kit"})
         self.assertTrue(all(shop.CATALOG[s]["points"]==5000 for s in shop.PREMIUM_SKUS))
+    def test_therapy_qualification_is_pilot_only(self):
+        with patch.dict("os.environ",{shop.THERAPY_CHAMPION_PILOT_FLAG:"0",shop.PUBLIC:"0",
+                                     "VERIFYD_REWARDS_SHOP_PILOT_IDS":"adult-test"}):
+            self.assertFalse(shop.therapy_champion_pilot_eligible("adult-test"))
+            with patch.dict("os.environ",{shop.THERAPY_CHAMPION_PILOT_FLAG:"1"}):
+                self.assertTrue(shop.therapy_champion_pilot_eligible("adult-test"))
+                self.assertFalse(shop.therapy_champion_pilot_eligible("anyone-else"))
+                with patch.dict("os.environ",{shop.PUBLIC:"1"}):
+                    self.assertFalse(shop.therapy_champion_pilot_eligible("adult-test"))
     def test_champion_requirements(self):
         self.assertEqual(shop.week_qualification(2,1,0),(True,False))
         self.assertEqual(shop.week_qualification(2,1,1),(True,True))

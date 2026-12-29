@@ -127,7 +127,7 @@ function ShopSession({identityKey,token,apiBase,profileOnly}) {
         <progress aria-label={label} value={Math.min(value,goal)} max={goal}/></div>)}</div>
       <p><strong>{!champion.enabled?"Program not active yet":champion.ready?"Milestone reached — check stock":champion.unlocked?"Milestone reached — save your points":"Keep building your progress"}</strong></p>
       <p>For each completed qualifying week, earn {fmt(champion.weekly_bonus)} extra shop points: 2 verified assignments and 1 verified game, or 3 verified assignments. A stretch week requires 2 assignments and an Explorer/Expert game, or 4 assignments.</p>
-      <p>Weeks count after they finish. Breaks do not reset progress. Shop bonuses do not change your Nova or identity rank.</p>
+      <p>Weeks count after they finish. Breaks do not reset progress. Shop bonuses do not change your Nova or identity rank.{champion.therapy_practice_pilot&&" Eligible nonclinical Therapy practice assignments reviewed in the restricted adult test program also count."}</p>
       <small>Shop bonus points earned: {fmt(account.balance.shop_bonus_points||0)}</small>
     </section>}
     {!profileOnly&&catalog&&<><div className="vfr-products">{products.map(p=><article key={p.sku} className={p.premium?"vfr-premium":undefined}>
