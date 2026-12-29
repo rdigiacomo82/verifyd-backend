@@ -5,6 +5,9 @@ Use an isolated PostgreSQL instance on 127.0.0.1 with CALENDAR_TEST_PORT
 Run python tests/test_therapy_calendar_pg.py. All accounts and tasks are synthetic.
 """
 import contextlib
+import base64
+import httpx
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import os
@@ -84,6 +87,22 @@ stub("trust_voice_push", notify_identity_push=push)
 import trust_voice_therapy_professionals as registration
 import trust_voice_therapy_practice as practice
 import verifyd_therapy_calendar as cal
+import trust_voice_therapy_calendar_native as native
+
+DEVICES = "/trust-voice/therapy/calendar-native/devices"
+
+
+def native_auth(auth, require_pilot):
+    user = who(auth)
+    return user, {"session_id": "s-" + user["id"], "purpose": "trust_voice_session"}
+
+
+stub("trust_voice_native_calls", _auth=native_auth, configured=lambda: True,
+     _token_cipher=lambda: types.SimpleNamespace(encrypt=base64.b64encode, decrypt=base64.b64decode),
+     _provider_token=lambda: "mock-apns")
+stub("trust_voice_android_calls", configured=lambda: True,
+     _fcm_error_code=lambda response: "UNKNOWN", _access_token=lambda: "mock-fcm")
+
 
 app = FastAPI()
 app.include_router(registration.router)
@@ -109,6 +128,8 @@ class TherapyCalendarPG(unittest.TestCase):
             cur.execute("CREATE SCHEMA " + SCHEMA)
             cur.execute("""CREATE TABLE verifyd_identities(
                 id TEXT PRIMARY KEY, status TEXT, email_verified BOOLEAN)""")
+            cur.execute("""CREATE TABLE verifyd_voice_sessions(
+                session_id TEXT PRIMARY KEY, identity_id TEXT NOT NULL, revoked_at TEXT)""")
             for uid in ["therapist", "patient", "other", "second", "inactive", "educator", "reviewer"]:
                 cur.execute("INSERT INTO verifyd_identities VALUES(%s,%s,TRUE)",
                             (uid, "inactive" if uid == "inactive" else "active"))
@@ -202,6 +223,226 @@ class TherapyCalendarPG(unittest.TestCase):
             "adult_attestation": True, "no_patient_data_acknowledgment": True,
             "truthful_information_acknowledgment": True}, 202)
         self.assertEqual(result["status"], "pending")
+
+    def native_setup(self):
+        config = patch.dict(os.environ, {native.FLAG: "1", "VERIFYD_ANDROID_FIREBASE_PROJECT_ID": "test"})
+        config.start()
+        self.addCleanup(config.stop)
+        # No provider credentials, real device tokens, or requests can escape this test.
+        self.post = Mock(return_value=httpx.Response(200))
+        transport = patch.object(httpx, "HTTPTransport",
+                                 side_effect=lambda **kw: httpx.MockTransport(self.post))
+        transport.start()
+        self.addCleanup(transport.stop)
+        native.schema()
+        with db() as conn:
+            cur = conn.cursor()
+            cur.execute("TRUNCATE verifyd_therapy_calendar_bindings, verifyd_voice_sessions")
+            cur.execute("""INSERT INTO verifyd_voice_sessions(session_id,identity_id)
+                        SELECT 's-' || id,id FROM verifyd_identities""")
+
+    def device(self, channel="fcm", **updates):
+        return {"installation": str(uuid.uuid4()), "transport": channel, "app_id": native.BUNDLE,
+                "token": uuid.uuid4().hex + uuid.uuid4().hex, "opted_in": True, "generation": 1,
+                **updates}
+
+    def release(self, assignment=False):
+        if assignment:
+            _, path = self.draft()
+            job = self.schedule(path)
+        else:
+            job = self.request("POST", APPTS, body=fields())
+        self.due(job["job_id"])
+        cal.tick()
+        self.assertEqual(self.job(job["job_id"]), ("released", 1))
+        return job["job_id"]
+
+    def test_native_enrollment_scope_and_ordering(self):
+        self.native_setup()
+        dev = self.device()
+        path = DEVICES + "/" + dev["installation"] + "?generation="
+        for change in ({"opted_in": False}, {"opted_in": 1}, {"generation": 0},
+                       {"app_id": "com.verifyd.safety"}, {"identity_id": "other"},
+                       {"transport": "voip"}, {"token": "x" * 36 + "/../abc"}):
+            self.request("PUT", DEVICES, body={**dev, **change}, status=422)
+        self.request("PUT", DEVICES, user=None, body=dev, status=401)
+        self.request("PUT", DEVICES, user="inactive", body=dev, status=401)
+        with patch.dict(os.environ, {native.FLAG: ""}):
+            self.request("PUT", DEVICES, body=dev, status=404)
+        with patch("trust_voice_native_calls._auth", return_value=(
+                {"id": "patient", "status": "active"},
+                {"purpose": "safety_apple_review_v1", "session_id": "s-patient"})):
+            self.request("PUT", DEVICES, body=dev, status=401)
+        first = self.request("PUT", DEVICES, body=dev)
+        self.assertEqual(first["identity_id"], "patient")
+        self.assertEqual(uuid.UUID(first["subscription_id"]).version, 4)
+        self.assertNotIn(dev["token"], str(first))
+        self.assertEqual(self.request("PUT", DEVICES, body=dev), first)
+        dev["generation"] = 2
+        self.assertEqual(self.request("PUT", DEVICES, body=dev), first)
+        self.request("DELETE", path + "1", status=409)
+        self.request("DELETE", path + "2", "other", status=409)
+        with patch.dict(os.environ, {native.FLAG: "off"}):
+            self.assertEqual(self.request("DELETE", path + "2"), {"registered": False})
+        self.request("PUT", DEVICES, body=dev, status=409)
+        self.request("DELETE", path + "3")
+        self.request("PUT", DEVICES, body={**dev, "generation": 3}, status=409)
+        dev["generation"] = 4
+        second = self.request("PUT", DEVICES, body=dev)
+        self.assertNotEqual(first["subscription_id"], second["subscription_id"])
+        self.post.assert_not_called()
+
+    def test_native_generic_reminders_each_platform_once(self):
+        self.native_setup()
+        targets = {}
+        for channel in ("fcm", "apns-production"):
+            device = self.device(channel)
+            sub = self.request("PUT", DEVICES, body=device)
+            targets[channel] = (device["token"], sub["subscription_id"])
+        self.request("PUT", DEVICES, user="other", body=self.device())
+        self.request("PUT", DEVICES, user="therapist", body=self.device())
+        self.release()
+        self.release(assignment=True)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda _: native.tick(), range(3)))
+        native.tick()
+        self.assertEqual(self.post.call_count, 4)
+        seen = set()
+        for call in self.post.call_args_list:
+            request = call.args[0]
+            body = json.loads(request.content)
+            if request.url.host == "fcm.googleapis.com":
+                channel = "fcm"
+                message = body["message"]
+                self.assertEqual(set(message), {"token", "android", "data"})
+                self.assertEqual(message["token"], targets[channel][0])
+                self.assertNotIn("notification", message["android"])
+                self.assertEqual(message["android"]["restricted_package_name"], native.BUNDLE)
+                self.assertEqual(message["android"]["priority"], "HIGH")
+                data = message["data"]
+            else:
+                channel = "apns-production"
+                self.assertEqual(str(request.url), "https://api.push.apple.com/3/device/" + targets[channel][0])
+                self.assertEqual(request.headers["apns-topic"], native.BUNDLE)
+                self.assertEqual(request.headers["apns-push-type"], "alert")
+                self.assertEqual(request.headers["apns-collapse-id"], body["key"])
+                self.assertEqual(request.headers["apns-expiration"], body["expires_at"])
+                self.assertEqual(body.pop("aps")["alert"]["body"], native.BODIES[body["notice"]])
+                data = body
+            self.assertEqual(set(data), {"type", "notice", "key", "expires_at", "subscription_id"})
+            self.assertEqual(data["type"], "therapy_calendar_notice")
+            self.assertRegex(data["key"], r"^[a-f0-9]{64}$")
+            self.assertEqual(data["subscription_id"], targets[channel][1])
+            self.assertNotIn("Private appointment", request.content.decode())
+            self.assertNotIn("Practice sample", request.content.decode())
+            self.assertNotIn("patient", request.content.decode())
+            seen.add((channel, data["notice"]))
+        self.assertEqual(seen, {(channel, kind) for channel in targets for kind in native.BODIES})
+        rows = self.request("GET", NOTICES)["notices"]
+        self.assertEqual([row["push_state"] for row in rows], ["accepted", "accepted"])
+
+    def test_native_no_backfill_signout_rotation_or_stale_delete(self):
+        self.native_setup()
+        self.release()
+        device = self.device()
+        first = self.request("PUT", DEVICES, body=device)
+        native.tick()
+        self.post.assert_not_called()
+        self.release()
+        native._reconcile()
+        device.update(generation=2, token=uuid.uuid4().hex)
+        second = self.request("PUT", DEVICES, body=device)
+        self.assertNotEqual(first["subscription_id"], second["subscription_id"])
+        native.tick()
+        self.release()
+        native._reconcile()
+        device["generation"] = 3
+        swap = self.request("PUT", DEVICES, "other", device)
+        self.assertNotEqual(second["subscription_id"], swap["subscription_id"])
+        self.request("PUT", DEVICES, body={**device, "generation": 2}, status=409)
+        native.tick()
+        self.post.assert_not_called()
+        device["generation"] = 4
+        self.request("PUT", DEVICES, body=device)
+        self.release()
+        native._reconcile()
+        with db() as conn:
+            conn.cursor().execute("UPDATE verifyd_voice_sessions SET revoked_at='now' WHERE identity_id='patient'")
+        self.request("PUT", DEVICES, body=device, status=401)
+        native.tick()
+        self.post.assert_not_called()
+
+    def test_native_recheck_after_claim(self):
+        self.native_setup()
+        device = self.device()
+        self.request("PUT", DEVICES, body=device)
+        appointment = self.release()
+        native._reconcile()
+        claim = native._claim()
+        self.request("DELETE", APPTS + "/" + appointment)
+        self.assertEqual(native._dispatch(claim, {}), ("revoked", 0))
+        self.release(assignment=True)
+        native._reconcile()
+        blocked.add(("therapist", "patient"))
+        native.tick()
+        blocked.clear()
+        self.release(assignment=True)
+        native._reconcile()
+        with db() as conn:
+            conn.cursor().execute("DELETE FROM verifyd_therapy_task_recipients WHERE client_id='patient'")
+        native.tick()
+        self.release()
+        native._reconcile()
+        notice = self.request("GET", NOTICES)["notices"][0]
+        self.request("POST", NOTICES + "/" + notice["notice_id"] + "/read")
+        native.tick()
+        self.release()
+        native._reconcile()
+        self.request("DELETE", DEVICES + "/" + device["installation"] + "?generation=1")
+        native.tick()
+        self.post.assert_not_called()
+
+    def test_native_transient_retry_and_uncertain_no_resend(self):
+        self.native_setup()
+        self.request("PUT", DEVICES, body=self.device())
+        self.release()
+        self.post.side_effect = [httpx.Response(429, headers={"retry-after": "120"}),
+                                 httpx.Response(200), httpx.ReadTimeout("synthetic")]
+        native.tick()
+        native.tick()
+        self.assertEqual(self.post.call_count, 1)
+        with db() as conn:
+            cur = conn.cursor()
+            cur.execute("""UPDATE verifyd_therapy_calendar_deliveries SET next_attempt=NOW()
+                WHERE state='pending' AND next_attempt>NOW()+interval '95 seconds'""")
+            self.assertEqual(cur.rowcount, 1)
+        native.tick()
+        self.release()
+        native.tick()
+        native.tick()
+        self.assertEqual(self.post.call_count, 3)
+        rows = self.request("GET", NOTICES)["notices"]
+        self.assertEqual([row["push_state"] for row in rows], ["uncertain", "accepted"])
+
+    def test_native_expiry_and_invalid_provider_token(self):
+        self.native_setup()
+        device = self.device("apns-production")
+        self.request("PUT", DEVICES, body=device)
+        self.release()
+        native._reconcile()
+        with db() as conn:
+            conn.cursor().execute("""UPDATE verifyd_therapy_calendar_notices
+                SET created_at=NOW()-interval '11 minutes'""")
+        native.tick()
+        self.post.assert_not_called()
+        self.release()
+        self.post.return_value = httpx.Response(410)
+        native.tick()
+        self.request("PUT", DEVICES, body=device, status=409)
+        self.release()
+        native.tick()
+        self.assertEqual(self.post.call_count, 1)
+        self.assertEqual(self.request("GET", NOTICES)["unread_count"], 3)
 
     def test_authentication_and_feature_switch(self):
         for path in (APPTS, ASSIGN, NOTICES):
