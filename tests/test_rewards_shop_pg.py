@@ -5,6 +5,7 @@ from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 if __name__ != "__main__": raise unittest.SkipTest("Standalone disposable PostgreSQL rewards tests")
+from cryptography.fernet import Fernet
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException
@@ -38,6 +39,9 @@ stub("database",get_db=db)
 stub("trust_voice_ranks",enabled=lambda:True,_schema=lambda:None)
 stub("trust_voice_signaling",_identity_by_id=identity,_verify_token=token)
 import verifyd_rewards_shop as shop
+TEST_SHIPPING={"recipient":"Fictional Adult","address1":"123 Demo Lane","address2":"","city":"Example","state":"NY","postal_code":"11700","country":"US"}
+os.environ.update({shop.SHIPPING_FLAG:"1",shop.SHIPPING_KEY:Fernet.generate_key().decode(),shop.ALERT_FLAG:"0"})
+
 app=FastAPI();app.include_router(shop.router,prefix="/trust-voice/ranks")
 BASE="/trust-voice/ranks/shop"
 os.environ.update({shop.FLAG:"1",shop.PUBLIC:"0","VERIFYD_REWARDS_SHOP_ADMIN_IDS":"op","VERIFYD_REWARDS_SHOP_PILOT_IDS":"a,b"})
@@ -45,7 +49,7 @@ def headers(user): return {"Authorization":"Bearer "+user}
 def call(method,path,user="a",**kw):
     with TestClient(app) as c: return c.request(method,BASE+path,headers=headers(user),**kw)
 def cart(*items):
-    return dict(request_key=str(uuid.uuid4()),items=[dict(sku=s,quantity=q) for s,q in items])
+    return dict(request_key=str(uuid.uuid4()),items=[dict(sku=s,quantity=q) for s,q in items],shipping=TEST_SHIPPING)
 def points(user):
     return call("GET","/me",user).json()["balance"]
 class Tests(unittest.TestCase):
@@ -72,7 +76,9 @@ class Tests(unittest.TestCase):
             cur=conn.cursor()
             cur.execute("TRUNCATE verifyd_shop_champion_program,verifyd_shop_champion_weeks,verifyd_shop_requests,verifyd_shop_events,verifyd_shop_inventory_events,verifyd_circle_rank_awards,verifyd_identities CASCADE")
             cur.execute("INSERT INTO verifyd_identities VALUES ('a','active',TRUE),('b','active',TRUE),('op','active',TRUE),('outsider','active',TRUE),('review','active',TRUE)")
-            cur.execute("INSERT INTO verifyd_circle_rank_awards(identity_id,points) VALUES ('a',250),('b',500)")
+            cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+                 SELECT u,5,'classroom:base-'||n,'challenge','classroom-review:base-'||n||':'||u
+                 FROM (VALUES('a',100),('b',200)) AS users(u,num) CROSS JOIN LATERAL generate_series(1,num) n""")
             cur.execute("UPDATE verifyd_shop_inventory SET stock=4, enabled=TRUE, landed_cents=100,approved_image='/static/rewards-shop/test.jpg'")
     def stock(self,sku):
         with db() as conn:
@@ -82,23 +88,24 @@ class Tests(unittest.TestCase):
         one=call("POST","/requests",json=payload)
         self.assertEqual(one.status_code,202,one.text)
         rid=one.json()["request"]["request_id"]
-        self.assertEqual(points("a")["points_available"],100)
-        self.assertEqual(points("a")["points_reserved"],150)
+        self.assertEqual(points("a")["points_available"],200)
+        self.assertEqual(points("a")["points_reserved"],300)
         self.assertEqual(call("POST","/requests",json=payload).json()["request"]["request_id"],rid)
         self.assertEqual(self.stock("notebook"),3)
         self.assertEqual(call("POST","/requests",json={**payload,"items":[dict(sku="pencils",quantity=1)]}).status_code,409)
-        with db() as conn:conn.cursor().execute("INSERT INTO verifyd_circle_rank_awards(identity_id,points) VALUES('a',50)")
-        self.assertEqual(points("a")["points_available"],150)
+        with db() as conn:conn.cursor().execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+    SELECT 'a',5,'classroom:extra-'||n,'challenge','classroom-review:extra-'||n||':a' FROM generate_series(1,20) n""")
+        self.assertEqual(points("a")["points_available"],300)
         self.assertEqual(call("POST",f"/requests/{rid}/cancel","b").status_code,404)
         self.assertEqual(call("POST",f"/requests/{rid}/cancel").status_code,200)
         self.assertEqual(call("POST",f"/requests/{rid}/cancel").status_code,200)
-        self.assertEqual(points("a")["points_available"],300)
+        self.assertEqual(points("a")["points_available"],600)
         self.assertEqual(self.stock("notebook"),4)
     def test_concurrent_no_overspend(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses=list(pool.map(lambda _:call("POST","/requests",json=cart(("notebook",1))),range(2)))
         self.assertEqual(sorted(r.status_code for r in responses),[202,409])
-        self.assertEqual(points("a")["points_available"],100)
+        self.assertEqual(points("a")["points_available"],200)
     def test_concurrent_no_oversell(self):
         with db() as conn:conn.cursor().execute("UPDATE verifyd_shop_inventory SET stock=1 WHERE sku='notebook'")
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -109,7 +116,7 @@ class Tests(unittest.TestCase):
         with db() as conn:conn.cursor().execute("UPDATE verifyd_shop_inventory SET stock=0 WHERE sku='pencils'")
         r=call("POST","/requests","b",json=cart(("notebook",1),("pencils",1)))
         self.assertEqual(r.status_code,409);self.assertEqual(self.stock("notebook"),4)
-        self.assertEqual(points("b")["points_available"],500)
+        self.assertEqual(points("b")["points_available"],1000)
         self.assertEqual(call("GET","/me","outsider").status_code,403)
         self.assertEqual(call("GET","/me","review").status_code,403)
         self.assertEqual(call("GET","/operator/requests").status_code,403)
@@ -120,8 +127,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(call("POST",path,"op",json={"status":"fulfilled"}).status_code,409)
         self.assertEqual(call("POST",path,"op",json={"status":"approved"}).status_code,200)
         self.assertEqual(call("POST",path,"op",json={"status":"fulfilled"}).status_code,200)
-        self.assertEqual(points("a")["points_spent"],100)
-        self.assertEqual(points("a")["points_available"],150)
+        self.assertEqual(points("a")["points_spent"],200)
+        self.assertEqual(points("a")["points_available"],300)
         r2=call("POST","/requests",json=cart(("notebook",1)))
         self.assertEqual(r2.status_code,202,r2.text)
         with db() as conn:conn.cursor().execute("DELETE FROM verifyd_identities WHERE id='a'")
@@ -142,10 +149,11 @@ class Tests(unittest.TestCase):
                     cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref,created_at)
                         VALUES('a',3,%s,'challenge',%s,%s::date::timestamp AT TIME ZONE 'America/New_York')""",
                         (f"classroom:{week}-{j}",f"classroom-review:{week}-{j}:a",day))
-                level="explorer" if week<12 else "beginner"
+                game_list=[(g,l) for g in sorted(shop.ARCADE_GAMES) for l in ("explorer","expert")]+[(g,"beginner") for g in sorted(shop.ARCADE_GAMES)]
+                game,level=game_list[week] if week<12 else game_list[22+(week-12)%11] if week<23 else game_list[12+week-23]
                 cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref,created_at)
                     VALUES('a',%s,%s,'game',%s,%s::date::timestamp AT TIME ZONE 'America/New_York')""",
-                    (25 if week<12 else 10,f"arcade-test{week}-{level}",f"arcade-session:{week}",day))
+                    (shop.GAME_LEVEL_POINTS[level],f"arcade-{game}-{level}","arcade-session:"+str(uuid.uuid4()),day))
             # Current local week and pre-program awards must not count.
             for i,day in enumerate((monday,start-timedelta(days=1))):
                 for j in range(4):
@@ -153,12 +161,14 @@ class Tests(unittest.TestCase):
                         VALUES('a',3,%s,'challenge',%s,%s::date::timestamp AT TIME ZONE 'America/New_York')""",
                         (f"classroom:excluded-{i}-{j}",f"classroom-review:excluded-{i}-{j}:a",day))
             # Choose a sufficient original rank balance (not a fabricated week).
-            cur.execute("INSERT INTO verifyd_circle_rank_awards(identity_id,points) VALUES ('a',1000)")
+            cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref,created_at)
+                    SELECT 'a',5,'classroom:historical-'||n,'challenge','classroom-review:historical-'||n||':a',
+                    (%s::date - 1)::timestamp AT TIME ZONE 'America/New_York' FROM generate_series(1,1400) n""",(start,))
             cur.execute("""UPDATE verifyd_shop_inventory SET landed_cents=6900 WHERE sku='paddlezlam-pro-set'""")
         with patch.dict(os.environ,{shop.CHAMPION_FLAG:"1",shop.CHAMPION_START:start.isoformat()}):
             response=call("GET","/me").json()
             self.assertEqual(response["champion"]["qualifying_weeks"],28)
-            self.assertEqual(response["champion"]["stretch_weeks"],12)
+            self.assertEqual(response["champion"]["stretch_weeks"],17)
             self.assertEqual(response["balance"]["shop_bonus_points"],28*160)
             self.assertTrue(response["champion"]["ready"])
             with ThreadPoolExecutor(max_workers=2) as pool:
@@ -186,10 +196,53 @@ class Tests(unittest.TestCase):
                 conn.cursor().execute("UPDATE verifyd_shop_inventory SET landed_cents=1000 WHERE sku='notebook'")
         with db() as conn:
             conn.cursor().execute("UPDATE verifyd_shop_inventory SET landed_cents=7499 WHERE sku='spikeball-standard-kit'")
+    def test_shipping_address_access_and_alert_once(self):
+        body=cart(("pencils",1))
+        missing={k:v for k,v in body.items() if k!="shipping"}
+        self.assertEqual(call("POST","/requests",json=missing).status_code,422)
+        r=call("POST","/requests",json=body);self.assertEqual(r.status_code,202,r.text)
+        rid=r.json()["request"]["request_id"]
+        self.assertNotIn("Demo Lane",r.text)
+        self.assertNotIn("Demo Lane",call("GET","/operator/requests","op").text)
+        self.assertEqual(call("GET",f"/operator/requests/{rid}/shipping","a").status_code,403)
+        ship=call("GET",f"/operator/requests/{rid}/shipping","op")
+        self.assertEqual(ship.status_code,200,ship.text);self.assertEqual(ship.json()["shipping"],TEST_SHIPPING)
+        self.assertEqual(call("POST","/requests",json={**body,"shipping":{**TEST_SHIPPING,"city":"Other"}}).status_code,409)
+        with db() as conn:
+            cur=conn.cursor();cur.execute("SELECT sealed FROM verifyd_shop_shipping WHERE request_id=%s",(rid,))
+            self.assertNotIn("Demo Lane",cur.fetchone()["sealed"])
+            cur.execute("SELECT COUNT(*) AS n FROM verifyd_shop_alerts WHERE request_id=%s",(rid,))
+            self.assertEqual(cur.fetchone()["n"],1)
+        self.assertEqual(call("POST",f"/requests/{rid}/cancel").status_code,200)
+        self.assertEqual(call("GET",f"/operator/requests/{rid}/shipping","op").status_code,404)
+
+    def test_alert_outbox_claim_once_and_rate_limit(self):
+        request=call("POST","/requests",json=cart(("pencils",1))).json()["request"]
+        rid=request["request_id"]
+        delivered=[]
+        mail=types.ModuleType("emailer")
+        def fake(payload):
+            delivered.append(payload)
+            return {"accepted":True,"provider_message_id":"synthetic-provider"}
+        mail._send_with_status=fake
+        with patch.dict(sys.modules,{"emailer":mail}),patch.dict(os.environ,{shop.ALERT_FLAG:"1","RESEND_API_KEY":"fictional-only"}):
+            with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(lambda _:shop.deliver_alert(rid),range(2)))
+        self.assertEqual(len(delivered),1)
+        self.assertEqual(delivered[0]["to"],["support@vfvid.com"])
+        self.assertNotIn(TEST_SHIPPING["address1"],str(delivered))
+        self.assertEqual(call("POST",f"/operator/requests/{rid}/alert","op").status_code,409)
+        self.assertEqual(call("POST",f"/requests/{rid}/cancel").status_code,200)
+        for _ in range(2):
+            response=call("POST","/requests",json=cart(("pencils",1)))
+            self.assertEqual(response.status_code,202,response.text)
+            self.assertEqual(call("POST",f"/requests/{response.json()['request']['request_id']}/cancel").status_code,200)
+        blocked=call("POST","/requests",json=cart(("pencils",1)))
+        self.assertEqual(blocked.status_code,409)
+        self.assertEqual(blocked.json()["detail"]["error"],"daily_request_limit")
     def test_decline_once(self):
         r=call("POST","/requests",json=cart(("pencils",1))).json()["request"]["request_id"]
         for _ in range(2):
             self.assertEqual(call("POST",f"/operator/requests/{r}/review","op",json={"status":"declined"}).status_code,200)
         self.assertEqual(self.stock("pencils"),4)
-        self.assertEqual(points("a")["points_available"],250)
+        self.assertEqual(points("a")["points_available"],500)
 if __name__=="__main__":unittest.main(verbosity=2)
