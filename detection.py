@@ -156,13 +156,16 @@ def _vfyd_probe_video_summary(video_path: str) -> dict:
     out = {"width": 0, "height": 0, "duration": 0.0, "tags": {}, "has_real_device_metadata": False}
     try:
         import subprocess as _sp, json as _json
-        result = _sp.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", video_path],
-            capture_output=True, text=True, timeout=15
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            return out
-        data = _json.loads(result.stdout)
+        from video_probe import report
+        data = report(video_path)
+        if data is None:
+            result = _sp.run(
+                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", video_path],
+                capture_output=True, text=True, timeout=15
+            )
+            if result.returncode != 0 or not result.stdout.strip():
+                return out
+            data = _json.loads(result.stdout)
         fmt = data.get("format", {}) if isinstance(data, dict) else {}
         tags = fmt.get("tags", {}) or {}
         out["tags"] = tags
@@ -405,11 +408,13 @@ def _check_metadata_override(video_path: str) -> tuple:
     # 2. Check MP4 format tags via ffprobe (uploaded files)
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-print_format", "json",
+            ["ffprobe", "-v", "error", "-print_format", "json",
              "-show_format", "-show_streams", video_path],
             capture_output=True, text=True, timeout=15
         )
         data = _json.loads(result.stdout)
+        from video_probe import remember
+        remember(video_path, result, data)
         fmt_tags = data.get("format", {}).get("tags", {})
         encoder  = fmt_tags.get("encoder", fmt_tags.get("ENCODER", "")).lower()
         vendor   = ""

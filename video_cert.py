@@ -87,3 +87,40 @@ def preview_logo(source, *, upload):
             and _identity(source) == _watermark[0]):
         return *_watermark[1], True
     return *_render_logo(source), False
+
+
+def preview_packet_status(path):
+    """Check only our just-encoded six-second preview. None keeps ffprobe.
+
+    The loaded FFmpeg demuxer can verify an H.264 video stream and count
+    every compressed packet without decoding or spawning another process.
+    Never use this check for incoming video, links or any other user input.
+    """
+    if not tune_upload("PREVIEW") or not tune_upload("CERT_PACKETS"):
+        return None
+    key = _identity(path)
+    if not key or key[-1] > 64 * 1024 * 1024:
+        return None
+    try:
+        import cv2
+        cap = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [
+            cv2.CAP_PROP_FORMAT, -1, cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
+        try:
+            if not cap.isOpened() or cap.get(cv2.CAP_PROP_FORMAT) != -1:
+                return None
+            count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+            width = cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+            height = cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+            if (cap.get(cv2.CAP_PROP_FOURCC) != cv2.VideoWriter_fourcc(*"h264") or
+                    cap.get(cv2.CAP_PROP_CODEC_PIXEL_FORMAT) != cv2.VideoWriter_fourcc(*"I420") or
+                    not 0 < width <= 720 or not 0 < height <= 1280 or
+                    width % 2 or height % 2 or not 1 <= count <= 360 or count != int(count)):
+                return None
+            return (all(cap.grab() for _ in range(int(count))) and not cap.grab()
+                    and _identity(path) == key)
+        finally:
+            cap.release()
+    except Exception:
+        # Older OpenCV/FFmpeg versions may not support raw packet mode.
+        return None
