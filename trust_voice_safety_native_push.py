@@ -393,7 +393,14 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
         devices.sort(key=lambda d: d["transport"] != "fcm")
         with httpx.Client(http2=True, timeout=3) as client:
             for device in devices:
-                code = _apple_match_code(device["transport"], device.get("installation"))
+                # Support both mapping cursors and named database rows. A
+                # missing diagnostic field must never suppress a delivery.
+                code = ""
+                if device["transport"] in ("apns-production", "apns-sandbox"):
+                    try:
+                        code = _apple_match_code(device["transport"], device["installation"])
+                    except (IndexError, KeyError, TypeError):
+                        pass
                 match = f" match={code}" if code else ""
                 if not _current_device(device,identity_id,student_school_id):
                     log.warning("Safety native skipped transport=%s reason=binding_not_current%s", device["transport"], match)
