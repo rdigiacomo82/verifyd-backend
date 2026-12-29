@@ -1,6 +1,7 @@
 """Reuse one successful ffprobe report during a single immutable upload."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from fractions import Fraction
 import json
 import logging
 import math
@@ -68,6 +69,86 @@ def report(path, executable="ffprobe"):
     return None
 
 
+def _confirmed_timeline(path, executable, original, data):
+    """Resolve only reporting differences, never change a timestamp or seek.
+
+    This is an alternative to comparing summaries, only for paired phone
+    tracks. The configured demuxer must still pass the normal clip planner,
+    independent HEVC access checks, decoded PTS proof and output checks.
+    """
+    if not tune_upload("PHONE_TIMELINE"):
+        return None
+    source, configured = original["streams"][0], data["streams"][0]
+    count = int(configured["nb_frames"])
+    # At 12–18.46 s the first clip always starts at zero. Match the actual
+    # millisecond seek used for the second and the whole-second preview seek.
+    def offsets(seconds):
+        return (f"{seconds * 0.65 - 4.0:.3f}", int(seconds * 0.20) if seconds > 12 else 0)
+
+    a, b = (float(item["format"]["duration"]) for item in (original, data))
+    if (not 12 <= b < 18.46 or offsets(a) != offsets(b)
+            or source["index"] != 0 or original["streams"][1]["index"] != 1
+            or configured.get("field_order") not in (None, "unknown")
+            or any(float(item["format"]["start_time"]) != 0 for item in (original, data))):
+        return None
+    # The two summaries may count the MP4 track end or the original last
+    # sample's end. Require whole 90 kHz ticks and one common final picture.
+    ends = set()
+    for stream in (source, configured):
+        rate = Fraction(stream["avg_frame_rate"])
+        duration = stream["duration_ts"]
+        if type(duration) is not int or not 23 <= rate <= 30:
+            return None
+        nominal = count * 90000 / rate
+        if nominal.denominator != 1 or nominal - duration not in (0, 1):
+            return None
+        ends.update((int(nominal), duration))
+    if max(ends) - min(ends) > 1 or (len(ends) > 1 and
+            os.getenv("VERIFYD_VIDEO_HEVC_ONE_TICK", "1") != "1"):
+        return None
+
+    def packets(binary):
+        result = subprocess.run([
+            binary, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#561",
+            "-show_entries", "packet=pts,dts,duration,flags,pos,size:packet_side_data=side_data_type",
+            "-of", "json", path
+        ], capture_output=True, text=True, timeout=5, check=True)
+        if result.stderr or len(result.stdout) > 262144 or report(path) is not original:
+            return None
+        rows = json.loads(result.stdout)["packets"]
+        if not isinstance(rows, list) or len(rows) != count:
+            return None
+        end = 0
+        for row in rows:
+            if (set(row) != {"pts", "dts", "duration", "flags", "pos", "size"}
+                    or any(type(row[k]) is not int for k in ("pts", "dts", "duration"))
+                    or row["pts"] != end or row["dts"] != end
+                    or not 1800 <= row["duration"] <= 4500
+                    or not isinstance(row["flags"], str) or not 2 <= len(row["flags"]) <= 8
+                    or row["flags"].rstrip("_") not in ("", "K")):
+                return None
+            end += row["duration"]
+        if (end not in ends or rows[-1]["pts"] <= (float(offsets(b)[0]) + 8.1) * 90000
+                or any(not 1800 <= t - rows[-1]["pts"] <= 4500 for t in ends)):
+            return None
+        return rows
+
+    reference = packets("ffprobe")
+    if not reference:
+        return None
+    current = packets(executable)
+    if not current:
+        return None
+    # Compare every sample's actual location, length, keyframe and clocks.
+    # Only the final duration may reflect the proven unsampled end above.
+    for i, (x, y) in enumerate(zip(reference, current)):
+        if (any(x[k] != y[k] for k in ("pts", "dts", "pos", "size"))
+                or ("K" in x["flags"]) != ("K" in y["flags"])
+                or (i < count - 1 and x["duration"] != y["duration"])):
+            return None
+    return current
+
+
 def phone_preflight(path, executable, fields):
     """Read the configured decoder's stream report and optional packet table.
 
@@ -92,11 +173,15 @@ def phone_preflight(path, executable, fields):
             if stream.get("codec_name") == "hevc":
                 log.info("Video HEVC preflight declined reason=source_profile")
             return None
-        def agrees(fresh, data):
-            return (all(fresh[k] == stream[k] for k in (
-                    "codec_type", "codec_name", "codec_tag_string", "pix_fmt", "width", "height",
-                    "time_base", "start_pts", "nb_frames", "duration_ts", "avg_frame_rate"))
-                    and float(data["format"]["duration"]) == float(original["format"]["duration"]))
+        def differences(fresh, data):
+            # Log only field names selected here, never untrusted tag values.
+            changed = [k for k in (
+                "codec_type", "codec_name", "codec_tag_string", "pix_fmt", "width", "height",
+                "time_base", "start_pts", "nb_frames", "duration_ts", "avg_frame_rate")
+                if fresh[k] != stream[k]]
+            if float(data["format"]["duration"]) != float(original["format"]["duration"]):
+                changed.append("duration")
+            return changed
 
         # A video-only packet query cannot prove the matching AAC track
         # required by the certified preview's direct IDR seek. For eligible
@@ -126,10 +211,17 @@ def phone_preflight(path, executable, fields):
                 return None
             # _phone_preview verified both entire quarter-turn matrices.
             # Compare rotation rather than whitespace in the printed matrices.
-            # A one-tick packet-table correction still needs two agreeing
-            # stream reports and a full timeline proof in _shared_clip_plan.
-            if (not agrees(fresh, data)
-                    or fresh["side_data_list"][0]["rotation"] != stream["side_data_list"][0]["rotation"]):
+            if fresh["side_data_list"][0]["rotation"] != stream["side_data_list"][0]["rotation"]:
+                log.info("Video HEVC paired tracks declined reason=rotation")
+                return None
+            changed = differences(fresh, data)
+            if changed:
+                log.info("Video HEVC paired track mismatch fields=%s", ",".join(changed))
+                if set(changed) <= {"duration_ts", "avg_frame_rate", "duration"}:
+                    packets = _confirmed_timeline(path, executable, original, data)
+                    if packets:
+                        log.info("Video HEVC paired tracks reconciled packets=%d", len(packets))
+                        return data, packets
                 log.info("Video HEVC paired tracks declined reason=stream_mismatch")
                 return None
             return data, None
@@ -148,12 +240,12 @@ def phone_preflight(path, executable, fields):
                 or not all(isinstance(p, dict) for p in packets)):
             return None
         fresh = data["streams"][0]
-        if not agrees(fresh, data):
+        if differences(fresh, data):
             log.info("Video HEVC preflight declined reason=stream_mismatch")
             return None
         return data, packets
     except (OSError, subprocess.SubprocessError, TypeError, LookupError, ValueError,
-            AttributeError, OverflowError):
+            AttributeError, ArithmeticError):
         log.info("Video phone preflight declined reason=incomplete_probe")
         return None
 

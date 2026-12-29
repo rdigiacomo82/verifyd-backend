@@ -18,6 +18,7 @@ import re
 import secrets
 import stat
 import tempfile
+import threading
 import time
 
 BUCKET = "verifyd-upload-quarantine-validation"
@@ -346,6 +347,41 @@ class R2ProductionStore(_R2FixedStore):
         # Never accept an arbitrary storage key. Delete the request first so
         # the poller cannot discover a fresh request after its verdict is
         # removed. Only the three copies for this authenticated job qualify.
-        keys = [object_key(job_id, kind) for kind in ("request", "payload", "result")]
-        for key in keys:
+        request, payload, result = (object_key(job_id, kind)
+                                    for kind in ("request", "payload", "result"))
+
+        def delete(key):
             self._cleanup_client.delete_object(Bucket=PRODUCTION_BUCKET, Key=key)
+
+        delete(request)  # The SDK raises on failure. No other delete may start first.
+        worker = None
+        payload_error = None
+        if (getattr(self, "_video_producer", False) is True
+                and os.getenv("VERIFYD_VIDEO_CLEANUP_PARALLEL", "1") == "1"):
+            # Reuse the same short-timeout client. Collect failures here so
+            # the helper never prints an SDK traceback or a private key.
+            def delete_payload():
+                nonlocal payload_error
+                try:
+                    delete(payload)
+                except Exception as exc:
+                    payload_error = exc
+
+            try:
+                worker = threading.Thread(target=delete_payload, name="video-payload-cleanup")
+                worker.start()
+            except (OSError, RuntimeError, MemoryError):
+                # Fall back only before dispatch. An already started thread
+                # retains its ident even if it has finished.
+                if worker is None or worker.ident is None:
+                    worker = None
+        if worker is None:
+            delete(payload)
+            delete(result)
+            return
+        try:
+            delete(result)
+        finally:
+            worker.join()
+        if payload_error is not None:
+            raise payload_error
