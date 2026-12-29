@@ -1,0 +1,44 @@
+--- a/app/src/main/java/com/verifyd/safety/SafetyMessagingService.kt
++++ b/app/src/main/java/com/verifyd/safety/SafetyMessagingService.kt
+@@ -98,13 +98,18 @@
+                 SafetyMediaReceiverService.incoming(this,school,sid,mode,expiry)
+             return
+         }
+-        val type=if(data["type"]=="routine" && data["notice"]=="message") "message" else data["type"]
++        val type=when {
++            data["type"]=="routine" && data["notice"]=="message" -> "message"
++            data["type"]=="routine" && data["notice"]=="scheduled_test" -> "scheduled_test"
++            else -> data["type"]
++        }
+         val urgent = type == "urgent"
+         if (urgent || type == "all_clear") android.util.Log.i("VeriFYDSafety", "Attention push received class=$type priority=${message.priority} originalPriority=${message.originalPriority}")
+         val text = when (type) {
+             "urgent" -> "An urgent school safety notification requires your attention."
+             "all_clear" -> "Open VeriFYD Safety for the authorized all-clear."
+             "routine" -> "Open VeriFYD Safety to view an update."
++            "scheduled_test" -> "Scheduled TEST only. Open Safety for the exercise notice."
+             "message" -> "You have a new Safety message. Open the app to view it."
+             else -> return
+         }
+@@ -150,9 +155,20 @@
+             else PendingIntent.getActivity(this, 0, SafetyWebActivity.alertIntent(this),
+             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+         val builder = Notification.Builder(this, channel).setSmallIcon(R.drawable.ic_safety)
+-            .setContentTitle(if(urgent) "VeriFYD Safety — urgent alert" else if(type=="all_clear") "VeriFYD Safety — authorized all-clear" else "VeriFYD Safety")
++            .setContentTitle(if(urgent) "VeriFYD Safety — urgent alert" else if(type=="all_clear") "VeriFYD Safety — authorized all-clear" else if(type=="scheduled_test") "VeriFYD Safety — TEST" else "VeriFYD Safety")
+             .setCategory(Notification.CATEGORY_EVENT).setContentText(text).setAutoCancel(true)
+             .setVisibility(Notification.VISIBILITY_PRIVATE).setContentIntent(open)
++        if (type=="scheduled_test") {
++            // Only this non-sensitive label is exposed; user OS settings still prevail.
++            builder.setPublicVersion(Notification.Builder(this, channel)
++                .setSmallIcon(R.drawable.ic_safety)
++                .setContentTitle("VeriFYD Safety — TEST")
++                .setContentText("Scheduled TEST only.")
++                .setCategory(Notification.CATEGORY_EVENT)
++                .setVisibility(Notification.VISIBILITY_PUBLIC).setContentIntent(open).build())
++                .setOnlyAlertOnce(true)
++                .setTimeoutAfter(((expiry-System.currentTimeMillis()/1000)*1000).coerceAtLeast(1))
++        }
+         if (attention) {
+             // Generic public content only; Android still honors user lock-screen and DND settings.
+             val publicNotice = Notification.Builder(this, channel)

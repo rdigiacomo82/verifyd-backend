@@ -465,10 +465,13 @@ async def lifespan(app: FastAPI):
             log.warning("Legacy archive maintenance unavailable (%s)", type(exc).__name__)
     from nova_alerts import start_worker as start_nova_alerts
     _nova_stop = start_nova_alerts()
+    from verifyd_product_calendars import start_worker as start_calendar_worker
+    _calendar_stop = start_calendar_worker()
     try:
         yield
     finally:
         _nova_stop.set()
+        _calendar_stop.set()
         _test_media_stop.set()
         _broadcast_stop.set()
         if _legacy_sweep is not None and _legacy_sweep.poll() is None:
@@ -545,6 +548,8 @@ app.include_router(trust_voice_android_calls_router)
 
 # VERIFYD_TRUST_VOICE_CALENDAR_V1
 app.include_router(trust_voice_calendar_router)
+from verifyd_product_calendars import router as product_calendar_router
+app.include_router(product_calendar_router)
 
 # VERIFYD_TRUST_VOICE_ATTACHMENTS_V1
 app.include_router(trust_voice_attachments_router)

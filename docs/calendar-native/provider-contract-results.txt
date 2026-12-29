@@ -1,0 +1,19 @@
+test_01_assignment_before_due_and_native_route (__main__.LabTests.test_01_assignment_before_due_and_native_route) ... ok
+test_02_appointment_native_and_web_fallback (__main__.LabTests.test_02_appointment_native_and_web_fallback) ... ok
+test_03_all_six_safety_audiences_both_platforms (__main__.LabTests.test_03_all_six_safety_audiences_both_platforms) ... OBSERVED: six Safety audiences, 24 synthetic provider envelopes, exact recipients on both platforms.
+ok
+test_04_test_label_survival_and_nonemergency_policy (__main__.LabTests.test_04_test_label_survival_and_nonemergency_policy) ... OBSERVED: TEST label preserved in web, FCM and APNs; routine priority preserved.
+ok
+test_05_cancelled_before_deadline_all_kinds (__main__.LabTests.test_05_cancelled_before_deadline_all_kinds) ... ok
+test_06_cancel_after_claim_before_provider (__main__.LabTests.test_06_cancel_after_claim_before_provider) ... ok
+test_07_revoked_role_and_expired_test_suppressed (__main__.LabTests.test_07_revoked_role_and_expired_test_suppressed) ... ok
+test_08_no_therapy_native_on_revoked_binding (__main__.LabTests.test_08_no_therapy_native_on_revoked_binding) ... ok
+test_09_therapy_invalid_kind_or_key (__main__.LabTests.test_09_therapy_invalid_kind_or_key) ... ok
+test_10_provider_timeout_no_browser_duplicate_or_retry (__main__.LabTests.test_10_provider_timeout_no_browser_duplicate_or_retry) ... Therapy calendar native provider unavailable (TimeoutError)
+Therapy calendar native provider unavailable (TimeoutError)
+ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.006s
+
+OK
