@@ -11,6 +11,7 @@ import requests
 import yt_dlp
 
 from config import FFMPEG_BIN, FFPROBE_BIN, TMP_DIR
+from video_cpu import tune_upload
 
 log = logging.getLogger("verifyd.video")
 
@@ -868,6 +869,26 @@ def stamp_preview(input_path: str, output_path: str, cert_id: str) -> None:
             os.remove(clip)
 
 
+def _encode_upload(cmd, stage, *, tuned, complex_filter=False):
+    """Bound decoder and filter concurrency only. Keep x264 output options intact."""
+    import time
+    started = time.monotonic()
+    if tuned:
+        # Stream-specific threads go before the first input. Applying this
+        # after the input changes the encoder and can alter analysis frames.
+        options = ["-threads:v:0", "2" if stage == "preview" else "1",
+                   "-filter_complex_threads" if complex_filter else "-filter_threads", "1"]
+        limited = [cmd[0], *options, *cmd[1:]]
+        result = subprocess.run(limited, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode == 0 and os.path.isfile(cmd[-1]) and os.path.getsize(cmd[-1]):
+            log.info("Video encode stage=%s bounded=True duration_ms=%d", stage,
+                     1000 * (time.monotonic() - started))
+            return result
+        # Re-run the original command on this same private destination.
+        log.warning("Video encode stage=%s retrying with default threads", stage)
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
 def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=False) -> None:
     """
     Burn VeriFYD logo watermark into the video.
@@ -877,6 +898,7 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
     from PIL import Image
     import numpy as np
 
+    tune_preview = preview and tune_upload("PREVIEW")
     # Limit input and output even if an audio track extends beyond the video.
     source = ["-i", input_path]
     limits = []
@@ -916,7 +938,7 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
             "-c:a", "aac", "-ar", "44100", "-ac", "2",
             "-movflags", "+faststart", output_path,
         ]
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        r = _encode_upload(cmd, "preview", tuned=tune_preview)
         if r.returncode != 0:
             raise RuntimeError(f"ffmpeg text stamp failed: {r.stderr.decode()[-300:]}")
         return
@@ -956,7 +978,7 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
             "-movflags", "+faststart", # progressive download — critical for mobile streaming
             output_path,
         ]
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        r = _encode_upload(cmd, "preview", tuned=tune_preview, complex_filter=True)
         if r.returncode != 0:
             log.error("stamp failed: %s", r.stderr.decode()[-300:])
             raise RuntimeError(f"ffmpeg stamp failed: {r.stderr.decode()[-300:]}")
@@ -1077,12 +1099,13 @@ def extract_clips_for_detection(video_path: str) -> list:
     # Keep stream validation and sampling metadata in a single local probe.
     fast = os.getenv("VERIFYD_FAST_CLIP_PROBE", "1") == "1"
     early_fps = False
+    tune_clip = False
     duration = None
     if fast:
         try:
             probe = subprocess.run([
                 FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_type,avg_frame_rate,field_order:format=duration",
+                "-show_entries", "stream=codec_type,codec_name,avg_frame_rate,field_order:format=duration",
                 "-of", "json", video_path
             ], capture_output=True, text=True, timeout=10, check=True)
             info = json.loads(probe.stdout)
@@ -1092,6 +1115,9 @@ def extract_clips_for_detection(video_path: str) -> list:
                 # Only scale frames retained by the existing 30 fps sampler.
                 early_fps = (stream.get("field_order") == "progressive" and
                              Fraction(stream.get("avg_frame_rate", "0")) > 30)
+                tune_clip = (stream.get("codec_name") in ("h264", "hevc") and
+                             stream.get("field_order") in ("progressive", "unknown", None) and
+                             tune_upload("CLIP"))
         except (subprocess.SubprocessError, LookupError, ValueError, TypeError, ZeroDivisionError):
             duration = None
     if duration is None:
@@ -1143,7 +1169,7 @@ def extract_clips_for_detection(video_path: str) -> list:
             "-avoid_negative_ts", "make_zero",
             out_path,
         ]
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        r = _encode_upload(cmd, "clip", tuned=tune_clip)
         if r.returncode != 0:
             log.error("extract_clips: ffmpeg failed at offset %.0f%%: %s",
                       offset_pct * 100, r.stderr.decode()[-200:])

@@ -52,6 +52,7 @@ import logging
 import threading
 import numpy as np
 from typing import List, Tuple, Dict, Optional
+from video_cpu import tune_upload
 
 log = logging.getLogger("verifyd.deepfake")
 
@@ -272,6 +273,65 @@ def _score_frame(frame_bgr: np.ndarray, previous=None) -> Optional[float]:
         return None
 
 
+def _score_samples(frames):
+    """Retain the order, weighting, image processor and single-frame FP32 forwards."""
+    scores = []
+    previous = _ClipScores() if os.getenv("VERIFYD_VIDEO_EXACT_REUSE", "1") == "1" else None
+    try:
+        for frame in frames:
+            score = _score_frame(frame, previous)
+            if score is not None:
+                scores.append(score)
+        return scores, previous.hits if previous is not None else 0
+    finally:
+        if previous is not None:
+            previous.scores.clear()
+        _face_local.cascade = None
+
+
+def _classify_samples(frames):
+    # The RQ parent and other jobs keep their original CPU settings. Never
+    # run model kernels in the parent, or alter the audio/visual sequence.
+    if not tune_upload("DEEPFAKE"):
+        return _score_samples(frames)
+    try:
+        import torch
+        original = torch.get_num_threads()
+        if original == 1:
+            log.info("Deepfake CPU already limited to one thread")
+        eligible = (original > 1 and not _df_model.training and
+                    _df_model.device.type == "cpu" and _df_model.dtype == torch.float32)
+    except (ImportError, AttributeError, RuntimeError, TypeError):
+        eligible = False
+    if not eligible:
+        return _score_samples(frames)
+
+    try:
+        torch.set_num_threads(1)
+    except (RuntimeError, ValueError, TypeError):
+        return _score_samples(frames)
+    try:
+        scores, hits = _score_samples(frames)
+    except (RuntimeError, ValueError, TypeError):
+        # Retry local inference after restoring the original thread count.
+        scores, hits = [], 0
+    finally:
+        try:
+            torch.set_num_threads(original)
+        except (RuntimeError, ValueError, TypeError):
+            log.warning("Deepfake CPU thread restore unavailable in isolated job")
+
+    # Different CPU kernels can round FP32 arithmetic differently. For a
+    # borderline integer score or incomplete pass, use the original path
+    # with a fresh clip cache and the same six already-sampled frames.
+    complete = len(scores) == len(frames) and all(0 <= p <= 1 for p in scores)
+    fallback = not complete or abs((float(np.mean(scores)) * 100) % 1 - 0.5) <= 0.01
+    log.info("Deepfake CPU threads=%d->1 default_rescore=%s", original, fallback)
+    if fallback:
+        return _score_samples(frames)
+    return scores, hits
+
+
 def analyze_deepfake(
     video_path: str,
     content_type: str = "cinematic",
@@ -328,24 +388,11 @@ def analyze_deepfake(
             signals["skipped_reason"] = f"insufficient frames ({len(frames)})"
             return 0, signals
 
-        frame_scores = []
-        # No shared cache, frame skipping, or similarity threshold. Each
-        # sample is prepared independently and retains its original weight.
-        previous = _ClipScores() if os.getenv("VERIFYD_VIDEO_EXACT_REUSE", "1") == "1" else None
-        try:
-            for frame in frames:
-                score = _score_frame(frame, previous)
-                if score is not None:
-                    frame_scores.append(score)
-        finally:
-            if previous is not None:
-                previous.scores.clear()
-            # OpenCV may retain working buffers. Never share across clips.
-            _face_local.cascade = None
+        frame_scores, reused = _classify_samples(frames)
 
         log.info("Deepfake sample_ms=%d classify_ms=%d count=%d reused=%d",
                  1000 * (sampled - started), 1000 * (time.monotonic() - sampled),
-                 len(frame_scores), previous.hits if previous is not None else 0)
+                 len(frame_scores), reused)
         if not frame_scores:
             signals["skipped_reason"] = "no scoreable frames"
             return 0, signals
