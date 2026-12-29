@@ -29,16 +29,16 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
             "all_clear": "Open VeriFYD Safety for the authorized all-clear.",
             "school_media": "Incoming school communication. Open VeriFYD Safety to listen."}[category]
     key = hashlib.sha256((("all_clear:" + tag) if category == "all_clear" else tag).encode()).hexdigest()
-    urgent = category == "urgent"
+    time_sensitive = category in {"urgent", "all_clear"}
     aps = {"alert": {"title": "VeriFYD Safety — DISTRICT DRILL" if category == "drill" else "VeriFYD Safety", "body": text}, "sound": "default",
-           "interruption-level": "time-sensitive" if urgent else "active"}
+           "interruption-level": "time-sensitive" if time_sensitive else "active"}
     # iOS falls back to its default sound if an older app lacks the resource.
     # Keep routine messages and Android delivery unchanged.
     if category == "urgent":
         aps["sound"] = "verifyd_emergency_v2.wav"
     elif category == "all_clear":
         aps["sound"] = "verifyd_all_clear.wav"
-    if urgent and critical:
+    if category == "urgent" and critical:
         aps.update({"sound": {"critical": 1, "name": "default", "volume": 1.0},
                     "interruption-level": "critical"})
     android = {"priority": "HIGH" if category in {"urgent", "all_clear"} else "NORMAL", "ttl": f"{ttl}s",
@@ -49,7 +49,14 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     if category in {"message","drill"}:
         android["data"]["notice"] = category
     # School broadcasts reuse the original ssbc_ parent tag on an authorized
-    # all-clear. Link only that Android alert without changing either push key.
+    # all-clear. Link only that alert without changing either push key.
     if category == "all_clear" and re.fullmatch(r"verifyd-broadcast-ssbc_[0-9a-f]{32}", tag):
         android["data"]["clears_key"] = hashlib.sha256(tag.encode()).hexdigest()
-    return {"aps": aps}, android
+    apple = {"aps": aps}
+    if time_sensitive:
+        # Only opaque routing data. Never forward an entire provider payload.
+        metadata = {"type": category, "key": key, "expires_at": str(expires_at)}
+        if "clears_key" in android["data"]:
+            metadata["clears_key"] = android["data"]["clears_key"]
+        apple["verifyd_safety"] = metadata
+    return apple, android
