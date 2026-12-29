@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import uuid
+from datetime import date
 from typing import Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query, Response
@@ -19,6 +20,16 @@ from database import get_db
 router = APIRouter(prefix="/shop", tags=["VeriFYD Rewards Shop"])
 FLAG = "VERIFYD_REWARDS_SHOP_ENABLED"
 PUBLIC = "VERIFYD_REWARDS_SHOP_PUBLIC_ENABLED"
+CHAMPION_FLAG = "VERIFYD_REWARDS_CHAMPION_ENABLED"
+CHAMPION_START = "VERIFYD_REWARDS_CHAMPION_START_DATE"
+CHAMPION_POINTS = 5000
+CHAMPION_WEEKS = 28
+CHAMPION_STRETCH_WEEKS = 12
+WEEKLY_REWARD_POINTS = 160
+PREMIUM_SKUS = frozenset(("paddlezlam-pro-set", "spikeball-standard-kit"))
+# Separate review ceiling for the two specifically approved premium SKUs.
+# This is not purchase authority; no purchasing or payments are implemented.
+PREMIUM_LANDED_CAP = 10000
 _READY = False
 _LOCK = threading.Lock()
 CATALOG = {
@@ -109,7 +120,15 @@ CATALOG = {
     "rookie21": dict(name="PaddleZlam Rookie 21", category="Sports", grades="Grades 3–12 (age review required)", points=1500,
         description="One adjustable-string Rookie 21 racket, sold separately; no ball or game set included.",
         supplier="PaddleZlam (your own brand)", cost_range_cents=[999,999], moq=1,
-        source="https://paddlezlam.com/lacrosse-training"),
+        source="https://paddlezlam.com/shop/ultimate-paddlezlam-racket"),
+    "paddlezlam-pro-set": dict(name="Ultimate PaddleZlam Pro Series game set", category="Champion", grades="Grades 4–12 (age review required)", points=CHAMPION_POINTS,
+        description="Champion reward: complete four-player set with four paddles, two balls, two cones, bag and quick guide.",
+        supplier="PaddleZlam (official)", cost_range_cents=[6900,6900], moq=1,
+        source="https://paddlezlam.com/shop/ultimate-paddlezlam"),
+    "spikeball-standard-kit": dict(name="Spikeball Standard Kit (3-ball)", category="Champion", grades="Grades 5–12 (age review required)", points=CHAMPION_POINTS,
+        description="Champion reward: genuine branded roundnet game kit with three balls.",
+        supplier="Spikeball (official)", cost_range_cents=[7499,7499], moq=1,
+        source="https://www.spikeball.com/products/standard-kit-3-ball"),
 }
 # Quoted merchandise prices are research only, not approved stock or landed costs.
 # Every product starts disabled. Prices are versioned in immutable request lines.
@@ -177,8 +196,28 @@ def schema():
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_rewards_shop_v1'))")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_inventory(
                 sku TEXT PRIMARY KEY, stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
-                enabled BOOLEAN NOT NULL DEFAULT FALSE, landed_cents INTEGER CHECK(landed_cents BETWEEN 1 AND 999),
+                enabled BOOLEAN NOT NULL DEFAULT FALSE, landed_cents INTEGER,
                 approved_image TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            # Upgrade the previous $9.99 check to a named, SKU-scoped constraint.
+            # The original check retains the same cap for all other SKUs.
+            cur.execute("""ALTER TABLE verifyd_shop_inventory
+                DROP CONSTRAINT IF EXISTS verifyd_shop_inventory_landed_cents_check""")
+            cur.execute("""DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='verifyd_shop_landed_cap_v2'
+                    AND conrelid='verifyd_shop_inventory'::regclass) THEN
+                    ALTER TABLE verifyd_shop_inventory ADD CONSTRAINT verifyd_shop_landed_cap_v2 CHECK
+                    (landed_cents BETWEEN 1 AND CASE WHEN sku IN ('paddlezlam-pro-set','spikeball-standard-kit') THEN 10000 ELSE 999 END);
+                END IF;
+            END $$""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_champion_program(
+                singleton BOOLEAN PRIMARY KEY CHECK(singleton),
+                start_date DATE NOT NULL CHECK(EXTRACT(ISODOW FROM start_date)=1))""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_champion_weeks(
+                identity_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                week_start DATE NOT NULL CHECK(EXTRACT(ISODOW FROM week_start)=1),
+                stretch BOOLEAN NOT NULL, points INTEGER NOT NULL CHECK(points=160),
+                credited_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY(identity_id,week_start))""")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_requests(
                 request_id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
                 idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -196,7 +235,10 @@ def schema():
                 event_id TEXT PRIMARY KEY, sku TEXT NOT NULL REFERENCES verifyd_shop_inventory(sku),
                 actor_id TEXT NOT NULL, delta INTEGER NOT NULL, landed_cents INTEGER NOT NULL,
                 enabled BOOLEAN NOT NULL, approved_image TEXT NOT NULL,
+                premium_budget_reviewed BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            cur.execute("""ALTER TABLE verifyd_shop_inventory_events
+                ADD COLUMN IF NOT EXISTS premium_budget_reviewed BOOLEAN NOT NULL DEFAULT FALSE""")
             # Account deletion must not be blocked or strand reserved inventory.
             cur.execute("""CREATE OR REPLACE FUNCTION verifyd_shop_release_on_delete()
                 RETURNS trigger LANGUAGE plpgsql AS $$
@@ -222,15 +264,85 @@ def schema():
         _READY = True
 
 
+def champion_start(cur):
+    # All users use the same reviewed program start. Once stored, changing the
+    # launch environment variable cannot backdate or reset it.
+    if not _flag(CHAMPION_FLAG):
+        return None
+    try:
+        configured = date.fromisoformat(os.getenv(CHAMPION_START,""))
+    except ValueError:
+        return None
+    if configured.weekday() != 0:
+        return None
+    cur.execute("SELECT start_date FROM verifyd_shop_champion_program WHERE singleton=TRUE")
+    row=cur.fetchone()
+    if not row:
+        cur.execute("""INSERT INTO verifyd_shop_champion_program(singleton,start_date)
+            VALUES(TRUE,%s) ON CONFLICT(singleton) DO NOTHING""",(configured,))
+        cur.execute("SELECT start_date FROM verifyd_shop_champion_program WHERE singleton=TRUE")
+        row=cur.fetchone()
+    persisted=row["start_date"]
+    # Fail closed for new credits/redemptions on configuration mismatch.
+    return persisted if persisted == configured else None
+
+
+def week_qualification(assignments, games, advanced_games):
+    qualified = assignments >= 3 or (assignments >= 2 and games >= 1)
+    stretch = qualified and (assignments >= 4 or (assignments >= 2 and advanced_games >= 1))
+    return qualified, stretch
+
+
+def sync_champion(cur,user):
+    """Credit only finished New York weeks of actual server-issued awards.
+    Existing rank awards are unique per challenge and identity. No clinical
+    outcomes, grades, client claims, logins, or time-on-device qualify.
+    The primary key makes parallel refreshes/replays credit each week once.
+    """
+    start=champion_start(cur)
+    if start is None:
+        return False
+    cur.execute("""SELECT date_trunc('week',created_at AT TIME ZONE 'America/New_York')::date AS week_start,
+        COUNT(*) FILTER(WHERE kind='challenge' AND
+            ((challenge_id LIKE 'classroom:%%' AND evidence_ref LIKE 'classroom-review:%%')
+              OR (challenge_id LIKE 'homework:%%' AND evidence_ref LIKE 'verified-homework:%%'))) AS assignments,
+        COUNT(*) FILTER(WHERE kind='game' AND
+            ((challenge_id LIKE 'arcade-%%' AND evidence_ref LIKE 'arcade-session:%%')
+              OR (challenge_id LIKE 'mission:%%' AND evidence_ref LIKE 'ranked-mission-session:%%'))) AS games,
+        COUNT(*) FILTER(WHERE kind='game' AND
+            ((challenge_id LIKE 'arcade-%%' AND evidence_ref LIKE 'arcade-session:%%'
+              AND (challenge_id LIKE '%%-explorer' OR challenge_id LIKE '%%-expert'))
+             OR (challenge_id LIKE 'mission:%%' AND evidence_ref LIKE 'ranked-mission-session:%%'
+              AND (challenge_id LIKE '%%:explorer' OR challenge_id LIKE '%%:expert')))) AS advanced_games
+        FROM verifyd_circle_rank_awards
+        WHERE identity_id=%s AND created_at >= (%s::date::timestamp AT TIME ZONE 'America/New_York')
+          AND created_at < (date_trunc('week',NOW() AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York')
+        GROUP BY 1 ORDER BY 1""", (user,start))
+    for row in cur.fetchall():
+        qualified,stretch=week_qualification(row["assignments"],row["games"],row["advanced_games"])
+        if qualified:
+            cur.execute("""INSERT INTO verifyd_shop_champion_weeks(identity_id,week_start,stretch,points)
+                VALUES(%s,%s,%s,%s) ON CONFLICT(identity_id,week_start) DO NOTHING""",
+                (user,row["week_start"],stretch,WEEKLY_REWARD_POINTS))
+    return True
+
+
 def balance(cur, user):
-    # One statement = one consistent snapshot even while new awards are earned.
+    # Lock in the same order for reads that reconcile earned credits and writes
+    # that reserve or return points. This avoids cross-request lock inversion.
+    _lock_user(cur,user)
+    sync_champion(cur,user)
+    # Bonus points are redeemable shop credits, never public rank or Nova points.
+    # Keep credits earned even if the premium program is subsequently paused.
     cur.execute("""SELECT
-        (SELECT COALESCE(SUM(points),0) FROM verifyd_circle_rank_awards WHERE identity_id=%s) AS points_earned,
+        (SELECT COALESCE(SUM(points),0) FROM verifyd_circle_rank_awards WHERE identity_id=%s) AS rank_points,
+        (SELECT COALESCE(SUM(points),0) FROM verifyd_shop_champion_weeks WHERE identity_id=%s) AS shop_bonus_points,
         COALESCE(SUM(points) FILTER (WHERE status IN ('requested','approved')),0) AS points_reserved,
         COALESCE(SUM(points) FILTER (WHERE status='fulfilled'),0) AS points_spent
-        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,user))
+        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,user,user))
     data = {k:int(v) for k,v in cur.fetchone().items()}
-    return summarize(**data)
+    return {**summarize(data["rank_points"]+data["shop_bonus_points"], data["points_reserved"], data["points_spent"]),
+            "rank_points":data["rank_points"],"shop_bonus_points":data["shop_bonus_points"]}
 
 
 def summarize(points_earned, points_reserved, points_spent):
@@ -238,6 +350,33 @@ def summarize(points_earned, points_reserved, points_spent):
     return dict(points_earned=points_earned, points_reserved=points_reserved,
                 points_spent=points_spent, points_used=used,
                 points_available=max(0, points_earned-used))
+
+
+def champion_goals(weeks,stretch,claims,available,enabled):
+    # Each reserved/fulfilled premium set consumes one journey. Cancellation or
+    # decline releases the attempt. A second set needs another 28/12 weeks.
+    goal_weeks=CHAMPION_WEEKS*(claims+1)
+    goal_stretch=CHAMPION_STRETCH_WEEKS*(claims+1)
+    return dict(enabled=enabled, qualifying_weeks=weeks, stretch_weeks=stretch,
+                claimed_sets=claims, qualifying_weeks_required=goal_weeks,
+                stretch_weeks_required=goal_stretch, points_required=CHAMPION_POINTS,
+                weekly_bonus=WEEKLY_REWARD_POINTS,
+                unlocked=bool(enabled and weeks>=goal_weeks and stretch>=goal_stretch),
+                ready=bool(enabled and weeks>=goal_weeks and stretch>=goal_stretch and available>=CHAMPION_POINTS))
+
+
+def champion_progress(cur,user,available):
+    # balance() has already reconciled the completed weeks in this transaction.
+    start=champion_start(cur)
+    cur.execute("""SELECT COUNT(*) AS weeks,COUNT(*) FILTER(WHERE stretch) AS stretch
+        FROM verifyd_shop_champion_weeks WHERE identity_id=%s""",(user,))
+    weeks=cur.fetchone()
+    cur.execute("""SELECT COALESCE(SUM((item->>'quantity')::integer),0) AS claims
+        FROM verifyd_shop_requests r CROSS JOIN LATERAL jsonb_array_elements(r.items) item
+        WHERE r.identity_id=%s AND r.status IN ('requested','approved','fulfilled')
+        AND item->>'sku' IN ('paddlezlam-pro-set','spikeball-standard-kit')""",(user,))
+    return champion_goals(int(weeks["weeks"]),int(weeks["stretch"]),int(cur.fetchone()["claims"]),
+                          available,start is not None)
 
 
 def _lock_user(cur, user):
@@ -278,6 +417,8 @@ def normalize(items):
         lines[item.sku] = item.quantity
     if not lines or sum(lines.values()) > CART_MAX:
         fail(422,"cart_limit")
+    if PREMIUM_SKUS.intersection(lines) and (len(lines)!=1 or sum(lines.values())!=1):
+        fail(422,"one_champion_reward_per_request")
     return dict(sorted(lines.items()))
 
 
@@ -302,15 +443,18 @@ def catalog(response: Response, authorization: str | None = Header(None)):
         cur = conn.cursor()
         cur.execute("SELECT sku,stock,enabled,approved_image,landed_cents FROM verifyd_shop_inventory ORDER BY sku")
         rows = {r["sku"]:r for r in cur.fetchall()}
+        wallet=balance(cur,user)
+        champion=champion_progress(cur,user,wallet["points_available"])
         products = []
         for sku, d in CATALOG.items():
             row = rows.get(sku,{})
             img = row.get("approved_image")
             products.append(dict(sku=sku,name=d["name"],category=d["category"],grades=d["grades"],description=d["description"],
-                            points=d["points"],image=img,
+                            points=d["points"],image=img,premium=sku in PREMIUM_SKUS,
                             available=bool(row.get("enabled") and row.get("stock",0)>0 and
-                                           img and row.get("landed_cents"))))
-        return dict(products=products, balance=balance(cur,user), cart_max=CART_MAX,
+                                           img and row.get("landed_cents") and
+                                           (sku not in PREMIUM_SKUS or champion["ready"]))))
+        return dict(products=products, balance=wallet, champion=champion, cart_max=CART_MAX,
                     request_only=True, fulfillment="manual_review")
 
 
@@ -325,7 +469,8 @@ def me(response: Response, authorization: str | None = Header(None),
                        WHERE identity_id=%s ORDER BY created_at DESC,request_id LIMIT %s OFFSET %s""",
                     (user,limit,offset))
         requests = [dict(r) for r in cur.fetchall()]
-        return dict(balance=balance(cur,user),requests=requests)
+        wallet=balance(cur,user)
+        return dict(balance=wallet,champion=champion_progress(cur,user,wallet["points_available"]),requests=requests)
 
 
 @router.post("/requests",status_code=202)
@@ -346,7 +491,11 @@ def submit(payload: Cart, response: Response, authorization: str | None = Header
                 fail(409,"request_key_conflict")
             return dict(request=_receipt(existing),balance=balance(cur,user),replayed=True)
         total = sum(CATALOG[s]["points"] * q for s,q in lines.items())
-        if total > balance(cur,user)["points_available"]:
+        wallet=balance(cur,user)
+        if PREMIUM_SKUS.intersection(lines):
+            if not champion_progress(cur,user,wallet["points_available"])["unlocked"]:
+                fail(409,"champion_milestone_locked")
+        if total > wallet["points_available"]:
             fail(409,"insufficient_points")
         # Limit outstanding requests, including approved, to avoid hoarding stock.
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests WHERE identity_id=%s
@@ -442,7 +591,8 @@ def review(rid: uuid.UUID,payload: Review,response: Response,authorization: str 
 class Inventory(Strict):
     adjustment_key: uuid.UUID
     delta: int = Field(ge=-100,le=100,strict=True)
-    landed_cents: int = Field(ge=1,le=999,strict=True)
+    landed_cents: int = Field(ge=1,le=PREMIUM_LANDED_CAP,strict=True)
+    premium_budget_reviewed: bool = False
     enabled: bool
     approved_image: str = Field(max_length=180)
     supplier_and_safety_reviewed: Literal[True]
@@ -465,6 +615,11 @@ def inventory(sku: str,payload: Inventory,response: Response,authorization: str 
     response.headers["Cache-Control"]="no-store"
     if sku not in CATALOG or not IMAGE_RE.fullmatch(payload.approved_image):
         fail(422,"invalid_product_or_image")
+    if sku in PREMIUM_SKUS:
+        if not payload.premium_budget_reviewed:
+            fail(422,"premium_budget_review_required")
+    elif payload.landed_cents>999:
+        fail(422,"ordinary_reward_cost_cap")
     from pathlib import Path
     if not (Path(__file__).parent / payload.approved_image.lstrip("/")).is_file():
         fail(422,"approved_image_missing")
@@ -477,8 +632,8 @@ def inventory(sku: str,payload: Inventory,response: Response,authorization: str 
         cur.execute("SELECT * FROM verifyd_shop_inventory_events WHERE event_id=%s",(str(payload.adjustment_key),))
         previous=cur.fetchone()
         if previous:
-            expected=(sku,actor,payload.delta,payload.landed_cents,payload.enabled,payload.approved_image)
-            actual=tuple(previous[x] for x in ("sku","actor_id","delta","landed_cents","enabled","approved_image"))
+            expected=(sku,actor,payload.delta,payload.landed_cents,payload.enabled,payload.approved_image,payload.premium_budget_reviewed)
+            actual=tuple(previous[x] for x in ("sku","actor_id","delta","landed_cents","enabled","approved_image","premium_budget_reviewed"))
             if expected != actual: fail(409,"adjustment_key_conflict")
             cur.execute("SELECT * FROM verifyd_shop_inventory WHERE sku=%s",(sku,))
             return {"product":dict(cur.fetchone()),"replayed":True}
@@ -490,7 +645,7 @@ def inventory(sku: str,payload: Inventory,response: Response,authorization: str 
                     (stock,payload.enabled,payload.landed_cents,payload.approved_image,sku))
         row=cur.fetchone()
         cur.execute("""INSERT INTO verifyd_shop_inventory_events
-                    (event_id,sku,actor_id,delta,landed_cents,enabled,approved_image)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s)""",
-                    (str(payload.adjustment_key),sku,actor,payload.delta,payload.landed_cents,payload.enabled,payload.approved_image))
+                    (event_id,sku,actor_id,delta,landed_cents,enabled,approved_image,premium_budget_reviewed)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (str(payload.adjustment_key),sku,actor,payload.delta,payload.landed_cents,payload.enabled,payload.approved_image,payload.premium_budget_reviewed))
         return {"product":dict(row)}

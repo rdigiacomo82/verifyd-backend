@@ -59,12 +59,21 @@ function ShopSession({identityKey,token,apiBase,profileOnly}) {
   },[token,root,profileOnly]); // key resets on account switch
   const products=catalog?.products||[];
   const count=Object.values(cart).reduce((a,b)=>a+b,0);
+  const champion=account?.champion || catalog?.champion;
+  const premiumInCart=products.some(p=>p.premium&&cart[p.sku]);
+  const canAdd=p=>p.available&&!sending&&!uncertain&&count<catalog.cart_max&&
+    (p.premium ? count===0 : !premiumInCart&&(cart[p.sku]||0)<3);
   const total=products.reduce((a,p)=>a+p.points*(cart[p.sku]||0),0);
   const enough=account&&total<=account.balance.points_available;
   function change(sku,delta){
     if(busy.current||pending.current)return;
+    const product=products.find(p=>p.sku===sku);
+    if(delta>0&&(!product||!canAdd(product)))return;
     setCart(old=>{const q=(old[sku]||0)+delta;const next={...old};
-      if(q<=0)delete next[sku];else if(q<=3&&Object.values(old).reduce((a,b)=>a+b,0)+delta<=(catalog?.cart_max||5))next[sku]=q;
+      const otherPremium=products.some(p=>p.premium&&old[p.sku]);
+      const oldCount=Object.values(old).reduce((a,b)=>a+b,0);
+      if(q<=0)delete next[sku];else if(q<=(product?.premium?1:3)&&oldCount+delta<=(catalog?.cart_max||5)&&
+        (delta<0||(!product?.premium&&!otherPremium)||(product?.premium&&oldCount===0)))next[sku]=q;
       return next;});
   }
   async function submit(){
@@ -83,7 +92,7 @@ function ShopSession({identityKey,token,apiBase,profileOnly}) {
       if(!live.current||generation.current!==g)return;
       if(e.status===409||e.status===422){
         pending.current=null;
-        setNotice(e.message==="insufficient_points"?"Not enough available points.":e.message==="product_unavailable"?"One or more items are no longer available.":"Request could not be accepted. Check your balance and try again.");
+        setNotice(e.message==="insufficient_points"?"Not enough available points.":e.message==="product_unavailable"?"One or more items are no longer available.":e.message==="champion_milestone_locked"?"The Champion milestone is not yet unlocked.":e.message==="one_champion_reward_per_request"?"Request a Champion game set on its own.":"Request could not be accepted. Check your balance and try again.");
         await refresh();
       }else{
         // Keep exact key and cart. Retrying can only return existing receipt or create once.
@@ -100,18 +109,32 @@ function ShopSession({identityKey,token,apiBase,profileOnly}) {
   }
   if(!identityKey||!token)return null;
   return <section className="vfr-shop" aria-label={profileOnly?"Your reward points":"VeriFYD Rewards Shop"}>
-    {!profileOnly&&<><h2>Rewards Shop</h2><p>Trade earned activity points for school supplies, creative activities and games. Your lifetime trust rank stays the same.</p></>}
+    {!profileOnly&&<><h2>Rewards Shop</h2><p>Trade earned activity points for school supplies, creative activities and games. Your lifetime activity rank stays the same.</p></>}
     {loading&&<p role="status">Loading rewards…</p>}
     {error&&<p role="status">{error} <button onClick={refresh}>Refresh</button></p>}
     {account&&<div className="vfr-balances" aria-label="Your private reward balance">{[
       ["Earned",account.balance.points_earned],["Used",account.balance.points_used],["Available",account.balance.points_available],
       ["Reserved",account.balance.points_reserved],["Fulfilled",account.balance.points_spent]
     ].map(([label,n])=><div key={label}><span>{label}</span><strong>{fmt(n)}</strong></div>)}</div>}
-    {!profileOnly&&catalog&&<><div className="vfr-products">{products.map(p=><article key={p.sku}>
+    {account&&champion&&<section className="vfr-champion" aria-label="Champion reward progress">
+      <h3>Champion · final reward tier</h3>
+      <p>Choose a full PaddleZlam or Spikeball set when you reach all three milestones. Every new set requires another journey.</p>
+      <div className="vfr-progress-list">{[
+        ["Available reward points",account.balance.points_available,champion.points_required],
+        ["Qualifying weeks",champion.qualifying_weeks,champion.qualifying_weeks_required],
+        ["Stretch weeks",champion.stretch_weeks,champion.stretch_weeks_required]
+      ].map(([label,value,goal])=><div key={label}><label>{label}: {fmt(Math.min(value,goal))} / {fmt(goal)}</label>
+        <progress aria-label={label} value={Math.min(value,goal)} max={goal}/></div>)}</div>
+      <p><strong>{!champion.enabled?"Program not active yet":champion.ready?"Milestone reached — check stock":champion.unlocked?"Milestone reached — save your points":"Keep building your progress"}</strong></p>
+      <p>For each completed qualifying week, earn {fmt(champion.weekly_bonus)} extra shop points: 2 verified assignments and 1 verified game, or 3 verified assignments. A stretch week requires 2 assignments and an Explorer/Expert game, or 4 assignments.</p>
+      <p>Weeks count after they finish. Breaks do not reset progress. Shop bonuses do not change your Nova or identity rank.</p>
+      <small>Shop bonus points earned: {fmt(account.balance.shop_bonus_points||0)}</small>
+    </section>}
+    {!profileOnly&&catalog&&<><div className="vfr-products">{products.map(p=><article key={p.sku} className={p.premium?"vfr-premium":undefined}>
       {p.image?<img src={new URL(p.image,apiBase).href} alt={p.name} loading="lazy"/>:<div className="vfr-photo-pending">Product photo pending approval</div>}
       <small>{p.category} · {p.grades}</small><h3>{p.name}</h3><p>{p.description}</p><strong>{fmt(p.points)} points</strong>
-      <button disabled={!p.available||count>=catalog.cart_max||sending||uncertain||(cart[p.sku]||0)>=3}
-        onClick={()=>change(p.sku,1)}>{p.available?"Add to cart":"Not yet available"}</button>
+      <button disabled={!canAdd(p)}
+        onClick={()=>change(p.sku,1)}>{p.available?"Add to cart":p.premium&&!champion?.ready?"Champion reward locked":"Not yet available"}</button>
     </article>)}</div><aside className="vfr-cart"><h3>Your cart ({count})</h3>
       {!count&&<p>Add something you’d like to request.</p>}
       {products.filter(p=>cart[p.sku]).map(p=><div className="vfr-line" key={p.sku}><span>{p.name} × {cart[p.sku]}</span>

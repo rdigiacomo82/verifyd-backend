@@ -55,6 +55,24 @@ class Tests(unittest.TestCase):
             self.assertEqual(shop._owner("Bearer fake"),"pilot")
             with self.assertRaises(HTTPException): shop._owner("Bearer fake",admin=True)
     def test_source_caps(self):
-        self.assertTrue(all(max(d["cost_range_cents"]) < 1000 and d["moq"] <= 10 for d in shop.CATALOG.values()))
+        self.assertTrue(all(max(d["cost_range_cents"]) < 1000 and d["moq"] <= 10 for sku,d in shop.CATALOG.items() if sku not in shop.PREMIUM_SKUS))
+        self.assertEqual(set(shop.PREMIUM_SKUS),{"paddlezlam-pro-set","spikeball-standard-kit"})
+        self.assertTrue(all(shop.CATALOG[s]["points"]==5000 for s in shop.PREMIUM_SKUS))
+    def test_champion_requirements(self):
+        self.assertEqual(shop.week_qualification(2,1,0),(True,False))
+        self.assertEqual(shop.week_qualification(2,1,1),(True,True))
+        self.assertEqual(shop.week_qualification(3,0,0),(True,False))
+        self.assertEqual(shop.week_qualification(4,0,0),(True,True))
+        self.assertEqual(shop.week_qualification(0,100,100),(False,False))
+        self.assertFalse(shop.champion_goals(27,12,0,50000,True)["ready"])
+        self.assertFalse(shop.champion_goals(28,11,0,50000,True)["ready"])
+        self.assertFalse(shop.champion_goals(28,12,0,4999,True)["ready"])
+        self.assertFalse(shop.champion_goals(28,12,0,5000,False)["ready"])
+        self.assertTrue(shop.champion_goals(28,12,0,5000,True)["ready"])
+        self.assertFalse(shop.champion_goals(28,12,1,50000,True)["ready"])
+        self.assertTrue(shop.champion_goals(56,24,1,5000,True)["ready"])
+        for lines in [[shop.Line(sku="paddlezlam-pro-set",quantity=2)],
+                      [shop.Line(sku="spikeball-standard-kit",quantity=1),shop.Line(sku="pencils",quantity=1)]]:
+            with self.assertRaises(HTTPException):shop.normalize(lines)
 
 if __name__=="__main__": unittest.main(verbosity=2)
