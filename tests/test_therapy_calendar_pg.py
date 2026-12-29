@@ -28,6 +28,8 @@ SCHEMA = "therapy_test_" + uuid.uuid4().hex
 CAL = "/trust-voice/calendar/therapy"
 APPTS, ASSIGN, NOTICES = (CAL + "/" + name for name in ("appointments", "assignments", "notices"))
 TASKS = "/trust-voice/therapy-practice/programs/prog/tasks"
+PRACTICE_API = "/trust-voice/therapy-practice"
+REGISTRATION_API = "/trust-voice/therapy-professionals"
 FLAG = "VERIFYD_THERAPY_CALENDAR_ENABLED"
 PRACTICE = "VERIFYD_CIRCLE_THERAPY_PRACTICE_ENABLED"
 
@@ -35,7 +37,9 @@ PRACTICE = "VERIFYD_CIRCLE_THERAPY_PRACTICE_ENABLED"
 for key in tuple(os.environ):
     if key.startswith("PG") and key != "PGPASSWORD":
         os.environ.pop(key)
-os.environ.update({FLAG: "1", PRACTICE: "1", "VERIFYD_CIRCLE_THERAPY_PROFESSIONAL_IDS": ""})
+os.environ.update({FLAG: "1", PRACTICE: "1", "VERIFYD_CIRCLE_THERAPY_PROFESSIONAL_IDS": "",
+                   "VERIFYD_CIRCLE_THERAPY_REGISTRATION_ENABLED": "1",
+                   "VERIFYD_CIRCLE_THERAPY_ADMIN_IDS": "reviewer"})
 
 
 @contextlib.contextmanager
@@ -69,22 +73,20 @@ def who(auth):
     raise HTTPException(401)
 
 
-professionals = {"therapist", "second"}
 blocked = set()
 push = Mock(side_effect=AssertionError("Unexpected external notification"))
 stub("database", get_db=db)
 stub("trust_voice_messages", _identity_from_bearer=who)
 stub("trust_voice_permissions", ensure_trust_circle_schema=lambda: None)
 stub("trust_voice_blocking", identities_blocked=lambda a, b: (a, b) in blocked)
-stub("trust_voice_therapy_professionals",
-     professional_status=lambda uid: "approved" if uid in professionals else
-     ("revoked" if uid == "therapist" else None))
 stub("trust_voice_push", notify_identity_push=push)
 
+import trust_voice_therapy_professionals as registration
 import trust_voice_therapy_practice as practice
 import verifyd_therapy_calendar as cal
 
 app = FastAPI()
+app.include_router(registration.router)
 app.include_router(practice.router)
 app.include_router(cal.router)
 client = TestClient(app)
@@ -107,10 +109,11 @@ class TherapyCalendarPG(unittest.TestCase):
             cur.execute("CREATE SCHEMA " + SCHEMA)
             cur.execute("""CREATE TABLE verifyd_identities(
                 id TEXT PRIMARY KEY, status TEXT, email_verified BOOLEAN)""")
-            for uid in ["therapist", "patient", "other", "second", "inactive", "educator"]:
+            for uid in ["therapist", "patient", "other", "second", "inactive", "educator", "reviewer"]:
                 cur.execute("INSERT INTO verifyd_identities VALUES(%s,%s,TRUE)",
                             (uid, "inactive" if uid == "inactive" else "active"))
         cls.addClassCleanup(cls.remove_schema)
+        registration._schema()
         practice._schema()
         cal.schema()
         with db() as conn:
@@ -127,11 +130,20 @@ class TherapyCalendarPG(unittest.TestCase):
 
     def setUp(self):
         blocked.clear()
-        professionals.add("therapist")
         push.reset_mock()
         self.addCleanup(push.assert_not_called)
         with db() as conn:
-            conn.cursor().execute("TRUNCATE verifyd_therapy_calendar_jobs, verifyd_therapy_tasks CASCADE")
+            cur = conn.cursor()
+            cur.execute("""TRUNCATE verifyd_therapy_calendar_jobs, verifyd_therapy_tasks,
+                verifyd_therapy_professional_applications, verifyd_therapy_professional_notices,
+                verifyd_therapy_professional_decisions CASCADE""")
+            cur.execute("DELETE FROM verifyd_therapy_programs WHERE program_id <> 'prog'")
+            cur.execute("UPDATE verifyd_identities SET email_verified=TRUE WHERE id='educator'")
+            cur.execute("""INSERT INTO verifyd_therapy_professional_applications
+                (identity_id, display_name, professional_role, license_jurisdiction, licensing_board,
+                 license_number, status, applicant_adult_attested_at, applicant_no_phi_ack_at)
+                SELECT id, id, 'Occupational Therapist', 'Test', 'Test Board', 'TEST-001',
+                    'approved', NOW(), NOW() FROM verifyd_identities WHERE id IN ('therapist','second')""")
 
     def request(self, method, path, user="patient", body=None, status=200):
         headers = {"Authorization": "Bearer " + user} if user else {}
@@ -161,8 +173,8 @@ class TherapyCalendarPG(unittest.TestCase):
             record = cur.fetchone()
             return record["state"], record["notices"]
 
-    def draft(self):
-        task = self.request("POST", TASKS, "therapist", {
+    def draft(self, tasks=TASKS, owner="therapist"):
+        task = self.request("POST", tasks, owner, {
             "title": "Practice sample", "instructions": "Synthetic activity",
             "recipient_ids": ["patient"], "due_at": when(120)})
         self.assertEqual(task["status"], "draft")
@@ -170,6 +182,26 @@ class TherapyCalendarPG(unittest.TestCase):
 
     def schedule(self, path, at=10):
         return self.request("PUT", path, "therapist", {"program_id": "prog", "release_at": when(at)})
+
+    def educational_draft(self, owner="educator"):
+        group = self.request("POST", PRACTICE_API + "/educational-programs", owner, {
+            "title": "Reading exercises", "organizer_role": "Caregiver", "terms_version": "education-v1",
+            "adult_attestation": True, "disclaimer_accepted": True})
+        pid = group["program_id"]
+        with db() as conn:
+            conn.cursor().execute("""INSERT INTO verifyd_therapy_members(program_id,client_id)
+                VALUES(%s,'patient'),(%s,'other')""", (pid, pid))
+        tasks = PRACTICE_API + "/programs/" + pid + "/tasks"
+        tid, path = self.draft(tasks, owner)
+        return tasks, tid, path, {"program_id": pid, "release_at": when(20)}
+
+    def apply_for_review(self):
+        result = self.request("POST", REGISTRATION_API + "/apply", "educator", {
+            "display_name": "Synthetic Applicant", "professional_role": "Occupational Therapist",
+            "license_jurisdiction": "Test", "licensing_board": "Test Board", "license_number": "TEST-002",
+            "adult_attestation": True, "no_patient_data_acknowledgment": True,
+            "truthful_information_acknowledgment": True}, 202)
+        self.assertEqual(result["status"], "pending")
 
     def test_authentication_and_feature_switch(self):
         for path in (APPTS, ASSIGN, NOTICES):
@@ -204,20 +236,89 @@ class TherapyCalendarPG(unittest.TestCase):
         teacher = self.request("GET", health, "educator")
         self.assertTrue(teacher["educational_can_create"])
         self.assertFalse(teacher["professional_can_manage"])
-        self.request("GET", ASSIGN, "educator", status=403)
+        self.assertEqual(self.request("GET", ASSIGN, "educator")["events"], [])
+        self.request("POST", PRACTICE_API + "/programs", "educator", {"title": "Restricted"}, 403)
+        terms = {"title": "Educational", "organizer_role": "Caregiver", "terms_version": "education-v1",
+                 "adult_attestation": True, "disclaimer_accepted": True}
+        for invalid in ({"adult_attestation": False}, {"disclaimer_accepted": False},
+                        {"terms_version": "invalid"}):
+            self.request("POST", PRACTICE_API + "/educational-programs", "educator",
+                         {**terms, **invalid}, 422)
         _, path = self.draft()
         body = {"program_id": "prog", "release_at": when(20)}
-        self.request("PUT", path, "educator", body, 403)
-        # Even an approved professional cannot schedule a Therapy release for
-        # a group that they operate in an educational role.
+        self.request("PUT", path, "educator", body, 404)
+
+    def test_pending_review_allows_own_exercises_without_professional_status(self):
+        tasks, tid, path, body = self.educational_draft()
+        self.apply_for_review()
+        self.assertFalse(self.request("GET", PRACTICE_API + "/health", "educator")["professional_can_manage"])
+        self.request("POST", PRACTICE_API + "/programs", "educator", {"title": "Restricted"}, 403)
+        self.request("PUT", path, "therapist", body, 404)
+        self.request("PUT", path, "other", body, 404)
+        jid = self.request("PUT", path, "educator", body)["job_id"]
+        self.assertEqual([r["task_id"] for r in self.request("GET", ASSIGN, "educator")["events"]], [tid])
+        self.assertEqual(self.request("GET", ASSIGN, "therapist")["events"], [])
+        self.assertEqual(self.request("GET", ASSIGN, "patient")["events"], [])
+        self.assertEqual(self.request("GET", tasks)["tasks"], [])
+        self.assertEqual(self.request("GET", NOTICES)["notices"], [])
+        self.due(jid)
+        cal.tick()
+        cal.tick()
+        self.assertEqual(self.job(jid), ("released", 1))
+        self.assertEqual([t["task_id"] for t in self.request("GET", tasks)["tasks"]], [tid])
+        self.assertEqual([n["task_id"] for n in self.request("GET", NOTICES)["notices"]], [tid])
+        self.assertEqual(self.request("GET", tasks, "other")["tasks"], [])
+        self.assertEqual(self.request("GET", NOTICES, "other")["notices"], [])
+        self.assertEqual(registration.professional_status("educator"), "pending")
+
+    def test_educational_schedule_can_be_changed_and_cancelled_by_owner_only(self):
+        for owner in ("educator", "therapist"):
+            with self.subTest(owner=owner):
+                tasks, _, path, body = self.educational_draft(owner)
+                jid = self.request("PUT", path, owner, body)["job_id"]
+                body["release_at"] = when(40)
+                self.assertEqual(self.request("PUT", path, owner, body)["job_id"], jid)
+                self.request("DELETE", path, "other", status=409)
+                self.assertTrue(self.request("DELETE", path, owner)["cancelled"])
+                self.due(jid)
+                cal.tick()
+                self.assertEqual(self.job(jid), ("cancelled", 0))
+                task, = self.request("GET", tasks, owner)["tasks"]
+                self.assertEqual(task["status"], "draft")
+                self.assertIsNone(task["scheduled_release_at"])
+
+    def test_educational_suspension_prevents_changes_and_release(self):
+        _, _, path, body = self.educational_draft()
+        jid = self.request("PUT", path, "educator", body)["job_id"]
         with db() as conn:
-            conn.cursor().execute("""INSERT INTO verifyd_therapy_educational_groups
-                (program_id,organizer_role,terms_version) VALUES('prog','Educator','test')""")
-        try:
-            self.request("PUT", path, "therapist", body, 403)
-        finally:
-            with db() as conn:
-                conn.cursor().execute("DELETE FROM verifyd_therapy_educational_groups WHERE program_id='prog'")
+            conn.cursor().execute("""UPDATE verifyd_therapy_educational_groups SET suspended=TRUE
+                WHERE program_id=%s""", (body["program_id"],))
+        self.assertEqual(self.request("GET", ASSIGN, "educator")["events"], [])
+        self.request("PUT", path, "educator", body, 404)
+        self.due(jid)
+        cal.tick()
+        self.assertEqual(self.job(jid), ("blocked", 0))
+
+    def test_educational_rejection_and_loss_of_email_verification_block_release(self):
+        for reason in ("unverified", "rejected"):
+            with self.subTest(reason=reason):
+                _, _, path, body = self.educational_draft()
+                jid = self.request("PUT", path, "educator", body)["job_id"]
+                if reason == "unverified":
+                    with db() as conn:
+                        conn.cursor().execute("UPDATE verifyd_identities SET email_verified=FALSE WHERE id='educator'")
+                else:
+                    self.apply_for_review()
+                    self.request("POST", REGISTRATION_API + "/admin/applications/educator/decision",
+                                 "reviewer", {"action": "reject", "reason": "Test rejection"})
+                self.request("GET", ASSIGN, "educator", status=403)
+                self.request("PUT", path, "educator", body, 404)
+                self.due(jid)
+                cal.tick()
+                self.assertEqual(self.job(jid), ("blocked", 0))
+                self.assertEqual(self.request("GET", NOTICES)["notices"], [])
+                with db() as conn:
+                    conn.cursor().execute("UPDATE verifyd_identities SET email_verified=TRUE WHERE id='educator'")
 
     def test_appointment_replay_conflict_and_cross_account_isolation(self):
         start = datetime.now(timezone(timedelta(hours=-5))) + timedelta(hours=1)
@@ -303,7 +404,7 @@ class TherapyCalendarPG(unittest.TestCase):
         _, path = self.draft()
         body = {"program_id": "prog", "release_at": when(20)}
         self.request("PUT", path, None, body, 401)
-        self.request("PUT", path, "patient", body, 403)
+        self.request("PUT", path, "patient", body, 404)
         self.request("PUT", path, "second", body, 404)
         for at in (-1, 150):
             self.request("PUT", path, "therapist", {**body, "release_at": when(at)}, 422)
@@ -345,7 +446,8 @@ class TherapyCalendarPG(unittest.TestCase):
         self.assertEqual(task["status"], "draft")
         self.assertIsNone(task["scheduled_release_at"])
         self.assertEqual(self.schedule(path)["job_id"], jid)
-        professionals.remove("therapist")
+        self.request("POST", REGISTRATION_API + "/admin/applications/therapist/decision",
+                     "reviewer", {"action": "revoke", "reason": "Synthetic revocation"})
         self.due(jid)
         cal.tick()
         self.assertEqual(self.job(jid), ("blocked", 0))
