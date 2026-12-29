@@ -1,5 +1,6 @@
 import React, {useEffect, useRef, useState} from "react";
 import "./RewardsShop.css";
+import {ShippingFields,emptyShipping,validShipping} from "./ShippingFields.jsx";
 
 // Parent supplies its existing verified identity session and trusted API base.
 // Never read/write credentials in local storage, URL parameters, logs or drafts.
@@ -14,6 +15,7 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
   const [catalog,setCatalog] = useState(null);
   const [account,setAccount] = useState(null);
   const [cart,setCart] = useState({});
+  const [shipping,setShipping]=useState(emptyShipping);
   const [notice,setNotice] = useState("");
   const [loading,setLoading] = useState(false);
   const [sending,setSending] = useState(false);
@@ -62,7 +64,7 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
   const count=Object.values(cart).reduce((a,b)=>a+b,0);
   const champion=account?.champion || catalog?.champion;
   const premiumInCart=products.some(p=>p.premium&&cart[p.sku]);
-  const canAdd=p=>p.available&&!sending&&!uncertain&&count<catalog.cart_max&&
+  const canAdd=p=>p.available&&!sending&&!uncertain&&catalog.shipping_available&&count<catalog.cart_max&&
     (p.premium ? count===0 : !premiumInCart&&(cart[p.sku]||0)<3);
   const total=products.reduce((a,p)=>a+p.points*(cart[p.sku]||0),0);
   const enough=account&&total<=account.balance.points_available;
@@ -77,23 +79,25 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
         (delta<0||(!product?.premium&&!otherPremium)||(product?.premium&&oldCount===0)))next[sku]=q;
       return next;});
   }
+  const minor=!!catalog?.guardian_review_required;
+  const shippingReady=minor||validShipping(shipping);
   async function submit(){
-    if(busy.current||(!pending.current&&(!count||!enough||!catalog)))return;
-    if(!pending.current)pending.current={request_key:crypto.randomUUID(),items:Object.entries(cart).map(([sku,quantity])=>({sku,quantity}))};
+    if(busy.current||(!pending.current&&(!count||!enough||!catalog?.shipping_available||!shippingReady)))return;
+    if(!pending.current)pending.current={request_key:crypto.randomUUID(),items:Object.entries(cart).map(([sku,quantity])=>({sku,quantity})),...(minor?{}:{shipping:{...shipping}})};
     busy.current=true;setSending(true);setNotice("");setUncertain(false);
     const g=generation.current;
     try {
       const data=await api("/requests",{method:"POST",body:JSON.stringify(pending.current)});
       if(!live.current||generation.current!==g)return;
       setNotice("Request received. "+fmt(data.request.points)+" points reserved. No payment was charged.");
-      setCart({});pending.current=null;
+      setCart({});setShipping(emptyShipping());pending.current=null;
       setAccount(v=>v?{...v,balance:data.balance}:v);
       await refresh();
     } catch(e){
       if(!live.current||generation.current!==g)return;
       if(e.status===409||e.status===422){
         pending.current=null;
-        setNotice(e.message==="insufficient_points"?"Not enough available points.":e.message==="product_unavailable"?"One or more items are no longer available.":e.message==="champion_milestone_locked"?"The Champion milestone is not yet unlocked.":e.message==="one_champion_reward_per_request"?"Request a Champion game set on its own.":"Request could not be accepted. Check your balance and try again.");
+        setNotice(e.message==="insufficient_points"?"Not enough available points.":e.message==="product_unavailable"?"One or more items are no longer available.":e.message==="champion_milestone_locked"?"The Champion milestone is not yet unlocked.":e.message==="daily_request_limit"?"Daily request limit reached. Try again after 24 hours.":e.message==="one_champion_reward_per_request"?"Request a Champion game set on its own.":"Request could not be accepted. Check your balance and try again.");
         await refresh();
       }else{
         // Keep exact key and cart. Retrying can only return existing receipt or create once.
@@ -110,7 +114,7 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
   }
   async function optOut(){
     if(busy.current||pending.current)return;busy.current=true;setSending(true);
-    try{await api("/k12/opt-out",{method:"POST"});if(live.current){setAccount(null);setCatalog(null);setCart({});setNotice("Participation stopped. Unfulfilled requests were released.");onOptOut?.();}}
+    try{await api("/k12/opt-out",{method:"POST"});if(live.current){setAccount(null);setCatalog(null);setCart({});setShipping(emptyShipping());setNotice("Participation stopped. Unfulfilled requests were released.");onOptOut?.();}}
     catch{if(live.current){setNotice("Could not confirm withdrawal. Refresh before retrying.");await refresh();}}
     finally{busy.current=false;if(live.current)setSending(false);}
   }
@@ -147,8 +151,9 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
       {products.filter(p=>cart[p.sku]).map(p=><div className="vfr-line" key={p.sku}><span>{p.name} × {cart[p.sku]}</span>
         <button aria-label={"Remove one "+p.name} disabled={sending||uncertain} onClick={()=>change(p.sku,-1)}>−</button></div>)}
       <p><strong>{fmt(total)} points</strong>{account&&" · "+fmt(Math.max(0,account.balance.points_available-total))+" left if requested"}</p>
-      <p>Requests reserve points immediately. Fulfillment is subject to stock and manual approval. No payment or shipping details are collected here.{catalog.guardian_review_required&&" A verified guardian must also approve each request."}</p>
-      <button disabled={sending||(!uncertain&&(!count||!enough||loading))} onClick={submit}>{uncertain?"Retry same request":sending?"Submitting…":"Submit purchase request"}</button>
+      <p>Requests reserve points immediately. Fulfillment is subject to stock and manual approval. No payment is collected.</p>
+      {!catalog.shipping_available?<p>Shipping is not available yet.</p>:minor?<p>Your verified guardian will enter their shipping details and approve this request. Do not enter your own address.</p>:count>0&&<ShippingFields value={shipping} onChange={setShipping} disabled={sending||uncertain}/>}
+      <button disabled={sending||(!uncertain&&(!count||!enough||loading||!catalog.shipping_available||!shippingReady))} onClick={submit}>{uncertain?"Retry same request":sending?"Submitting…":"Submit purchase request"}</button>
       <p role="status" aria-live="polite">{notice}</p></aside></>}
     {!profileOnly&&account&&<><h3>My requests</h3>{!account.requests.length&&<p>No requests yet.</p>}
       {account.requests.map(r=><article className="vfr-request" key={r.request_id}><strong>{r.guardian_approval_required&&r.status==="requested"?"Awaiting guardian approval":labels[r.status]||r.status}</strong>
