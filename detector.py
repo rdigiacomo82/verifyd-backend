@@ -63,37 +63,61 @@ def _frequency_score(gray: np.ndarray) -> float:
     return float(high_freq / total)
 
 
-def _dct_grid_artifact(gray: np.ndarray, block_size: int = 8, *, optimize_visual=False) -> float:
+def _dct_grid_artifact(gray: np.ndarray, block_size: int = 8, *, optimize_visual=False,
+                       previous_blocks=None) -> float:
     h, w = gray.shape
     bh = (h // block_size) * block_size
     bw = (w // block_size) * block_size
     if bh < block_size * 2 or bw < block_size * 2:
         return 1.0
-    crop = gray[:bh, :bw].astype(np.float32)
+    crop = gray[:bh, :bw]
     # Keep OpenCV's per-block transform and the original double-counted corners.
     n = block_size
-    blocks = crop.reshape(bh // n, n, bw // n, n).transpose(0, 2, 1, 3).reshape(-1, n, n)
+    raw = crop.reshape(bh // n, n, bw // n, n).transpose(0, 2, 1, 3).reshape(-1, n, n)
+    blocks = raw.astype(np.float32)
     coeff = np.empty_like(blocks)
     # On low-detail frames many 8x8 blocks repeat exactly. Use the full
     # block bytes, not a similarity score. Keep each block's original place
     # in the reduction. A sparse probe avoids bookkeeping on busy frames.
+    eligible = optimize_visual and n == 8 and 64 <= len(blocks) <= 4096
+    temporal = eligible and previous_blocks is not None and gray.dtype == np.uint8
     reuse = False
-    if optimize_visual and n == 8 and 64 <= len(blocks) <= 4096:
-        probe = blocks[::13]
-        reuse = len({src.tobytes() for src in probe}) * 4 <= len(probe) * 3
+    if eligible:
+        probe = raw[::13] if temporal else blocks[::13]
+        distinct = {src.tobytes() for src in probe}
+        # Busy frames stay on the original direct path. An unchanged detailed
+        # scene can still qualify on the next sample via its matching probe.
+        missing = distinct.difference(previous_blocks.get("probe", ())) if temporal else distinct
+        reuse = len(missing) * 4 <= len(probe) * 3
+    seen = None
     if reuse:
+        # Each temporal key includes all 64 original bytes, even trailing zeros.
+        # Build a full index of a busy previous frame only on a matching probe.
+        def block_keys(data):
+            return data.reshape(-1, 64).view("V64").ravel().tolist()
+        old = {}
+        if temporal and len(missing) < len(distinct):
+            old = previous_blocks.get("seen")
+            if old is None:
+                old = dict(zip(block_keys(previous_blocks["raw"]), previous_blocks["coeff"]))
+        keys = block_keys(raw) if temporal else (src.tobytes() for src in blocks)
         seen = {}
-        for src, dst in zip(blocks, coeff):
-            key = src.tobytes()
+        for key, src, dst in zip(keys, blocks, coeff):
             previous = seen.get(key)
             if previous is None:
-                cv2.dct(src, dst)
+                if key in old:
+                    dst[:] = old[key]
+                else:
+                    cv2.dct(src, dst)
                 seen[key] = dst
             else:
                 dst[:] = previous
     else:
         for src, dst in zip(blocks, coeff):
             cv2.dct(src, dst)
+    if temporal:
+        # Replace the entire sample. No pixels or transforms cross clip boundaries.
+        previous_blocks.update(probe=distinct, raw=raw, coeff=coeff, seen=seen)
     values = np.abs(coeff)
     border_vals = np.concatenate((values[:, 0], values[:, -1], values[:, :, 0],
                                   values[:, :, -1]), axis=1).mean(axis=1)
@@ -1009,7 +1033,8 @@ def _silent_clip_streams(video_path):
     return None
 
 
-def detect_ai(video_path: str, *, optimize_visual=False, _retry=False) -> int:
+def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samples=None,
+              review_count=0, sample_dino=False) -> int:
     """
     Analyze video for AI-generation signals.
     Returns 0-100 where HIGH = likely AI, LOW = likely real.
@@ -1100,13 +1125,29 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False) -> int:
     # before any resize. Converting nonsampled frames to BGR isn't needed.
     single_pass = (reuse and not _retry and total_frames >= 20 and
                    os.getenv("VERIFYD_VIDEO_SENSOR_PASS", "1") == "1")
+    previous_blocks = ({} if single_pass and os.getenv("VERIFYD_VIDEO_BLOCK_REUSE", "1") == "1"
+                       else None)
+    # Retain the union of the original, independent samplers only for a
+    # validated silent clip. At most 30 BGR frames. Never export partial reads.
+    wanted, sampled, review_positions = set(), {}, []
+    counts = (12, 6, 8) if sample_dino else (12, 6)
+    if clip_samples is not None:
+        clip_samples.clear()
+        if single_pass and cap.get(cv2.CAP_PROP_POS_FRAMES) == 0:
+            for count in counts:
+                wanted.update(i * (total_frames // count) for i in range(count))
+            if review_count in (4, 6):
+                from gpt_vision import review_frame_indices
+                review_positions = review_frame_indices(total_frames, review_count)
+                wanted.update(review_positions)
     sensor_values, channel_values = [], []
     flow_buffer = None
     log.info("Frame sampling: every %dth frame (fps=%.0f)", _sample_every, fps)
 
     while True:
         if (single_pass and 20 <= frame_count < total_frames and
-                (frame_count + 1) % _sample_every and frame_count not in hf_indices):
+                (frame_count + 1) % _sample_every and frame_count not in hf_indices and
+                frame_count not in wanted):
             try:
                 if cap.grab() and cap.get(cv2.CAP_PROP_POS_FRAMES) == frame_count + 1:
                     frame_count += 1
@@ -1123,6 +1164,9 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False) -> int:
             try:
                 single_pass = (cap.get(cv2.CAP_PROP_POS_FRAMES) == frame_count and
                                frame.shape == (cap_h, cap_w, 3))
+                if single_pass and frame_count - 1 in wanted:
+                    # Untouched decoder output, before the primary resize.
+                    sampled[frame_count - 1] = frame
                 if single_pass and frame_count <= 20:
                     value = _sensor_measurement(frame, True)
                     if value is not None:
@@ -1165,7 +1209,9 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False) -> int:
         edge_pixels = np.count_nonzero(edges_raw)
         edge_counts_temporal.append(float(edge_pixels))
         edge_scores.append(float(edge_pixels / edges_raw.size * 100))
-        dct_grid_scores.append(_dct_grid_artifact(gray, optimize_visual=optimize_visual))
+        dct_grid_scores.append(_dct_grid_artifact(
+            gray, optimize_visual=optimize_visual,
+            previous_blocks=previous_blocks if single_pass else None))
         grad_entropy_scores.append(_gradient_orientation_entropy(gray))
         texture_entropy_scores.append(_local_texture_entropy(gray, compact=reuse))
         color_corr_scores.append(_color_channel_noise_correlation(frame, joint=single_pass))
@@ -2557,4 +2603,9 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False) -> int:
         "clip_height": cap_h,
         "clip_px":     cap_w * cap_h,
     }
+    if single_pass and wanted and sampled.keys() == wanted:
+        for count in counts:
+            clip_samples[count] = [sampled[i * (total_frames // count)] for i in range(count)]
+        if review_positions:
+            clip_samples["vision"] = [sampled[i] for i in review_positions]
     return int(round(ai_score)), signal_context

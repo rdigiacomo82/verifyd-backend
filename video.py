@@ -1224,10 +1224,18 @@ def _shared_clip_plan(video_path, info, second_start):
         "-of", "json", video_path,
     ], capture_output=True, text=True, timeout=5, check=True)
     packets = json.loads(probe.stdout)["packets"]
-    if (probe.stderr or len(packets) != count or packets[0]["pts"] != origin or
+    # The validated time base is 1/N and ffprobe emits integer ticks. Keep
+    # cadence, delay and rounding tests exact without constructing thousands
+    # of intermediate Fractions per phone recording. Never round probe data.
+    if (probe.stderr or len(packets) != count or
+            any(type(p.get(key)) is not int for p in packets
+                for key in ("pts", "dts", "duration")) or packets[0]["pts"] != origin or
             not origin - 16 * step <= packets[0]["dts"] <= origin or
             "K" not in packets[0]["flags"] or any(p["flags"].strip("K_") for p in packets)):
         return decline("packets")
+    ticks = tb.denominator
+    # Inclusive 20–50 ms packet intervals, in whole ticks.
+    min_interval, max_interval = (20 * ticks + 999) // 1000, (50 * ticks) // 1000
     pts = [p["pts"] for p in packets]
     if tail:
         last = max(pts)
@@ -1235,8 +1243,9 @@ def _shared_clip_plan(video_path, info, second_start):
                 any(not 20 <= (end - last) * tb * 1000 <= 50 for end in (duration, nominal))):
             return decline("tail_picture")
     if fixed:
-        if (sorted(pts) != list(range(origin, origin + count * int(step), int(step))) or
-                any(p["duration"] != step or p["dts"] != packets[0]["dts"] + i * step
+        stride = int(step)  # fixed requires step.denominator == 1
+        if (sorted(pts) != list(range(origin, origin + count * stride, stride)) or
+                any(p["duration"] != stride or p["dts"] != packets[0]["dts"] + i * stride
                     for i, p in enumerate(packets))):
             return decline("cadence")
     elif reordered:
@@ -1245,13 +1254,14 @@ def _shared_clip_plan(video_path, info, second_start):
         # decoder timestamps and exact output counts are checked separately.
         display = sorted(pts)
         decode = [p["dts"] for p in packets]
+        max_delay = int(10 * step)
         if (not -5 * step <= decode[0] < 0 or
-                any(not 20 <= (b - a) * tb * 1000 <= 50
+                any(not min_interval <= b - a <= max_interval
                     for seq in (display, decode) for a, b in zip(seq, seq[1:])) or
-                any(not 0 <= t - d <= 10 * step for t, d in zip(pts, decode)) or
-                any(not 20 <= p.get("duration", 0) * tb * 1000 <= 50 for p in packets) or
+                any(not 0 <= t - d <= max_delay for t, d in zip(pts, decode)) or
+                any(not min_interval <= p["duration"] <= max_interval for p in packets) or
                 any(p["pts"] != display[i] for i, p in enumerate(packets) if "K" in p["flags"]) or
-                not 20 <= (stream["duration_ts"] - display[-1]) * tb * 1000 <= 50):
+                not min_interval <= duration - display[-1] <= max_interval):
             return decline("decode_order")
     else:
         # Irregular phone timing is safe only with an exact integer seek and
@@ -1259,7 +1269,7 @@ def _shared_clip_plan(video_path, info, second_start):
         end = origin
         for packet in packets:
             if (packet["pts"] != end or packet["dts"] != end or
-                    not 20 <= packet.get("duration", 0) * tb * 1000 <= 50):
+                    not min_interval <= packet["duration"] <= max_interval):
                 return decline("irregular")
             end += packet["duration"]
         if pts[-1] * tb < Fraction(second_start) + 8:
@@ -1277,7 +1287,8 @@ def _shared_clip_plan(video_path, info, second_start):
                 log.info("Video clip packet end_ticks=%d track_ticks=%d", end, origin + duration)
                 return decline("duration")
             log.info("Video clip verified unsampled HEVC tail correction_ticks=1")
-    if any(((t - shift) * tb * 30).denominator == 2 for t in pts):
+    # A half-frame tie at 30 fps has fractional remainder exactly N/2.
+    if any(2 * (((t - shift) * 30) % ticks) == ticks for t in pts):
         return decline("rounding")
 
     later_key = any("K" in p["flags"] and min(p["pts"], p["dts"]) <= shift
@@ -1390,6 +1401,8 @@ def _independent_avc(video_path, packets, *, hevc=False, verified_fields=False):
 
 def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
     """Decode and Lanczos-scale overlapping windows once, or retry both independently."""
+    import time
+
     def packet_count_ok(path, expected):
         # Only on our own silent, one-packet-per-frame x264 output. Check
         # container count AND bounded raw packet count without re-decoding.
@@ -1415,6 +1428,7 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
     paths = []
     success = False
     try:
+        started = time.monotonic()
         plan = _shared_clip_plan(video_path, info, second_start)
         if plan is None:
             return None
@@ -1446,7 +1460,9 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
             "-map", "[second]", "-t", "8.0", *encoder, paths[1],
             *proof,
         ]
+        encoding = time.monotonic()
         result = subprocess.run(cmd, capture_output=True, timeout=60, check=True)
+        verifying = time.monotonic()
         if result.stderr:
             return None
         if proof and result.stdout != b"".join(b"%d\n" % t for t in expected):
@@ -1471,6 +1487,9 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
             ], capture_output=True, text=True, timeout=5, check=True)
             if check.stderr or check.stdout.strip() != str(expected):
                 return None
+        log.info("Video shared clip timing plan_ms=%d decode_scale_encode_ms=%d verify_ms=%d",
+                 1000 * (encoding - started), 1000 * (verifying - encoding),
+                 1000 * (time.monotonic() - verifying))
         success = True
         return list(zip(paths, offsets))
     except (OSError, subprocess.SubprocessError, LookupError, ValueError, TypeError,

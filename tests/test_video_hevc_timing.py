@@ -56,6 +56,43 @@ class HevcEditList(unittest.TestCase):
         with patch.dict(os.environ, VERIFYD_VIDEO_HEVC_TAIL="0"):
             self.assertIsNone(self.plan())
 
+    def test_exact_integer_interval_boundaries(self):
+        # Preserve contiguity and the end of the third sample, varying
+        # only the first interval across the inclusive 20 and 50 ms limits.
+        first, second, third = self.packets[:3]
+        for duration in (1799, 1800, 4500, 4501):
+            later = 6000 if duration < 3000 else 6600
+            with self.subTest(duration=duration), patch.dict(first, duration=duration), \
+                    patch.dict(second, pts=duration, dts=duration, duration=later-duration), \
+                    patch.dict(third, pts=later, dts=later, duration=self.packets[3]["pts"]-later):
+                self.assertEqual(self.plan() is not None, 1800 <= duration <= 4500)
+
+    def test_half_frame_ties_on_either_side_of_seek(self):
+        # At 90 kHz the seek is 572400 and each 30 fps frame is 3000 ticks.
+        for index, tie in ((1, 3900), (210, 630900)):
+            before, sample, after = self.packets[index-1:index+2]
+            for t in (tie-1, tie, tie+1):
+                with self.subTest(t=t), patch.dict(before, duration=t-before["pts"]), \
+                        patch.dict(sample, pts=t, dts=t, duration=after["pts"]-t):
+                    self.assertEqual(self.plan() is not None, t != tie)
+
+    def test_noninteger_packet_timing_always_declines(self):
+        packet = self.packets[30]
+        for key in ("pts", "dts", "duration"):
+            with self.subTest(key=key), patch.dict(packet, {key: float(packet[key])}):
+                self.assertIsNone(self.plan())
+
+    def test_reorder_delay_bound_is_exact_even_for_fractional_steps(self):
+        # Ten average sample intervals are 30010.836... ticks. Approach
+        # the limit gradually so every individual DTS gap remains valid.
+        expected = self.plan()
+        self.stream["has_b_frames"] = 2
+        for i, packet in enumerate(self.packets):
+            packet["dts"] = packet["pts"] - min(6000 + i * 1000, 30010)
+        self.assertEqual(self.plan(), expected)
+        self.packets[-1]["dts"] -= 1
+        self.assertIsNone(self.plan())
+
     def test_no_admission_for_truncated_ambiguous_or_unsupported_inputs(self):
         for field in (dict(duration_ts=1431516), dict(duration_ts=1436000),
                       dict(duration_ts=1433300), dict(field_order="tt"),
