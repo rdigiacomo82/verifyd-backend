@@ -51,7 +51,7 @@ ANALYSIS_SECONDS = float(os.environ.get("VERIFYD_AUDIO_ANALYSIS_SECONDS", "30"))
 MIN_AUDIO_SECONDS = 1.0
 
 
-def analyze_audio(video_path: str, *, on_review=None) -> dict:
+def analyze_audio(video_path: str, *, on_review=None, review=None) -> dict:
     """
     Analyze the audio track of a video or a standalone audio file for synthetic-audio indicators.
 
@@ -102,7 +102,8 @@ def analyze_audio(video_path: str, *, on_review=None) -> dict:
         }
 
     try:
-        result = _analyze_wav(wav_mono, audio_duration, video_duration, on_review=on_review)
+        result = _analyze_wav(wav_mono, audio_duration, video_duration,
+                              on_review=on_review, review=review)
         # Add stereo correlation from a separate short stereo extraction.
         stereo_corr = _stereo_correlation(video_path)
         result["stereo_corr"] = stereo_corr
@@ -198,7 +199,19 @@ def get_audio_contribution(audio_ai_score: int, confidence: str = "low", context
     return int(max(-cap, min(cap, delta)))
 
 
-def _analyze_wav(wav_path: str, audio_duration: float, video_duration: float, *, on_review=None) -> dict:
+def _mono_crossing_rates(y):
+    """Match centered 2048-sample frames with a 512-sample hop, without JIT startup."""
+    if y.ndim != 1 or y.dtype not in (np.float32, np.float64) or not np.isfinite(y).all():
+        raise ValueError("Expected finite mono samples")
+    # Librosa treats values within +/-1e-10 as positive zero, pads with
+    # the edge sample and excludes a crossing at the first index per frame.
+    negative = np.pad(y < np.float64(-1e-10), 1024, mode="edge")
+    frames = np.lib.stride_tricks.sliding_window_view(negative, 2048)[::512]
+    return np.count_nonzero(frames[:, 1:] != frames[:, :-1], axis=1) / 2048.0
+
+
+def _analyze_wav(wav_path: str, audio_duration: float, video_duration: float, *,
+                 on_review=None, review=None) -> dict:
     try:
         import librosa
     except Exception:
@@ -276,7 +289,19 @@ def _analyze_wav(wav_path: str, audio_duration: float, video_duration: float, *,
     else:
         evidence.append(f"Silence distribution measured ({silence_ratio*100:.0f}% low-energy frames)")
 
-    spectral_bw = librosa.feature.spectral_bandwidth(y=y, sr=sr)[0]
+    fast_audio = review is not None and review.fast_audio
+    if fast_audio:
+        try:
+            # Same magnitude spectrum and frame grid as the original calculation.
+            spectral_bw = librosa.feature.spectral_bandwidth(S=stft, sr=sr)[0]
+            zcr = _mono_crossing_rates(y)
+        except (ValueError, AttributeError, TypeError, RuntimeError):
+            fast_audio = False
+    if not fast_audio:
+        spectral_bw = librosa.feature.spectral_bandwidth(y=y, sr=sr)[0]
+        zcr = librosa.feature.zero_crossing_rate(y, frame_length=2048, hop_length=512)[0]
+    if review is not None:
+        log.info("Video audio optimized=%s samples=%d frames=%d", fast_audio, len(y), len(zcr))
     mean_bw = float(np.mean(spectral_bw))
     if mean_bw < 550:
         score_delta += 12
@@ -288,7 +313,6 @@ def _analyze_wav(wav_path: str, audio_duration: float, video_duration: float, *,
         score_delta -= 4
         evidence.append(f"Normal spectral bandwidth ({mean_bw:.0f} Hz)")
 
-    zcr = librosa.feature.zero_crossing_rate(y, frame_length=2048, hop_length=512)[0]
     zcr_cv = float(np.std(zcr) / (np.mean(zcr) + 1e-9)) if len(zcr) else 0.0
     if zcr_cv < 0.18:
         score_delta += 8
@@ -334,7 +358,7 @@ def _analyze_wav(wav_path: str, audio_duration: float, video_duration: float, *,
             "zcr_cv": round(zcr_cv, 4),
             "low_freq_ratio": round(low_ratio, 4),
         },
-        on_review=on_review,
+        on_review=on_review, review=review,
     )
     audio_ai_score, gpt_adjustment = _blend_audio_gpt(base_audio_ai_score, gpt_review)
 
@@ -394,7 +418,8 @@ def _blend_audio_gpt(base_score: int, gpt_review: dict) -> tuple[int, int]:
     return final_score, adjustment
 
 
-def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *, on_review=None) -> dict:
+def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
+                            on_review=None, review=None) -> dict:
     """Ask GPT-4o to review a visual audio forensic panel as a weak second opinion."""
     if not OPENAI_API_KEY:
         return {"available": False, "gpt_audio_score": 0, "reasoning": "GPT audio-spectrogram review unavailable; no API key.", "flags": []}
@@ -443,8 +468,9 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *, on_review=N
             on_review()
         start = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            from video_review import read_review
+            body = read_review(req, timeout=45, review=review, stage="audio")
+            data = json.loads(body.decode("utf-8"))
         finally:
             log.info("Audio review request duration_ms=%d", 1000 * (time.monotonic() - start))
         raw = data["choices"][0]["message"]["content"].strip()

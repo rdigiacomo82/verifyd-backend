@@ -43,13 +43,24 @@ class ScanCommunication(unittest.TestCase):
             return gate.inspect(source.name, video=True, mailbox_factory=lambda: self.box,
                                 clock=lambda: now, sleep=advance)
 
-    @patch.dict(os.environ, VERIFYD_VIDEO_FAST_POLL="1")
+    @patch.dict(os.environ, VERIFYD_VIDEO_FAST_POLL="1", VERIFYD_VIDEO_LATER_POLL="1")
     def test_reschedule_existing_reads(self):
         self.assertEqual(self.inspect(3.2), "no_detection")
-        self.assertEqual(self.reads, [2, 3.3])
+        self.assertEqual(self.reads, [3.3])
         self.assertEqual(self.inspect(4.6, status="blocked"), "blocked")
-        self.assertEqual(self.reads, [2, 3.3, 4.7])
+        self.assertEqual(self.reads, [3.3, 4.7])
         self.box.store.cleanup_completed_job.assert_called_once_with("id")
+        for status in ("blocked", "no_detection"):
+            self.assertEqual(self.inspect(5.124, status=status), status)
+            self.assertEqual(self.reads, [3.3, 4.7, 5.35])
+        self.inspect(5.8)
+        self.assertEqual(self.reads, [3.3, 4.7, 5.35, 6.0])
+        for size in (8*gate.MIB, 16*gate.MIB-1):
+            self.inspect(4.6, size=size)
+            self.assertEqual(self.reads, [2, 3.3, 4.7])
+        with patch.dict(os.environ, VERIFYD_VIDEO_LATER_POLL="0"):
+            self.inspect(5.124)
+            self.assertEqual(self.reads, [2, 3.3, 4.7, 6.0])
         for size in (1024, gate.SMALL + 1):
             self.inspect(3.2, size=size)
             self.assertEqual(self.reads, [0, 2, 4])

@@ -331,7 +331,10 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         import time
         started = time.monotonic()
         overlap = os.getenv("VERIFYD_VIDEO_REVIEW_OVERLAP", "1") == "1"
-        authenticity, label, detail = run_detection_multiclip(tmp_path, overlap_review=overlap)
+        from video_review import upload_review
+        with upload_review() as review:
+            authenticity, label, detail = run_detection_multiclip(
+                tmp_path, overlap_review=overlap, review=review)
         content_credentials_report = _content_credentials_report_for_path(tmp_path, filename, "video")
         ui_text, color, certify = LABEL_UI.get(label, ("VIDEO UNDETERMINED", "blue", False))
         authenticity, label, detail, certify = _apply_content_credentials_ai_override(

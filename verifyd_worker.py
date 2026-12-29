@@ -180,6 +180,13 @@ def _preload_audio_imports() -> bool:
         _ = (librosa.load, librosa.stft, librosa.feature.rms,
              librosa.feature.spectral_bandwidth, librosa.feature.zero_crossing_rate,
              librosa.feature.melspectrogram, librosa.power_to_db)
+        # Resolve the lazy STFT dependencies before RQ forks. No input data,
+        # thread settings or numerical kernels are used in the parent.
+        if os.getenv("VERIFYD_VIDEO_CPU_AUDIO", "1") == "1":
+            import scipy.signal
+            import scipy.fft
+            _ = (scipy.signal.get_window, scipy.fft.rfft)
+            log.info("Video audio spectral imports ready")
     except Exception as exc:
         log.warning("Audio import preload unavailable (%s); using job imports", type(exc).__name__)
         return False

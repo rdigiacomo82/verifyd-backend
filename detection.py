@@ -938,7 +938,7 @@ def _build_content_aware_reasoning(
         )
 
 
-def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
+def run_detection_multiclip(video_path: str, *, overlap_review=False, review=None) -> tuple:
     """
     Multi-clip detection entry point.
     Extracts 1-3 clips from different positions, runs signal detection
@@ -1209,10 +1209,15 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
 
     # Audio uses the original file, independently of selected clip inference.
     # Join both before blending. Never retry a submitted audio request.
+    review_options = {"review": review} if review is not None else {}
+
     def _read_audio_once(on_review=None):
         analyze, contribution = _get_audio_analyzer()
         if analyze and contribution:
-            data = analyze(video_path, on_review=on_review) if on_review else analyze(video_path)
+            if on_review:
+                data = analyze(video_path, on_review=on_review, **review_options)
+            else:
+                data = analyze(video_path, **review_options)
             return data, contribution
         return None, None
 
@@ -1426,7 +1431,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False) -> tuple:
                 f"Signal scores varied significantly ({min(signal_scores)}-{max(signal_scores)}), "
                 f"suggesting mixed content — some segments real, some AI-generated."
             )
-        gpt_result = gpt_vision_score_with_context(all_frames, signal_context)
+        gpt_result = gpt_vision_score_with_context(all_frames, signal_context, **review_options)
 
     # Clean up the frame extraction executor
     try:
