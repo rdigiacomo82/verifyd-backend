@@ -27,6 +27,9 @@ VIDEO_READ_TIMES=(2.0,3.3,4.7,6.0)
 # Replace the early 2s read on larger videos with a check between 4.7
 # and 6s. Same four-read budget and unchanged long-job backoff.
 VIDEO_LATER_READ_TIMES=(3.3,4.7,5.35,6.0)
+# Larger videos can finish just after the 5.35s read. Shift that existing
+# read slightly later without adding polls or reducing the 0.5s minimum gap.
+VIDEO_UPPER_READ_TIMES=(3.3,4.7,5.5,6.0)
 
 def selected(flow):
     return flow in FLOWS and os.getenv("VERIFYD_UPLOAD_SCAN_EXTENDED_PATHS","0")=="1"
@@ -59,6 +62,8 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
     if fast and 8*MIB <= job.size <= SMALL:
         later=(job.size >= 16*MIB and os.getenv("VERIFYD_VIDEO_LATER_POLL","1")=="1")
         times=VIDEO_LATER_READ_TIMES if later else VIDEO_READ_TIMES
+        if later and job.size >= 24*MIB and os.getenv("VERIFYD_VIDEO_UPPER_POLL","1")=="1":
+            times=VIDEO_UPPER_READ_TIMES
         slots=tuple(submitted+t for t in times)
         sleep(max(0,slots[0]-clock()))
     polls=0

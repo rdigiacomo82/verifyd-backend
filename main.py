@@ -341,6 +341,14 @@ async def lifespan(app: FastAPI):
     import threading as _threading
     import time as _time
 
+    # Prepare local SDK objects without holding up readiness or submitting work.
+    if os.getenv("VERIFYD_VIDEO_INTAKE_WARM", "1") == "1":
+        try:
+            from queue_helper import warm_video_intake
+            _threading.Thread(target=warm_video_intake, daemon=True, name="video-intake").start()
+        except Exception:
+            log.warning("Video intake preload unavailable, using request-time setup")
+
     def _keepalive_scheduler():
         """Background thread that enqueues keepalive pings every 8 minutes."""
         _time.sleep(60)  # Wait 1 minute after startup before first ping

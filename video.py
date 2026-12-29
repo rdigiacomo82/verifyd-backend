@@ -895,8 +895,7 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
     Bottom-right corner, 85% opacity, scales to 25% of video width.
     """
     import tempfile
-    from PIL import Image
-    import numpy as np
+    from video_cert import take_offset, preview_logo
 
     tune_preview = preview and tune_upload("PREVIEW")
     # Limit input and output even if an audio track extends beyond the video.
@@ -904,7 +903,11 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
     limits = []
     video_input = "[0:v]"
     if preview:
-        source = ["-ss", str(_preview_offset(input_path)), "-t", "6", "-i", input_path]
+        offset = take_offset(input_path) if tune_preview else None
+        reused_probe = offset is not None
+        if not reused_probe:
+            offset = _preview_offset(input_path)
+        source = ["-ss", str(offset), "-t", "6", "-i", input_path]
         limits = ["-t", "6", "-map_metadata", "-1", "-map_chapters", "-1",
                   "-pix_fmt", "yuv420p"]
         video_input = "[0:v:0]" + _PREVIEW_FILTER + "[scaled];[scaled]"
@@ -943,23 +946,14 @@ def stamp_video(input_path: str, output_path: str, cert_id: str, *, preview=Fals
             raise RuntimeError(f"ffmpeg text stamp failed: {r.stderr.decode()[-300:]}")
         return
 
-    # Process logo: remove near-black pixels, resize to 220px wide
-    img = Image.open(logo_src).convert("RGBA")
-    data = np.array(img)
-    r_ch, g_ch, b_ch, a_ch = data[:,:,0], data[:,:,1], data[:,:,2], data[:,:,3]
-    black_mask = (r_ch < 40) & (g_ch < 40) & (b_ch < 40) & (a_ch > 10)
-    data[:,:,3][black_mask] = 0
-    img = Image.fromarray(data)
-    new_width  = 280
-    new_height = int(img.height * (new_width / img.width))
-    img = img.resize((new_width, new_height), Image.LANCZOS)
-
+    png, size, reused_logo = preview_logo(logo_src, upload=tune_preview)
+    if tune_preview:
+        log.info("Video preview reused_probe=%s reused_logo=%s", reused_probe, reused_logo)
     tmp_logo = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-    img.save(tmp_logo.name)
-    tmp_logo.close()
-    log.info("stamp_video: tmp_logo=%s size=%dx%d", tmp_logo.name, new_width, new_height)
-
     try:
+        with tmp_logo:
+            tmp_logo.write(png)
+        log.info("stamp_video: logo size=%dx%d", *size)
         cmd = [
             FFMPEG_BIN, "-y",
             *source,
@@ -1079,66 +1073,182 @@ def stamp_photo(input_path: str, output_path: str, cert_id: str) -> None:
 
 
 def _shared_clip_plan(video_path, info, second_start):
-    """Only share a decode when both accurate seeks start at the same keyframe."""
+    """Share a decode only when timestamps and the seek boundary are unambiguous."""
     import json
     from fractions import Fraction
+
+    def decline(reason):
+        log.info("Video clip windows shared=False reason=%s", reason)
+        return None
 
     stream, fmt = info["streams"][0], info["format"]
     if (not 0 < os.path.getsize(video_path) <= 128 * 1024 * 1024 or
             stream["codec_tag_string"] != "avc1" or stream["codec_name"] != "h264" or
             stream["pix_fmt"] != "yuv420p" or stream["field_order"] != "progressive" or
-            stream.get("side_data_list") or stream["start_pts"] != 0 or
-            stream.get("tags", {}).get("language", "und") != "und" or
+            stream["start_pts"] != 0 or
             "mp4" not in fmt["format_name"].split(",") or float(fmt["start_time"]) != 0 or
             not 640 <= stream["width"] <= 4096 or
             not 360 <= stream["height"] <= min(4096, 2 * stream["width"])):
-        return None
+        return decline("stream")
+
+    # FFmpeg applies the same display transform before either scale filter.
+    # Restrict the extension to pure phone quarter-turns, never flips or crops.
+    extended = os.getenv("VERIFYD_VIDEO_EXTENDED_CLIPS", "1") == "1"
+    side = stream.get("side_data_list")
+    lang = stream.get("tags", {}).get("language", "und")
+    if lang != "und" and not (extended and lang == "eng"):
+        return decline("language")
+    if side:
+        if (not extended or len(side) != 1 or side[0].get("side_data_type") != "Display Matrix"
+                or side[0].get("rotation") not in (-90, 90)
+                or stream["width"] > 2 * stream["height"]):
+            return decline("side_data")
+        sign = 65536 if side[0]["rotation"] == 90 else -65536
+        matrix = [[int(v) for v in line.split()[1:]]
+                  for line in side[0]["displaymatrix"].strip().splitlines()]
+        if matrix != [[0, -sign, 0], [sign, 0, 0], [0, 0, 1073741824]]:
+            return decline("transform")
 
     rate = Fraction(stream["avg_frame_rate"])
     tb = Fraction(stream["time_base"])
     count = int(stream["nb_frames"])
-    if (rate not in (24, 25, 30, Fraction(30000, 1001), Fraction(24000, 1001)) or
-            rate != Fraction(stream["r_frame_rate"]) or tb.numerator != 1 or
-            not 1 <= tb.denominator <= 1_000_000 or not 1 <= count <= 560):
-        return None
+    if (not 23 <= rate <= 30 or tb.numerator != 1 or not 1 <= tb.denominator <= 1_000_000
+            or not 1 <= count <= 560):
+        return decline("rate")
     step = 1 / (rate * tb)
     seek = Fraction(second_start) / tb
-    if (step.denominator != 1 or seek.denominator == 2 or
-            count * step != stream["duration_ts"] or
+    fixed = (rate in (24, 25, 30, Fraction(30000, 1001), Fraction(24000, 1001)) and
+             rate == Fraction(stream["r_frame_rate"]) and step.denominator == 1)
+    if (seek.denominator == 2 or count * step != stream["duration_ts"] or
+            (not fixed and (not extended or seek.denominator != 1)) or
             count * step < seek + 8 / tb + 2 * step):
-        return None
+        return decline("timing")
     # Match the demuxer's rounded seek in stream ticks. Keep fractional
     # sample phase for fps=30 instead of resetting to the first frame.
     shift = round(seek)
-    if any(((i * step - shift) * tb * 30).denominator == 2 for i in range(count)):
-        return None
-
-    # Container averages alone cannot establish constant frame timing.
+    # Container averages alone cannot establish actual frame timing.
     # Read at most one packet beyond the bounded count, without decoding.
     probe = subprocess.run([
         FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
-        "-read_intervals", "%+#561", "-show_entries", "packet=pts,dts,duration,flags",
+        "-read_intervals", "%+#561", "-show_entries",
+        "packet=pts,dts,duration,flags,pos,size:packet_side_data=side_data_type",
         "-of", "json", video_path,
     ], capture_output=True, text=True, timeout=5, check=True)
     packets = json.loads(probe.stdout)["packets"]
     if (probe.stderr or len(packets) != count or packets[0]["pts"] != 0 or
             packets[0]["dts"] > 0 or packets[0]["dts"] < -16 * step or
-            "K" not in packets[0]["flags"] or
-            sorted(p["pts"] for p in packets) != list(range(0, count * int(step), int(step)))):
-        return None
-    for i, packet in enumerate(packets):
-        if (packet["duration"] != step or packet["dts"] != packets[0]["dts"] + i * step or
-                packet["flags"].strip("K_") or
-                (i and "K" in packet["flags"] and min(packet["pts"], packet["dts"]) <= shift)):
-            return None
+            "K" not in packets[0]["flags"] or any(p["flags"].strip("K_") for p in packets)):
+        return decline("packets")
+    pts = [p["pts"] for p in packets]
+    if fixed:
+        if (sorted(pts) != list(range(0, count * int(step), int(step))) or
+                any(p["duration"] != step or p["dts"] != packets[0]["dts"] + i * step
+                    for i, p in enumerate(packets))):
+            return decline("cadence")
+    else:
+        # Irregular phone timing is safe only with an exact integer seek and
+        # strictly contiguous, unreordered packets at normal capture intervals.
+        end = 0
+        for packet in packets:
+            if (packet["pts"] != end or packet["dts"] != end or
+                    not 20 <= packet.get("duration", 0) * tb * 1000 <= 50):
+                return decline("irregular")
+            end += packet["duration"]
+        if end != stream["duration_ts"] or pts[-1] * tb < Fraction(second_start) + 8:
+            return decline("duration")
+    if any(((t - shift) * tb * 30).denominator == 2 for t in pts):
+        return decline("rounding")
+
+    later_key = any("K" in p["flags"] and min(p["pts"], p["dts"]) <= shift
+                    for p in packets[1:])
+    if later_key or not fixed:
+        # A decoder that seeks by DTS must not land on a future picture.
+        if any(p["dts"] <= shift < p["pts"] for p in packets if "K" in p["flags"]):
+            return decline("reordering")
+        if (not extended or stream.get("is_avc") != "true" or
+                stream.get("nal_length_size") != "4" or
+                not _independent_avc(video_path, packets)):
+            return decline("seek")
     # Preserve the first frame's fractional phase. A nonzero seek may
     # therefore produce 239 frames instead of 240 on the second output.
-    first_pts = (-shift) % step
+    first_pts = min(t for t in pts if t >= shift) - shift
     return shift, 240 - round(first_pts * tb * 30)
+
+
+def _independent_avc(video_path, packets):
+    """Verify actual closed IDR boundaries, not just the MP4 sync flag.
+
+    Inspect only the length and header of each NAL unit in a bounded local
+    upload. Reject recovery points, in-band parameter changes and ambiguous
+    packet layouts. No pixel data is copied, stored or logged.
+    """
+    import stat
+    if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_NONBLOCK", "pread")):
+        return False
+    fd = os.open(video_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        source = os.fstat(fd)
+        if not stat.S_ISREG(source.st_mode) or not 0 < source.st_size <= 128 * 1024 * 1024:
+            return False
+        last_end = 0
+        for packet in packets:
+            if packet.get("side_data_list"):
+                return False
+            offset, size = int(packet["pos"]), int(packet["size"])
+            end = offset + size
+            if offset < last_end or size < 6 or end > source.st_size:
+                return False
+            last_end = end
+            # Four-byte length prefixes. Require a single complete picture
+            # and allow only an optional leading delimiter and SEI.
+            for _ in range(3):
+                header = os.pread(fd, 5, offset)
+                if len(header) != 5 or header[4] & 0x80:
+                    return False
+                length = int.from_bytes(header[:4], "big")
+                offset += 4 + length
+                if length < 2 or offset > end:
+                    return False
+                kind = header[4] & 31
+                if offset == end:
+                    if kind != (5 if "K" in packet["flags"] else 1):
+                        return False
+                    if kind == 5 and (header[4] & 0x60) == 0:
+                        return False
+                    break
+                if kind not in (6, 9):
+                    return False
+            else:
+                return False
+        return True
+    finally:
+        os.close(fd)
 
 
 def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
     """Decode and Lanczos-scale overlapping windows once, or retry both independently."""
+    def packet_count_ok(path, expected):
+        # Only on our own silent, one-packet-per-frame x264 output. Check
+        # container count AND bounded raw packet count without re-decoding.
+        # Unsupported OpenCV builds retain the external probe below.
+        if os.getenv("VERIFYD_VIDEO_EXTENDED_CLIPS", "1") != "1" or not os.path.isfile(path):
+            return None
+        try:
+            import cv2
+            cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [
+                cv2.CAP_PROP_FORMAT, -1, cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000])
+            try:
+                if not cap.isOpened() or cap.get(cv2.CAP_PROP_FORMAT) != -1:
+                    return None
+                return (cap.get(cv2.CAP_PROP_FRAME_COUNT) == expected and
+                        cap.get(cv2.CAP_PROP_FPS) == 30 and
+                        all(cap.grab() for _ in range(expected)) and not cap.grab())
+            finally:
+                cap.release()
+        except Exception:
+            return None
+
     paths = []
     success = False
     try:
@@ -1146,6 +1256,8 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
         if plan is None:
             return None
         shift, second_frames = plan
+        if info["streams"][0].get("tags", {}).get("language") == "eng":
+            encoder = [*encoder, "-metadata:s:v:0", "language=eng"]
         paths = [os.path.join(TMP_DIR, f"{uuid.uuid4()}.mp4") for _ in offsets]
         graph = ("[0:v:0]scale=320:-2:flags=lanczos,split=2[a][b];"
                  "[a]fps=30,trim=end=8[first];"
@@ -1161,6 +1273,11 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
         if result.stderr:
             return None
         for path, expected in zip(paths, (240, second_frames)):
+            verified = packet_count_ok(path, expected)
+            if verified is False:
+                return None
+            if verified is True:
+                continue
             check = subprocess.run([
                 FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=nb_frames", "-of", "csv=p=0", path,
@@ -1169,7 +1286,8 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
                 return None
         success = True
         return list(zip(paths, offsets))
-    except (OSError, subprocess.SubprocessError, LookupError, ValueError, TypeError, ArithmeticError):
+    except (OSError, subprocess.SubprocessError, LookupError, ValueError, TypeError,
+            ArithmeticError, AttributeError):
         log.info("Shared clip path unavailable; extracting both windows independently")
         return None
     finally:
@@ -1205,12 +1323,15 @@ def extract_clips_for_detection(video_path: str) -> list:
     tune_clip = False
     duration = None
     if fast:
+        from video_cert import probe_key, remember_offset
+        preview_key = probe_key(video_path)
         try:
             probe = subprocess.run([
                 FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=codec_type,codec_name,avg_frame_rate,field_order,"
                 "r_frame_rate,codec_tag_string,pix_fmt,width,height,start_pts,nb_frames,"
-                "time_base,duration_ts:stream_side_data=rotation:stream_tags=language:"
+                "time_base,duration_ts,is_avc,nal_length_size:"
+                "stream_side_data=rotation,displaymatrix,side_data_type:stream_tags=language:"
                 "format=duration,start_time,format_name",
                 "-of", "json", video_path
             ], capture_output=True, text=True, timeout=10, check=True)
@@ -1218,6 +1339,8 @@ def extract_clips_for_detection(video_path: str) -> list:
             stream = info["streams"][0]
             if stream["codec_type"] == "video":
                 duration = float(info["format"]["duration"])
+                if not probe.stderr:
+                    remember_offset(video_path, preview_key, duration)
                 # Only scale frames retained by the existing 30 fps sampler.
                 early_fps = (stream.get("field_order") == "progressive" and
                              Fraction(stream.get("avg_frame_rate", "0")) > 30)
