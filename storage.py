@@ -18,6 +18,8 @@
 import os
 import logging
 import mimetypes
+import time
+from functools import lru_cache
 import boto3
 from botocore.config import Config
 
@@ -72,17 +74,44 @@ def docs_storage_target(job_id):
     return boto3.client("s3", endpoint_url=R2_ENDPOINT, aws_access_key_id=key,
         aws_secret_access_key=secret, config=Config(signature_version="s3v4"), region_name="auto"), bucket
 
-def docs_storage_key_target(key):
-    import re
+@lru_cache(maxsize=1)
+def _video_client(pid, endpoint, bucket, access_key, secret_key):
+    # The ordinary R2 settings above are fixed at import. Never share an
+    # inherited connection pool with a forked RQ worker.
+    return _get_client()
+
+
+def _fast_video(job_id, enabled):
+    return (enabled and not private_docs_id(job_id)
+            and os.getenv("VERIFYD_VIDEO_TRANSFER_FAST", "1") == "1")
+
+
+def _transfer_target(job_id, video_transfer):
+    if _fast_video(job_id, video_transfer):
+        return _video_client(os.getpid(), R2_ENDPOINT, BUCKET, ACCESS_KEY, SECRET_KEY), BUCKET
+    return docs_storage_target(job_id)
+
+
+def _upload_config(job_id, path, video_transfer):
+    # Avoid multipart initiation, part uploads and completion for bounded
+    # video files. Keep the SDK's normal upload path and retry policy.
+    limit = 32 * 1024 * 1024
+    if _fast_video(job_id, video_transfer) and 0 < os.path.getsize(path) <= limit:
+        from boto3.s3.transfer import TransferConfig
+        return {"Config": TransferConfig(multipart_threshold=limit + 1)}
+    return {}
+
+
+def docs_storage_key_target(key, *, video_transfer=False):
     name = str(key).rsplit("/", 1)[-1]
-    return docs_storage_target(name.split(".", 1)[0])
+    return _transfer_target(name.split(".", 1)[0], video_transfer)
 
 def _content_type_for_path(path: str, default: str = "application/octet-stream") -> str:
     guessed, _ = mimetypes.guess_type(path or "")
     return guessed or default
 
 # ── Upload raw video/file upload ──────────────────────────────
-def upload_video(job_id: str, file_path: str, filename: str) -> str:
+def upload_video(job_id: str, file_path: str, filename: str, *, video_transfer=False) -> str:
     """
     Upload a raw file to R2.
 
@@ -97,29 +126,40 @@ def upload_video(job_id: str, file_path: str, filename: str) -> str:
     suffix = os.path.splitext(filename)[1] or ".mp4"
     key    = f"uploads/{job_id}{suffix}"
 
-    client, bucket = docs_storage_target(job_id)
+    start = time.monotonic()
+    client, bucket = _transfer_target(job_id, video_transfer)
+    options = _upload_config(job_id, file_path, video_transfer)
     client.upload_file(
         file_path,
         bucket,
         key,
         ExtraArgs={"ContentType": _content_type_for_path(filename, "application/octet-stream")},
+        **options,
     )
+    if video_transfer:
+        log.info("Video storage upload_ms=%d single_put=%s", 1000*(time.monotonic()-start), bool(options))
     log.info("storage: raw upload stored")
     return key
 
 # ── Download raw video/file upload ────────────────────────────
-def download_video(key: str, dest_path: str) -> None:
+def download_video(key: str, dest_path: str, *, video_transfer=False) -> None:
     """Download a staged upload from R2 to dest_path."""
-    client, bucket = docs_storage_key_target(key)
+    start = time.monotonic()
+    client, bucket = docs_storage_key_target(key, video_transfer=video_transfer)
     client.download_file(bucket, key, dest_path)
+    if video_transfer:
+        log.info("Video storage download_ms=%d", 1000*(time.monotonic()-start))
     log.info("storage: raw upload retrieved")
 
 # ── Delete raw video/file upload ──────────────────────────────
-def delete_video(key: str) -> None:
+def delete_video(key: str, *, video_transfer=False) -> None:
     """Delete a staged upload from R2 (call after worker finishes)."""
     try:
-        client, bucket = docs_storage_key_target(key)
+        start = time.monotonic()
+        client, bucket = docs_storage_key_target(key, video_transfer=video_transfer)
         client.delete_object(Bucket=bucket, Key=key)
+        if video_transfer:
+            log.info("Video storage delete_ms=%d", 1000*(time.monotonic()-start))
         log.info("storage: raw upload deleted")
     except Exception as e:
         log.warning("storage: raw upload cleanup failed")
@@ -139,7 +179,9 @@ _LOOKUP_PLAN_ORDER = ["pro", "creator", "enterprise", "free"]
 def upload_certified(job_id: str, cert_path: str, plan: str = "free") -> str:
     """Upload a certified (stamped) video to R2."""
     key = f"certified/{plan}/{job_id}.mp4"
-    client, bucket = docs_storage_target(job_id)
+    start = time.monotonic()
+    client, bucket = _transfer_target(job_id, True)
+    options = _upload_config(job_id, cert_path, True)
     client.upload_file(
         cert_path,
         bucket,
@@ -148,7 +190,9 @@ def upload_certified(job_id: str, cert_path: str, plan: str = "free") -> str:
             "ContentType": "video/mp4",
             "Metadata": {"plan": plan, "job_id": job_id},
         },
+        **options,
     )
+    log.info("Video storage certified_ms=%d single_put=%s", 1000*(time.monotonic()-start), bool(options))
     log.info("storage: certified video stored")
     return key
 
