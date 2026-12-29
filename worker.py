@@ -42,6 +42,34 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _finish_video_download(path, key, remove):
+    """Only after a successful GET. Join local hashing and remote cleanup before detection."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    started = time.monotonic()
+    future = None
+    try:
+        overlap = (os.getenv("VERIFYD_VIDEO_HASH_OVERLAP", "1") == "1"
+                   and os.path.getsize(path) >= 8 * 1024 * 1024)
+    except OSError:
+        overlap = False
+    if overlap:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                future = pool.submit(_sha256_file, path)
+            except RuntimeError:
+                log.warning("Video background hashing unavailable, hashing inline")
+            # Keep the storage client and job context on the worker thread.
+            remove(key, video_transfer=True)
+    else:
+        remove(key, video_transfer=True)
+    digest = future.result() if future is not None else _sha256_file(path)
+    log.info("Video hash and cleanup overlap=%s duration_ms=%d",
+             future is not None, 1000 * (time.monotonic() - started))
+    return digest
+
+
 def _store_result(redis_conn, job_id: str, result: dict) -> None:
     redis_conn.setex(f"result:{job_id}", RESULT_TTL, json.dumps(result))
     log.info("Stored result: job=%s label=%s auth=%s video_ready=%s",
@@ -288,14 +316,17 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         try:
             from storage import download_video, delete_video
             download_video(r2_key, tmp_path, video_transfer=True)
-            delete_video(r2_key, video_transfer=True)
+            sha256 = _finish_video_download(tmp_path, r2_key, delete_video)
             log.info("Retrieved file from R2: job=%s key=%s size=%d bytes", job_id, r2_key, os.path.getsize(tmp_path))
         except Exception as e:
             log.error("R2 download failed: key=%s job=%s error=%s", r2_key, job_id, e)
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
             result = {"job_status": "error", "error": "File could not be retrieved. Please re-upload."}
             _store_result(r, job_id, result)
             return result
-        sha256 = _sha256_file(tmp_path)
     else:
         file_bytes = r.get(file_key)
         if not file_bytes:

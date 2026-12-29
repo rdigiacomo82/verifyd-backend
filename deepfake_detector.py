@@ -348,6 +348,7 @@ def analyze_deepfake(
     skin_ratio: float = 0.0,
     *,
     canonical_clip: bool = False,
+    sampled_bgr=None,
 ) -> Tuple[int, Dict]:
     """
     Run ViT deepfake detection on sampled frames of a video clip.
@@ -394,8 +395,12 @@ def analyze_deepfake(
     try:
         import time
         started = time.monotonic()
-        frames = (_extract_frames(video_path, _MAX_FRAMES, canonical_clip=True)
-                  if canonical_clip else _extract_frames(video_path, _MAX_FRAMES))
+        if (canonical_clip and sampled_bgr is not None and len(sampled_bgr) == _MAX_FRAMES
+                and os.getenv("VERIFYD_VIDEO_FACE_SAMPLING", "1") == "1"):
+            frames = sampled_bgr
+        else:
+            frames = (_extract_frames(video_path, _MAX_FRAMES, canonical_clip=True)
+                      if canonical_clip else _extract_frames(video_path, _MAX_FRAMES))
         sampled = time.monotonic()
         if len(frames) < 2:
             signals["skipped_reason"] = f"insufficient frames ({len(frames)})"

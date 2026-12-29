@@ -177,6 +177,22 @@ def _scores_to_ai_probability(scores: dict, content_type: str) -> int:
 # ─────────────────────────────────────────────────────────────
 #  Frame extraction
 # ─────────────────────────────────────────────────────────────
+def review_frame_indices(total_frames, n_frames):
+    start = max(0, int(total_frames * 0.05))
+    end = min(total_frames - 1, int(total_frames * 0.95))
+    return [int(start + (end - start) * i / (n_frames - 1)) for i in range(n_frames)]
+
+
+def encode_review_frame(frame):
+    h, w = frame.shape[:2]
+    if max(h, w) > MAX_DIMENSION:
+        scale = MAX_DIMENSION / max(h, w)
+        frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+
+    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, FRAME_QUALITY])
+    return base64.b64encode(buf.tobytes()).decode("utf-8")
+
+
 def extract_key_frames(video_path: str, n_frames: int = MAX_FRAMES, *, canonical_clip=False) -> list:
     """
     Extract n evenly-spaced frames from the video.
@@ -221,9 +237,7 @@ def extract_key_frames(video_path: str, n_frames: int = MAX_FRAMES, *, canonical
         cap.release()
         return []
 
-    start   = max(0, int(total_frames * 0.05))
-    end     = min(total_frames - 1, int(total_frames * 0.95))
-    indices = [int(start + (end - start) * i / (n_frames - 1)) for i in range(n_frames)]
+    indices = review_frame_indices(total_frames, n_frames)
 
     sampled = None
     if canonical_clip:
@@ -242,14 +256,7 @@ def extract_key_frames(video_path: str, n_frames: int = MAX_FRAMES, *, canonical
             if not ret:
                 continue
 
-        h, w = frame.shape[:2]
-        if max(h, w) > MAX_DIMENSION:
-            scale = MAX_DIMENSION / max(h, w)
-            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
-
-        _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, FRAME_QUALITY])
-        b64 = base64.b64encode(buf.tobytes()).decode("utf-8")
-        frames_b64.append(b64)
+        frames_b64.append(encode_review_frame(frame))
 
     cap.release()
     if converted_path and os.path.exists(converted_path):

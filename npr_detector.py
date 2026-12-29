@@ -61,7 +61,7 @@ _FRAME_SIZE        = 256   # resize to this for FFT consistency
 _LAPLACIAN_KERNEL  = np.array([[0,-1,0],[-1,4,-1],[0,-1,0]], dtype=np.float32)
 
 
-def analyze_npr(video_path: str, *, canonical_clip: bool = False) -> Tuple[int, Dict]:
+def analyze_npr(video_path: str, *, canonical_clip: bool = False, sampled_bgr=None) -> Tuple[int, Dict]:
     """
     Run NPR frequency domain analysis on a video clip.
 
@@ -79,7 +79,15 @@ def analyze_npr(video_path: str, *, canonical_clip: bool = False) -> Tuple[int, 
     }
 
     try:
-        frames = _read_canonical_frames(video_path) if canonical_clip else None
+        frames = None
+        if canonical_clip:
+            if sampled_bgr is not None and len(sampled_bgr) == _MAX_FRAMES:
+                try:
+                    frames = _canonical_gray(sampled_bgr)
+                except Exception:
+                    pass
+            if frames is None:
+                frames = _read_canonical_frames(video_path)
         if frames is None:
             frames = _extract_gray_frames(video_path, _MAX_FRAMES)
         if len(frames) < 3:
@@ -136,6 +144,15 @@ def analyze_npr(video_path: str, *, canonical_clip: bool = False) -> Tuple[int, 
         return 0, signals
 
 
+def _canonical_gray(sampled):
+    frames = []
+    for frame in sampled:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.resize(gray, (_FRAME_SIZE, _FRAME_SIZE))
+        frames.append(gray.astype(np.float32))
+    return frames
+
+
 def _read_canonical_frames(video_path: str):
     """Only for locally encoded 30 fps clips. Retry by seeking on any mismatch."""
     try:
@@ -151,12 +168,7 @@ def _read_canonical_frames(video_path: str):
             cap.release()
         if sampled is None or len(sampled) != _MAX_FRAMES:
             return None
-        frames = []
-        for frame in sampled:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            gray = cv2.resize(gray, (_FRAME_SIZE, _FRAME_SIZE))
-            frames.append(gray.astype(np.float32))
-        return frames
+        return _canonical_gray(sampled)
     except Exception:
         log.debug("NPR: sequential sampling unavailable, retrying with seeks")
         return None

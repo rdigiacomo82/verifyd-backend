@@ -590,7 +590,7 @@ def _upload_features(frames):
     return _extract_features(frames)
 
 
-def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]:
+def analyze_dinov2(video_path: str, *, canonical_clip=False, sampled_bgr=None) -> Tuple[int, Dict]:
     """
     Run DINOv2 feature analysis on a video clip.
 
@@ -629,7 +629,10 @@ def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]
 
     try:
         started = monotonic()
-        frames = _extract_frames(video_path, _MAX_FRAMES, canonical_clip=canonical_clip)
+        if canonical_clip and sampled_bgr is not None and len(sampled_bgr) == _MAX_FRAMES:
+            frames = sampled_bgr
+        else:
+            frames = _extract_frames(video_path, _MAX_FRAMES, canonical_clip=canonical_clip)
         if len(frames) < 2:
             log.debug("DINOv2: insufficient frames (%d)", len(frames))
             return 0, signals

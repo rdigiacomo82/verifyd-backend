@@ -992,12 +992,30 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
     from video_cpu import one_thread, tune_upload
     optimize_visual = tune_upload("VISUAL")
     canonical = {"canonical_clip": True} if optimize_visual else {}
+    share_frames = (optimize_visual and n_clips <= 3 and
+                    os.getenv("VERIFYD_VIDEO_SHARED_SAMPLES", "1") == "1")
+    face_samples = {}  # Job-local only. Never put pixels in signal contexts or logs.
+    dino_samples = {}
+    review_images = {}
 
     def _detect_one(clip_path_offset):
         clip_path, offset_pct = clip_path_offset
         try:
-            _raw = (detect_ai(clip_path, optimize_visual=True) if optimize_visual
+            samples = {}
+            sample_args = ({"clip_samples": samples, "review_count": _frames_per_clip_pre,
+                            "sample_dino": n_clips == 1} if share_frames else {})
+            _raw = (detect_ai(clip_path, optimize_visual=True, **sample_args) if optimize_visual
                     else detect_ai(clip_path))
+            if 6 in samples:
+                face_samples[clip_path] = {"sampled_bgr": samples[6]}
+            if 8 in samples:
+                dino_samples[clip_path] = {"sampled_bgr": samples[8]}
+            if "vision" in samples:
+                try:
+                    from gpt_vision import encode_review_frame
+                    review_images[clip_path] = [encode_review_frame(f) for f in samples["vision"]]
+                except Exception:
+                    log.debug("Review frame encoding unavailable, extracting independently")
             if isinstance(_raw, tuple):
                 score, context = _raw
             else:
@@ -1012,7 +1030,8 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
             try:
                 analyze_npr, get_npr_contribution = _get_npr_analyzer()
                 if analyze_npr:
-                    npr_score, npr_signals = analyze_npr(clip_path, **canonical)
+                    npr_args = {"sampled_bgr": samples[12]} if 12 in samples else {}
+                    npr_score, npr_signals = analyze_npr(clip_path, **canonical, **npr_args)
 
                     # Detect social media compression via noise level + source
                     # TikTok re-encoding creates trc artifacts (0.70+) on real videos
@@ -1090,7 +1109,9 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         _frames = []
         for _cp, _ in clips:
             try:
-                _f = extract_key_frames(_cp, n_frames=_frames_per_clip_pre, **canonical)
+                _f = review_images.get(_cp)
+                if not _f or len(_f) != _frames_per_clip_pre:
+                    _f = extract_key_frames(_cp, n_frames=_frames_per_clip_pre, **canonical)
                 _frames.extend(_f)
             except Exception as _e:
                 log.debug("Background frame extraction failed for clip: %s", _e)
@@ -1105,8 +1126,13 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         # settings only while no pool is active, and restore before inference.
         with one_thread(cv2.getNumThreads, cv2.setNumThreads):
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as _frame_executor:
-                _frame_future = _frame_executor.submit(_extract_all_frames)
+                if not share_frames:
+                    _frame_future = _frame_executor.submit(_extract_all_frames)
                 clip_results.extend(_frame_executor.map(_detect_one, clips))
+                if share_frames:
+                    _frame_future = _frame_executor.submit(_extract_all_frames)
+                    log.info("Video shared samples clips=%d review=%d face=%d dino=%d",
+                             n_clips, len(review_images), len(face_samples), len(dino_samples))
         log.info("Video local analysis clips=%d duration_ms=%d serial=True",
                  n_clips, 1000 * (monotonic() - started))
     else:
@@ -1126,12 +1152,58 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         log.warning("All clip detections failed — falling back to single clip")
         return run_detection(video_path)
 
-    # ── Heavy-model gating for speed ─────────────────────────
-    # Run DINOv2 and ViT DeepfakeDetector only once per video, on the clip
-    # where they can help most. Primary detector + NPR still run on every clip.
-    # This preserves the multi-clip forensic scan while avoiding 2-3 repeated
-    # 330-350MB model inferences/loads per job.
+    early_vision = None
+
+    def _audio_fields(data, contribution, context):
+        score = data.get("audio_ai_score", 50)
+        confidence = data.get("confidence", "low")
+        fields = {
+            "audio_score": score,
+            "audio_confidence": confidence,
+            "audio_evidence": data.get("evidence", [])[:5],
+            "audio_contribution": contribution(score, confidence, context),
+        }
+        if "stereo_corr" in data:
+            fields["audio_stereo_corr"] = data.get("stereo_corr", 0)
+        if "duration_mismatch" in data:
+            fields["audio_duration_mismatch"] = data.get("duration_mismatch", 0)
+        return fields
+
+    def _set_portrait(ctx):
+        width, height = ctx.get("clip_width", 0), ctx.get("clip_height", 0)
+        if width and height:
+            ctx["portrait"] = height > width * 1.5
+
+    def _start_single_review(ctx, face):
+        # One complete upload clip has neither cross-clip variance nor
+        # social-link adjustments. Vision uses the raw face evidence and
+        # audio, never DINO or the later score-dependent contributions.
+        # Finish audio before giving the shared HTTPS client its next task.
+        if not face or not audio_future.done():
+            return None
+        try:
+            frames = _frame_future.result()
+            if len(frames) != _frames_per_clip_pre:
+                return None
+            data, contribution = audio_future.result()
+            if not contribution:
+                return None
+            snapshot = dict(ctx, source="upload", deepfake_score=face[0], deepfake_signals=face[1])
+            snapshot.update(_audio_fields(data, contribution, snapshot))
+            _set_portrait(snapshot)
+            snapshot = _vfyd_prepare_viral_ai_reel_context(video_path, [snapshot], snapshot)
+        except Exception as exc:
+            log.debug("Video review kept sequential: %s", exc)
+            return None
+        ctx.update(snapshot)
+        # One submission, no speculative API calls or transport retries.
+        log.info("Video single-clip vision starting alongside DINOv2")
+        return audio_pool.submit(gpt_vision_score_with_context, frames, snapshot, **review_options)
+
+    # Primary detector + NPR still run on every clip. Run both learned
+    # models only once, on the clip where they can help most.
     def _apply_heavy_models_once(_valid):
+        nonlocal early_vision
         if not _valid:
             return _valid
 
@@ -1155,10 +1227,36 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
             _pct * 100, _score, len(_valid)
         )
 
+        _ct = _ctx.get("content_type", "cinematic")
+        _skin = _ctx.get("skin_ratio", 0.0)
+
+        def _face_evidence():
+            try:
+                analyze_deepfake, contribution = _get_deepfake_analyzer()
+                if analyze_deepfake:
+                    score, signals = analyze_deepfake(
+                        _clip_path, content_type=_ct, skin_ratio=_skin,
+                        **face_samples.get(_clip_path, {}), **canonical,
+                    )
+                    return score, signals, contribution
+            except Exception as exc:
+                log.debug("DeepfakeDetector skipped for clip @%.0f%%: %s", _pct * 100, exc)
+            return None
+
+        # Keep both Torch models on the job thread. Their raw predictions
+        # are independent, but the face contribution must follow DINO.
+        face_first = (overlap_review and optimize_visual and review is not None
+                      and n_clips == 1 and 35 <= _score <= 72 and tune_upload("DINO_OVERLAP")
+                      and _vfyd_load_sidecar(video_path).get("source") == "upload")
+        if face_first:
+            face = _face_evidence()
+            early_vision = _start_single_review(_ctx, face)
+
         try:
             analyze_dinov2, get_dino_contribution = _get_dino_analyzer()
             if analyze_dinov2 and 35 <= _score <= 72:
-                dino_score, dino_signals = analyze_dinov2(_clip_path, **canonical)
+                dino_score, dino_signals = analyze_dinov2(
+                    _clip_path, **canonical, **dino_samples.get(_clip_path, {}))
                 dino_contribution = get_dino_contribution(dino_score, _score)
                 _ctx["dino_score"] = dino_score
                 _ctx["dino_signals"] = dino_signals
@@ -1173,18 +1271,13 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
             log.debug("DINOv2 analysis skipped for clip @%.0f%%: %s", _pct * 100, e)
 
         try:
-            analyze_deepfake, get_deepfake_contribution = _get_deepfake_analyzer()
-            if analyze_deepfake:
-                _ct = _ctx.get("content_type", "cinematic")
-                _skin = _ctx.get("skin_ratio", 0.0)
-                df_score, df_signals = analyze_deepfake(
-                    _clip_path,
-                    content_type=_ct,
-                    skin_ratio=_skin,
-                    **canonical,
-                )
-                _ctx["deepfake_score"]   = df_score
-                _ctx["deepfake_signals"] = df_signals
+            if not face_first:
+                face = _face_evidence()
+            if face:
+                df_score, df_signals, get_deepfake_contribution = face
+                if early_vision is None:
+                    _ctx["deepfake_score"] = df_score
+                    _ctx["deepfake_signals"] = df_signals
                 if df_signals.get("available") and df_score > 0:
                     df_contribution = get_deepfake_contribution(df_score, _score, _ct)
 
@@ -1267,6 +1360,9 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
     else:
         valid = _apply_heavy_models_once(valid)
 
+    face_samples.clear()
+    dino_samples.clear()
+    review_images.clear()
     signal_scores = [score for score, _, _ in valid]
     all_signal_contexts = [ctx for _, ctx, _ in valid]  # all clip contexts for reasoning
 
@@ -1301,26 +1397,17 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         if get_audio_contribution:
             _tmp_content_context = (valid[0][1] if valid and len(valid[0]) > 1 else {})
             audio_result = audio_data
-            audio_contribution = get_audio_contribution(
-                audio_result.get("audio_ai_score", 50),
-                audio_result.get("confidence", "low"),
-                _tmp_content_context,
-            )
+            if early_vision is None:
+                fields = _audio_fields(audio_result, get_audio_contribution, _tmp_content_context)
+                for _ctx in all_signal_contexts:
+                    _ctx.update(fields)
+            audio_contribution = _tmp_content_context["audio_contribution"]
             if audio_contribution:
                 old_signal = signal_ai_score
                 signal_ai_score = int(round(min(100, max(0, signal_ai_score + audio_contribution))))
                 log.info("Audio detector full-file: score=%s conf=%s contribution=%+d signal %d→%d",
                          audio_result.get("audio_ai_score"), audio_result.get("confidence"),
                          audio_contribution, old_signal, signal_ai_score)
-            for _ctx in all_signal_contexts:
-                _ctx["audio_score"] = audio_result.get("audio_ai_score", 50)
-                _ctx["audio_confidence"] = audio_result.get("confidence", "low")
-                _ctx["audio_evidence"] = audio_result.get("evidence", [])[:5]
-                _ctx["audio_contribution"] = audio_contribution
-                if "stereo_corr" in audio_result:
-                    _ctx["audio_stereo_corr"] = audio_result.get("stereo_corr", 0)
-                if "duration_mismatch" in audio_result:
-                    _ctx["audio_duration_mismatch"] = audio_result.get("duration_mismatch", 0)
     except Exception as e:
         log.debug("Audio analysis skipped for full file: %s", e)
 
@@ -1331,10 +1418,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
 
     # Inject portrait flag into signal_context for gpt_vision exotic bird hint.
     # Portrait = clip is vertically oriented (height > width * 1.5 — phone video).
-    _clip_w = signal_context.get("clip_width", 0)
-    _clip_h = signal_context.get("clip_height", 0)
-    if _clip_w and _clip_h:
-        signal_context["portrait"] = _clip_h > _clip_w * 1.5
+    _set_portrait(signal_context)
 
     # ── YouTube low-resolution uncertainty adjustment ──────────
     # YouTube re-encodes all uploads through their H264 pipeline, which:
@@ -1363,7 +1447,8 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         else:
             log.info("YOUTUBE: source=youtube but resolution adequate -- no adjustment")
 
-    signal_context = _vfyd_prepare_viral_ai_reel_context(video_path, all_signal_contexts, signal_context)
+    if early_vision is None:
+        signal_context = _vfyd_prepare_viral_ai_reel_context(video_path, all_signal_contexts, signal_context)
 
     # SOCIAL_REENCODE_REAL_GUARD_V2
     # TikTok/Instagram/Facebook link downloads are platform re-encodes. They can
@@ -1448,7 +1533,8 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         pending = getattr(review, "pending", None)
         if pending is not None and optimize_visual and len(clips) == 2:
             pending.arm(signal_scores, len(all_frames), hybrid_flag)
-        gpt_result = gpt_vision_score_with_context(all_frames, signal_context, **review_options)
+        gpt_result = (early_vision.result() if early_vision is not None else
+                      gpt_vision_score_with_context(all_frames, signal_context, **review_options))
 
     # Clean up the frame extraction executor
     try:
