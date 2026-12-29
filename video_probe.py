@@ -1,9 +1,11 @@
 """Reuse one successful ffprobe report during a single immutable upload."""
 from contextlib import contextmanager
 from contextvars import ContextVar
+import json
 import math
 import os
 import shutil
+import subprocess
 
 from video_cert import probe_key
 from video_cpu import tune_upload
@@ -62,6 +64,52 @@ def report(path, executable="ffprobe"):
     except (TypeError, OSError, ValueError):
         pass
     return None
+
+
+def phone_preflight(path, executable, fields):
+    """Read the configured decoder's stream and packet reports in one invocation.
+
+    PATH and the bundled ffprobe may differ. The first, complete metadata
+    inspection is an eligibility and consistency check only. Do not mix the
+    binaries' fields or trust packets across jobs or across file changes.
+    """
+    if not _current.get() or not tune_upload("PHONE_PREFLIGHT"):
+        return None
+    try:
+        original = report(path)
+        if not original:
+            return None
+        stream = original["streams"][0]
+        if (stream.get("codec_name") != "hevc" or stream.get("codec_tag_string") != "hvc1"
+                or stream.get("pix_fmt") != "yuv420p" or stream.get("start_pts") != 0
+                or (stream.get("width"), stream.get("height")) not in
+                    ((1920, 1080), (1080, 1920))
+                or not 12 <= float(original["format"]["duration"]) < 18.46
+                or not 1 <= int(stream["nb_frames"]) <= 560):
+            return None
+        result = subprocess.run([
+            executable, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#561",
+            "-show_entries", fields + ":packet=pts,dts,duration,flags,pos,size:"
+            "packet_side_data=side_data_type", "-of", "json", path
+        ], capture_output=True, text=True, timeout=10, check=True)
+        if result.stderr or len(result.stdout) > 262144 or report(path) is not original:
+            return None
+        data = json.loads(result.stdout)
+        packets = data.pop("packets")
+        if (len(data["streams"]) != 1 or not isinstance(packets, list)
+                or len(packets) != int(stream["nb_frames"])
+                or not all(isinstance(p, dict) for p in packets)):
+            return None
+        fresh = data["streams"][0]
+        if (any(fresh[k] != stream[k] for k in (
+                "codec_type", "codec_name", "codec_tag_string", "pix_fmt", "width", "height",
+                "time_base", "start_pts", "nb_frames", "duration_ts", "avg_frame_rate"))
+                or float(data["format"]["duration"]) != float(original["format"]["duration"])):
+            return None
+        return data, packets
+    except (OSError, subprocess.SubprocessError, TypeError, LookupError, ValueError,
+            AttributeError, OverflowError):
+        return None
 
 
 def audio_hint(path):

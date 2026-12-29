@@ -201,6 +201,7 @@ def _preload_video_tools() -> None:
         try:
             import boto3.s3.transfer
             import cv2
+            import video_review  # Initialize per-worker comparison key before fork.
             import yt_dlp
             log.info("Video transfer and decoder imports ready duration_ms=%d",
                      1000 * (time.monotonic() - started))

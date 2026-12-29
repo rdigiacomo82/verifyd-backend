@@ -457,6 +457,7 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
         )
 
         import urllib.request
+        from video_review import log_review, read_review, stable_upload
         payload = {
             "model": GPT_MODEL,
             "messages": [{
@@ -466,7 +467,7 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}", "detail": "low"}},
                 ],
             }],
-            "temperature": 0.1,
+            "temperature": 0 if stable_upload(review, GPT_MODEL) else 0.1,
             "max_tokens": 260,
         }
         req = urllib.request.Request(
@@ -480,9 +481,9 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
             on_review()
         start = time.monotonic()
         try:
-            from video_review import read_review
             body = read_review(req, timeout=45, review=review, stage="audio")
             data = json.loads(body.decode("utf-8"))
+            log_review(review, "audio", req, data)
         finally:
             log.info("Audio review request duration_ms=%d", 1000 * (time.monotonic() - start))
         raw = data["choices"][0]["message"]["content"].strip()
@@ -498,7 +499,7 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
             "flags": flags,
         }
     except Exception as e:
-        log.warning("audio_detector: GPT spectrogram review skipped: %s", e)
+        log.warning("audio_detector: GPT spectrogram review skipped: %s", type(e).__name__)
         return {"available": False, "gpt_audio_score": 0, "reasoning": f"GPT spectrogram review unavailable: {str(e)[:100]}", "flags": []}
     finally:
         try:

@@ -99,3 +99,16 @@ class MissingFieldOrder(unittest.TestCase):
                                                          [0.2, 0.65], [])
             self.assertIsNone(result)
             self.assertEqual(list(self.temp.iterdir()), [self.src])
+
+    def test_combined_report_keeps_packet_idr_and_timeline_checks(self):
+        expected = self.plan()
+        def combined():
+            return self.ns["_shared_clip_plan"](str(self.src), self.info, "6.360",
+                                                packets=self.packets)
+        with patch.object(subprocess, "run", side_effect=AssertionError("duplicate probe")):
+            self.assertEqual(combined(), expected)
+            for field in (dict(dts=1), dict(pts=1), dict(flags="K_D"), dict(pos=-1)):
+                with patch.dict(self.packets[30], field):
+                    self.assertIsNone(combined())
+            self.src.write_bytes(b"not the original NAL units")
+            self.assertIsNone(combined())

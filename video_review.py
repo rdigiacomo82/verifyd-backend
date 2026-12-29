@@ -1,7 +1,10 @@
 """Per-upload options and a short-lived HTTPS connection for sequential reviews."""
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hmac
 import logging
+import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -10,6 +13,35 @@ from video_cpu import tune_upload
 
 log = logging.getLogger("verifyd.review")
 _ENDPOINT = "https://api.openai.com/v1/chat/completions"
+# Inherited by that worker's forked jobs only. Never persist this key or
+# expose a durable fingerprint of a user's frames, prompt or audio panel.
+_comparison_key = os.urandom(32)
+_epoch = os.urandom(5).hex()
+_model = re.compile(r"gpt-4o(?:-mini)?(?:-\d{4}-\d{2}-\d{2})?", re.ASCII)
+
+
+def stable_upload(review, model):
+    return (isinstance(review, UploadReview)
+            and os.getenv("VERIFYD_VIDEO_STABLE_REVIEW", "1") == "1"
+            and _model.fullmatch(model) is not None)
+
+
+def log_review(review, stage, request, response, *, valid=None):
+    """Compare repeat requests without storing frames or logging model prose."""
+    if not isinstance(review, UploadReview):
+        return
+    try:
+        model = response.get("model")
+        fp = response.get("system_fingerprint")
+        tag = hmac.digest(_comparison_key, request.data, "sha256").hex()[:24]
+        log.info("Video review trace stage=%s epoch=%s input=%s model=%s provider=%s numeric=%s",
+                 stage, _epoch, tag,
+                 model if isinstance(model, str) and _model.fullmatch(model) else "-",
+                 fp if isinstance(fp, str) and re.fullmatch(r"fp_[a-zA-Z0-9]{1,40}", fp) else "-",
+                 valid if valid is not None else "-")
+    except Exception:
+        # Diagnostic availability must not influence a verdict.
+        log.info("Video review trace unavailable")
 
 
 @dataclass(frozen=True)

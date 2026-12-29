@@ -3,15 +3,15 @@
 #
 #  GPT-4o vision analysis for AI video detection.
 #
-#  v5 ARCHITECTURE — Structured 12-Dimension Rubric:
+#  v5 ARCHITECTURE — Structured 14-Dimension Rubric:
 #
 #  Previously: one narrative prompt → one number (inconsistent,
 #  undebuggable, can't tune individual dimensions).
 #
-#  Now: GPT scores 12 independent dimensions 0-10 with a
-#  required reason per dimension. Python computes the final
+#  GPT scores 14 independent dimensions 0-10 with a
+#  visual explanation. Python computes the final
 #  score using content-type-aware weights. This gives:
-#    - Reproducible scores (same video → same result)
+#    - Reproducible weighting for a given set of scores
 #    - Per-dimension debugging (know exactly what fired)
 #    - Generator fingerprinting (Sora vs Kling vs Pika)
 #    - Tunable weights per content type without re-prompting
@@ -30,6 +30,8 @@
 #    10. text_objects       — readable/stable vs garbled/morphing
 #    11. physics_violations — plausible motion vs impossible motion
 #    12. generator_artifacts— no AI evidence vs explicit AI label
+#    13. behavioral_plausibility
+#    14. scene_staging
 #
 #  FRAME STRATEGY:
 #    - 8 frames at 'high' detail for person content (skin/eye texture)
@@ -267,7 +269,7 @@ def extract_key_frames(video_path: str, n_frames: int = MAX_FRAMES, *, canonical
 
 
 # ─────────────────────────────────────────────────────────────
-#  The 12-dimension scoring prompt
+#  Legacy prompt retained for link checks and rollback.
 # ─────────────────────────────────────────────────────────────
 
 _DIMENSION_GUIDE = """\
@@ -624,13 +626,20 @@ Respond ONLY with this exact JSON — no markdown, no preamble, no extra text:
 
 
 # ─────────────────────────────────────────────────────────────
+#  Align all three counts with the existing JSON schema and physics summary.
+#  Keep the original examples, evidence rules and scoring ranges intact.
+_UPLOAD_GUIDE = _DIMENSION_GUIDE.replace(
+    "12 dimensions", f"{len(DIMENSIONS)} dimensions"
+).replace("12 DIMENSIONS", f"{len(DIMENSIONS)} DIMENSIONS")
+
+
 #  GPT-4o Analysis
 # ─────────────────────────────────────────────────────────────
 def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
                              content_type: str = "cinematic",
                              model: str | None = None, *, review=None) -> dict:
     """
-    Send frames to GPT-4o for 12-dimension rubric scoring.
+    Send frames to GPT-4o for 14-dimension rubric scoring.
     Returns dict: ai_probability, scores, reasoning, flags, generator_guess.
     """
     if not OPENAI_API_KEY:
@@ -652,12 +661,15 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
         # Low detail only for truly non-person content (cinematic/animal/static).
         img_detail = "low" if content_type in ("cinematic", "static") else "high"
 
+        from video_review import log_review, read_review, stable_upload
+        stable = stable_upload(review, model or GPT_MODEL)
+        stage = "mini" if model == GPT_MINI_MODEL else "full"
         content = [
             {
                 "type": "text",
                 "text": (
                     (physics_summary + "\n\n") if physics_summary else ""
-                ) + _DIMENSION_GUIDE
+                ) + (_UPLOAD_GUIDE if stable else _DIMENSION_GUIDE)
             }
         ]
 
@@ -674,7 +686,7 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             "model":       model or GPT_MODEL,
             "messages":    [{"role": "user", "content": content}],
             "max_tokens":  500,         # reduced from 800 — typical response is 260-310 tokens, 500 gives 60% buffer
-            "temperature": 0.1,
+            "temperature": 0 if stable else 0.1,
         }
 
         req = urllib.request.Request(
@@ -691,9 +703,7 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
         with _gpt_semaphore:
             for attempt in range(4):
                 try:
-                    from video_review import read_review
-                    body = read_review(req, timeout=60, review=review,
-                                       stage="mini" if model == GPT_MINI_MODEL else "full")
+                    body = read_review(req, timeout=60, review=review, stage=stage)
                     data = json.loads(body.decode("utf-8"))
                     break
                 except urllib.error.HTTPError as e:
@@ -708,8 +718,10 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
         if data is None:
             raise RuntimeError("GPT API failed after 4 attempts")
 
-        raw_text = data["choices"][0]["message"]["content"].strip()
-        log.info("gpt_vision raw response: %s", raw_text[:300])
+        choice = data["choices"][0]
+        message = choice["message"]
+        refusal = bool(message.get("refusal")) or choice.get("finish_reason") == "content_filter"
+        raw_text = "" if refusal else message["content"].strip()
 
         # Detect GPT content refusal — return neutral result rather than crashing
         # Refusals happen when frames contain sensitive historical content,
@@ -723,7 +735,8 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             "i can't help",
             "i'm unable to",
         ]
-        if any(p in raw_text.lower() for p in _refusal_phrases):
+        if refusal or any(p in raw_text.lower() for p in _refusal_phrases):
+            log_review(review, stage, req, data, valid=0)
             log.warning("gpt_vision: GPT refused request (content policy) — returning neutral")
             return {
                 "ai_probability":  50,
@@ -745,6 +758,9 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
 
         # Extract and clamp scores
         raw_scores = result.get("scores", {})
+        valid = sum(type(raw_scores.get(k)) in (int, float) and 0 <= raw_scores[k] <= 10
+                    for k in DIMENSIONS)
+        log_review(review, stage, req, data, valid=valid)
         scores = {}
         for dim in DIMENSIONS:
             val = raw_scores.get(dim, 5)
@@ -778,8 +794,8 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             if generator_guess == "Real":
                 generator_guess = "Unknown-AI"
             log.info(
-                "gpt_vision: large animal/action guard %d→%d hits=%d generator=%s",
-                old_prob, ai_prob, _large_action_hits, generator_guess
+                "gpt_vision: large animal/action guard %d→%d hits=%d",
+                old_prob, ai_prob, _large_action_hits
             )
         if _is_social_action and _large_action_hits >= 3 and ai_prob < 70:
             old_prob = ai_prob
@@ -787,8 +803,8 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             if generator_guess == "Real":
                 generator_guess = "Unknown-AI"
             log.info(
-                "gpt_vision: strong animal/action guard %d→%d hits=%d generator=%s",
-                old_prob, ai_prob, _large_action_hits, generator_guess
+                "gpt_vision: strong animal/action guard %d→%d hits=%d",
+                old_prob, ai_prob, _large_action_hits
             )
 
 
@@ -812,8 +828,8 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             if generator_guess == "Real":
                 generator_guess = "Unknown-AI"
             log.info(
-                "gpt_vision: public-event/destruction guard %d→%d hits=%d strong_hits=%d generator=%s",
-                old_prob, ai_prob, _event_hits, _event_strong_hits, generator_guess
+                "gpt_vision: public-event/destruction guard %d→%d hits=%d strong_hits=%d",
+                old_prob, ai_prob, _event_hits, _event_strong_hits
             )
         elif content_type in ("action", "cinematic") and _event_strong_hits >= 2 and ai_prob < 58:
             old_prob = ai_prob
@@ -821,8 +837,8 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             if generator_guess == "Real":
                 generator_guess = "Unknown-AI"
             log.info(
-                "gpt_vision: soft public-event/destruction guard %d→%d hits=%d strong_hits=%d generator=%s",
-                old_prob, ai_prob, _event_hits, _event_strong_hits, generator_guess
+                "gpt_vision: soft public-event/destruction guard %d→%d hits=%d strong_hits=%d",
+                old_prob, ai_prob, _event_hits, _event_strong_hits
             )
 
 
@@ -846,7 +862,8 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             if generator_guess == "Real":
                 generator_guess = "Unknown-AI"
             if ai_prob != old_prob:
-                log.info("gpt_vision: viral AI reel guard %d→%d hits=%d flags=%s", old_prob, ai_prob, _viral_hits, top_flags)
+                log.info("gpt_vision: viral AI reel guard %d→%d hits=%d flags=%d",
+                         old_prob, ai_prob, _viral_hits, len(top_flags))
 
         # Audio-visual manipulation boost
         # If GPT flagged manipulation signals AND score looks real (>40),
@@ -862,15 +879,17 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             old_prob = ai_prob
             ai_prob = max(ai_prob, 55)  # Push into UNDETERMINED minimum
             if ai_prob != old_prob:
-                log.info("gpt_vision: manipulation flag boost %d→%d flags=%s",
-                         old_prob, ai_prob, _manipulation_flags)
+                log.info("gpt_vision: manipulation flag boost %d→%d count=%d",
+                         old_prob, ai_prob, len(_manipulation_flags))
         elif generator_guess == "Manipulated" and ai_prob <= 40:
             log.info("gpt_vision: manipulation boost skipped — score=%d already AI territory",
                      ai_prob)
 
         log.info(
             "gpt_vision: ai_prob=%d  content=%s  generator=%s  scores=%s",
-            ai_prob, content_type, generator_guess,
+            ai_prob, content_type, generator_guess if generator_guess in (
+                "Sora", "Kling", "Runway", "Pika", "HeyGen", "Unknown-AI", "Manipulated", "Real"
+            ) else "Unknown",
             " ".join(f"{k[:4]}={v}" for k, v in scores.items())
         )
 
@@ -884,7 +903,7 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
         }
 
     except Exception as e:
-        log.error("gpt_vision error: %s", e)
+        log.error("gpt_vision error: %s", type(e).__name__)
         return {
             "ai_probability":  50,
             "reasoning":       f"GPT analysis error: {str(e)[:100]}",

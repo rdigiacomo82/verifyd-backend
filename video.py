@@ -1109,7 +1109,7 @@ def stamp_photo(input_path: str, output_path: str, cert_id: str) -> None:
     log.info("stamp_photo: success output=%s size=%d", output_path, sz)
 
 
-def _shared_clip_plan(video_path, info, second_start, *, closed_pts=None):
+def _shared_clip_plan(video_path, info, second_start, *, closed_pts=None, packets=None):
     """Share a decode only when timestamps and the seek boundary are unambiguous."""
     import json
     from fractions import Fraction
@@ -1217,17 +1217,20 @@ def _shared_clip_plan(video_path, info, second_start, *, closed_pts=None):
     shift = round(seek)
     # Container averages alone cannot establish actual frame timing.
     # Read at most one packet beyond the bounded count, without decoding.
-    probe = subprocess.run([
-        FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
-        "-read_intervals", "%+#561", "-show_entries",
-        "packet=pts,dts,duration,flags,pos,size:packet_side_data=side_data_type",
-        "-of", "json", video_path,
-    ], capture_output=True, text=True, timeout=5, check=True)
-    packets = json.loads(probe.stdout)["packets"]
+    if packets is None:
+        probe = subprocess.run([
+            FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+            "-read_intervals", "%+#561", "-show_entries",
+            "packet=pts,dts,duration,flags,pos,size:packet_side_data=side_data_type",
+            "-of", "json", video_path,
+        ], capture_output=True, text=True, timeout=5, check=True)
+        if probe.stderr:
+            return decline("packets")
+        packets = json.loads(probe.stdout)["packets"]
     # The validated time base is 1/N and ffprobe emits integer ticks. Keep
     # cadence, delay and rounding tests exact without constructing thousands
     # of intermediate Fractions per phone recording. Never round probe data.
-    if (probe.stderr or len(packets) != count or
+    if (len(packets) != count or
             any(type(p.get(key)) is not int for p in packets
                 for key in ("pts", "dts", "duration")) or packets[0]["pts"] != origin or
             not origin - 16 * step <= packets[0]["dts"] <= origin or
@@ -1404,7 +1407,7 @@ def _independent_avc(video_path, packets, *, hevc=False, verified_fields=False):
         os.close(fd)
 
 
-def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
+def _shared_upload_clips(video_path, info, second_start, offsets, encoder, *, packets=None):
     """Decode and Lanczos-scale overlapping windows once, or retry both independently."""
     import time
 
@@ -1435,7 +1438,8 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
     try:
         started = time.monotonic()
         closed_pts = set()
-        plan = _shared_clip_plan(video_path, info, second_start, closed_pts=closed_pts)
+        plan = _shared_clip_plan(video_path, info, second_start, closed_pts=closed_pts,
+                                 packets=packets)
         if plan is None:
             return None
         shift, second_frames = plan[:2]
@@ -1536,28 +1540,38 @@ def extract_clips_for_detection(video_path: str) -> list:
     fast = os.getenv("VERIFYD_FAST_CLIP_PROBE", "1") == "1"
     early_fps = False
     tune_clip = False
+    packets = None
     duration = None
     if fast:
         from video_cert import probe_key, remember_offset
         preview_key = probe_key(video_path)
         try:
-            from video_probe import report
+            from video_probe import phone_preflight, report
             info = report(video_path, FFPROBE_BIN)
+            fields = ("stream=codec_type,codec_name,avg_frame_rate,field_order,"
+                      "r_frame_rate,codec_tag_string,pix_fmt,width,height,start_pts,nb_frames,"
+                      "time_base,duration_ts,is_avc,nal_length_size,has_b_frames:"
+                      "stream_side_data=rotation,displaymatrix,side_data_type:stream_tags=language:"
+                      "format=duration,start_time,format_name")
+            if (info is None and tune_upload("CLIP") and
+                    os.getenv("VERIFYD_VIDEO_SHARED_CLIPS", "1") == "1" and
+                    os.getenv("VERIFYD_VIDEO_PHONE_STREAMS", "1") == "1"):
+                combined = phone_preflight(video_path, FFPROBE_BIN, fields)
+                if combined:
+                    info, packets = combined
             if info is None:
                 probe = subprocess.run([
                     FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
-                    "-show_entries", "stream=codec_type,codec_name,avg_frame_rate,field_order,"
-                    "r_frame_rate,codec_tag_string,pix_fmt,width,height,start_pts,nb_frames,"
-                    "time_base,duration_ts,is_avc,nal_length_size,has_b_frames:"
-                    "stream_side_data=rotation,displaymatrix,side_data_type:stream_tags=language:"
-                    "format=duration,start_time,format_name",
-                    "-of", "json", video_path
+                    "-show_entries", fields, "-of", "json", video_path
                 ], capture_output=True, text=True, timeout=10, check=True)
                 info = json.loads(probe.stdout)
                 clean_probe = not probe.stderr
             else:
                 clean_probe = True
-                log.info("Video source probe reused for clip extraction")
+                if packets is None:
+                    log.info("Video source probe reused for clip extraction")
+                else:
+                    log.info("Video HEVC combined stream and packet probe count=%d", len(packets))
             stream = info["streams"][0]
             if stream["codec_type"] == "video":
                 duration = float(info["format"]["duration"])
@@ -1640,7 +1654,8 @@ def extract_clips_for_detection(video_path: str) -> list:
             os.getenv("VERIFYD_VIDEO_SHARED_CLIPS", "1") == "1"):
         second_start = f"{_start(offsets[1]):.3f}"
         if _start(offsets[0]) == 0 and 0 < float(second_start) < 8.0:
-            shared = _shared_upload_clips(video_path, info, second_start, offsets, encoder)
+            shared = _shared_upload_clips(video_path, info, second_start, offsets, encoder,
+                                          packets=packets)
             if shared:
                 log.info("Clip extraction duration_ms=%d count=2 early_fps=False shared=True",
                          1000 * (time.monotonic() - started))

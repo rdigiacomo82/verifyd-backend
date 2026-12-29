@@ -65,3 +65,42 @@ class SourceProbe(unittest.TestCase):
         ]:
             with patcher, source.upload_probe(self.path):
                 self.assertIsNone(self.save())
+
+    def test_phone_packet_and_stream_read_is_bounded_and_job_local(self):
+        import json
+        import subprocess
+        self.video.update(codec_tag_string="hvc1", pix_fmt="yuv420p", start_pts=0,
+                          width=1920, height=1080, time_base="1/90000", nb_frames="478",
+                          avg_frame_rate="21510000/717259", duration_ts=1434517)
+        data = {"streams":[self.video.copy()], "format":self.data["format"].copy()}
+        packets = [{"pts":i*3000} for i in range(478)]
+        def read():
+            return source.phone_preflight(self.path, "configured-ffprobe", "stream=codec_type")
+        with source.upload_probe(self.path), patch.object(subprocess, "run") as submit:
+            self.assertIs(self.save(), self.data)
+            result = SimpleNamespace(stderr="", stdout=json.dumps(dict(data, packets=packets)))
+            submit.return_value = result
+            self.assertEqual(read(), (data, packets))
+            submit.assert_called_once()
+            args = submit.call_args.args[0]
+            self.assertEqual(args[0], "configured-ffprobe")
+            self.assertEqual(args[args.index("-read_intervals")+1], "%+#561")
+            self.assertIn("packet=pts,dts,duration,flags,pos,size", args[args.index("-show_entries")+1])
+            self.assertEqual(self.save(), self.data)
+            self.assertNotIn("packets", self.data)
+            for fields in (dict(stderr="warning"),dict(stdout="invalid"),
+                           dict(stdout=json.dumps(dict(data, packets=packets[:-1]))),
+                           dict(stdout=json.dumps(dict(data, packets=packets,
+                               streams=[dict(self.video, duration_ts=1434518)])))):
+                submit.return_value = SimpleNamespace(**{**vars(result), **fields})
+                self.assertIsNone(read())
+            with patch.dict(os.environ, VERIFYD_VIDEO_CPU_PHONE_PREFLIGHT="0"):
+                submit.reset_mock()
+                self.assertIsNone(read())
+                submit.assert_not_called()
+            def mutate(*args, **kwargs):
+                self.path.write_bytes(b"replacement")
+                return result
+            submit.side_effect = mutate
+            self.assertIsNone(read())
+        self.assertIsNone(read())
