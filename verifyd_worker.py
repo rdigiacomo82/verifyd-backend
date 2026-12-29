@@ -194,6 +194,26 @@ def _preload_audio_imports() -> bool:
     return True
 
 
+def _preload_video_tools() -> None:
+    """Resolve code only. Never create storage sessions, pools or clients before fork."""
+    if os.getenv("VERIFYD_VIDEO_IMPORT_WARM", "1") == "1":
+        started = time.monotonic()
+        try:
+            import boto3.s3.transfer
+            import cv2
+            import yt_dlp
+            log.info("Video transfer and decoder imports ready duration_ms=%d",
+                     1000 * (time.monotonic() - started))
+        except Exception:
+            log.warning("Video library preload unavailable, using job imports")
+    try:
+        from video_cert import preload_watermark
+        if preload_watermark():
+            log.info("Video watermark ready")
+    except Exception:
+        log.warning("Video watermark preload unavailable, using job preparation")
+
+
 def main() -> int:
     from redis import Redis
     from rq import Queue, Worker
@@ -213,6 +233,7 @@ def main() -> int:
     _preload_deepfake()
     if "verifyd" in queue_names:
         _preload_audio_imports()
+        _preload_video_tools()
 
     try:
         _log_voicemail_readiness(queue_names)

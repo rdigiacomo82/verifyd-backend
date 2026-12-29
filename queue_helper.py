@@ -19,6 +19,7 @@
 import json
 import logging
 import os
+import time
 from typing import Any, Dict, Optional
 
 log = logging.getLogger("verifyd.queue")
@@ -196,11 +197,43 @@ def _enqueue_file_job(
 # ─────────────────────────────────────────────────────────────
 #  Video helpers
 # ─────────────────────────────────────────────────────────────
+def warm_video_intake():
+    """Prepare API-local libraries and restricted scanner clients without network I/O."""
+    if (os.getenv("VERIFYD_VIDEO_INTAKE_WARM", "1") != "1"
+            or os.getenv("VERIFYD_VIDEO_TRANSFER_FAST", "1") != "1"
+            or os.getenv("VERIFYD_UPLOAD_SCAN_EXTENDED_PATHS") != "1"
+            or os.getenv("VERIFYD_UPLOAD_SCANNER_TRANSPORT") != "r2_production"
+            or os.getenv("VERIFYD_PRODUCTION_MAILBOX_ENABLED") != "1"):
+        return
+    start = time.monotonic()
+    try:
+        from upload_scan_gate import enabled
+        if enabled("VIDEO"):
+            return
+        from upload_scanner.quarantine_production_candidate import _mailbox
+        # Discard this mailbox. Each inspection still authenticates its role,
+        # reads the current signing keys and verifies a new whole-file verdict.
+        _mailbox("producer", reuse_store=True)
+        prepared = time.monotonic()
+        # Resolve cold imports, never create a Redis connection or submit a job.
+        import redis
+        import rq
+        import storage
+        from boto3.s3.transfer import TransferConfig
+        log.info("Video intake ready scanner_setup_ms=%d queue_setup_ms=%d",
+                 1000 * (prepared-start), 1000 * (time.monotonic()-prepared))
+    except Exception:
+        # No bypass on failure. The upload path always runs the original gate.
+        log.warning("Video intake preload unavailable, using request-time setup")
+
+
 def enqueue_upload(job_id: str, raw_path: str, filename: str, email: str, suppress_email: bool = False):
     """Store uploaded video and enqueue video analysis."""
+    start = time.monotonic()
     from worker import process_upload_job
 
-    return _enqueue_file_job(
+    imported = time.monotonic()
+    result = _enqueue_file_job(
         job_id=job_id,
         raw_path=raw_path,
         filename=filename,
@@ -209,6 +242,9 @@ def enqueue_upload(job_id: str, raw_path: str, filename: str, email: str, suppre
         job_timeout=1200,
         suppress_email=suppress_email,
     )
+    log.info("Video enqueue import_ms=%d transfer_and_queue_ms=%d",
+             1000 * (imported-start), 1000 * (time.monotonic()-imported))
+    return result
 
 
 def enqueue_link(job_id: str, video_url: str, email: str, double_count: bool = False):
