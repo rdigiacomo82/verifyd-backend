@@ -30,6 +30,26 @@ class SafetyNotificationTests(unittest.TestCase):
             self.assertEqual(apple["aps"]["interruption-level"], "time-sensitive" if category in {"urgent", "all_clear"} else "active")
             self.assertEqual(apple["aps"]["sound"], {"urgent": "verifyd_emergency_v2.wav", "all_clear": "verifyd_all_clear.wav", "routine": "default"}[category])
 
+    def test_only_urgent_and_clear_route_to_expanded_apple_notifications(self):
+        expected = {"urgent": ("VERIFYD_SAFETY_URGENT", "Urgent Safety alert"),
+                    "all_clear": ("VERIFYD_SAFETY_ALL_CLEAR", "All Clear update")}
+        for category, (identifier, title) in expected.items():
+            with self.subTest(category=category):
+                apple, android = native_payloads(category, "private-incident-id", 120, 900)
+                aps = apple["aps"]
+                self.assertEqual(aps["category"], identifier)
+                self.assertEqual(aps["alert"]["title"], title)
+                self.assertIn("VeriFYD Safety", aps["alert"]["body"])
+                self.assertEqual(aps["interruption-level"], "time-sensitive")
+                self.assertEqual(apple["verifyd_safety"]["type"], category)
+                self.assertNotIn("private-incident-id", repr(apple))
+                self.assertNotIn(identifier, repr(android))
+        for category in ("message", "school_media", "routine", "drill"):
+            with self.subTest(category=category):
+                apple, _ = native_payloads(category, "test", 120, 900)
+                self.assertNotIn("category", apple["aps"])
+                self.assertNotIn("verifyd_safety", apple)
+
     def test_message_is_ordinary_and_backward_compatible(self):
         apple, android = native_payloads("message", "private-reply-id", 120, 900)
         self.assertEqual(apple["aps"]["interruption-level"], "active")
