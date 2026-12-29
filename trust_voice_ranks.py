@@ -296,3 +296,7 @@ def award_verified_challenge(identity_id: str, challenge_id: str, evidence_ref: 
 
 
 nova_rewards.install(router, _owner, _snapshot, get_db)
+
+# Shared physical rewards shop; routes and schema fail closed by default.
+from verifyd_rewards_shop import router as rewards_shop_router
+router.include_router(rewards_shop_router)
