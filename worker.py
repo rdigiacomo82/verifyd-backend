@@ -307,6 +307,7 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         r.delete(file_key)
         sha256 = hashlib.sha256(file_bytes).hexdigest()
 
+    pending = None
     try:
         log.info("Worker: starting detection for job=%s", job_id)
 
@@ -333,7 +334,9 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         overlap = os.getenv("VERIFYD_VIDEO_REVIEW_OVERLAP", "1") == "1"
         from video_review import upload_review
         from video_probe import upload_probe
-        with upload_review() as review, upload_probe(tmp_path):
+        from video_pending import PendingPreview
+        pending = PendingPreview(tmp_path, job_id)
+        with upload_review(pending=pending) as review, upload_probe(tmp_path):
             authenticity, label, detail = run_detection_multiclip(
                 tmp_path, overlap_review=overlap, review=review)
         content_credentials_report = _content_credentials_report_for_path(tmp_path, filename, "video")
@@ -343,6 +346,8 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         )
         ui_text, color, _default_certify = LABEL_UI.get(label, ("VIDEO UNDETERMINED", "blue", False))
         certify = bool(certify and _default_certify)
+        if not certify:
+            pending.close()
 
         increment_user_uses(email)
         insert_certificate(
@@ -397,7 +402,8 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
             certified_path = os.path.join(tempfile.gettempdir(), f"cert_{job_id}.mp4")
             download_url = f"{BASE_URL}/download/{job_id}"
             try:
-                stamp_preview(tmp_path, certified_path, job_id)
+                if not pending.finish(certified_path, label=label, certify=certify):
+                    stamp_preview(tmp_path, certified_path, job_id)
 
                 if not os.path.isfile(certified_path) or not os.path.getsize(certified_path):
                     raise RuntimeError("Certified preview unavailable")
@@ -454,6 +460,8 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         _store_result(r, job_id, result)
         return result
     finally:
+        if pending is not None:
+            pending.close()
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
             log.info("Worker: cleaned up temp file %s", tmp_path)

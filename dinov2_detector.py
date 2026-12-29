@@ -557,6 +557,39 @@ def _shadow_geometry(frames, canonical_clip):
     return _extract_restrav_geometry(frames)
 
 
+def _upload_features(frames):
+    """Run the same eight FP32 forwards on the one-vCPU upload worker."""
+    from video_cpu import one_thread, tune_upload
+    if not tune_upload("DINO"):
+        return _extract_features(frames)
+    try:
+        import torch
+        threads = torch.get_num_threads()
+        eligible = (threads > 1 and len(frames) == _MAX_FRAMES and not _dino_model.training
+                    and _dino_model.device.type == "cpu" and _dino_model.dtype == torch.float32)
+    except (ImportError, AttributeError, TypeError, RuntimeError):
+        eligible = False
+    if not eligible:
+        return _extract_features(frames)
+    # A different CPU reduction order can change the low bits. Re-run with
+    # original settings for incomplete data or near any scoring boundary.
+    boundaries = {"patch_var": (.06, .09, .12, .15, .22, .30),
+                  "cls_patch_sim": (.15, .20, .30, .38, .45),
+                  "cls_consistency": (.55, .65, .93, .95, .97)}
+    try:
+        with one_thread(torch.get_num_threads, torch.set_num_threads):
+            result = _extract_features(frames)
+        if (result and result["n_frames"] == len(frames) and
+                all(np.isfinite(result[k]) and all(abs(result[k]-cut) > .001 for cut in cuts)
+                    for k, cuts in boundaries.items())):
+            log.info("Video DINOv2 CPU threads=%d->1 default_rescore=False", threads)
+            return result
+    except (RuntimeError, ValueError, KeyError, TypeError):
+        pass
+    log.info("Video DINOv2 CPU threads=%d->1 default_rescore=True", threads)
+    return _extract_features(frames)
+
+
 def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]:
     """
     Run DINOv2 feature analysis on a video clip.
@@ -565,6 +598,11 @@ def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]
         (dino_ai_score, signals_dict)
         dino_ai_score: 0-100, higher = more likely AI
     """
+    from video_cpu import tune_upload
+    # ReStraV here is benchmark-only. Scoring, frame count, and the separate
+    # shadow-drift detector are unchanged. Preserve diagnostics outside uploads.
+    benchmark = _restrav_shadow_enabled() and not (
+        canonical_clip and tune_upload("SKIP_BENCHMARK"))
     signals: Dict = {
         "patch_var":       None,
         "cls_patch_sim":   None,
@@ -573,7 +611,7 @@ def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]
         "available":       False,
 
         # VERIFYD_RESTRAV_SHADOW_V1
-        "restrav_shadow_enabled": _restrav_shadow_enabled(),
+        "restrav_shadow_enabled": benchmark,
         "restrav_available": False,
         "restrav_n_frames": 0,
         "restrav_feature_vector": [],
@@ -596,7 +634,7 @@ def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]
             log.debug("DINOv2: insufficient frames (%d)", len(frames))
             return 0, signals
 
-        feats = _extract_features(frames)
+        feats = _upload_features(frames) if canonical_clip else _extract_features(frames)
         if feats is None:
             return 0, signals
 
@@ -685,7 +723,7 @@ def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]
         # It MUST NOT alter score or production classification.
         # ====================================================
         scored = monotonic()
-        if _restrav_shadow_enabled():
+        if benchmark:
             try:
                 restrav_frames = _extract_restrav_frames(
                     video_path,

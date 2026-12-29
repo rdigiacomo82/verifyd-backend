@@ -16,10 +16,11 @@ _ENDPOINT = "https://api.openai.com/v1/chat/completions"
 class UploadReview:
     fast_audio: bool
     client: object = None
+    pending: object = None
 
 
 @contextmanager
-def upload_review():
+def upload_review(*, pending=None):
     # Resolve RQ state on the job thread. The audio executor receives only
     # this job's options, never the parent queue or another job's connection.
     fast_audio = tune_upload("AUDIO")
@@ -41,7 +42,7 @@ def upload_review():
             # No request has been made. The existing urllib transport is safe.
             log.warning("Video review connection pooling unavailable")
     try:
-        yield UploadReview(fast_audio, client)
+        yield UploadReview(fast_audio, client, pending)
     finally:
         if client is not None:
             try:
@@ -53,6 +54,11 @@ def upload_review():
 def read_review(req, *, timeout, review, stage):
     """One submission per call. The existing vision caller owns 429 backoff."""
     client = review.client if review is not None else None
+    # Begin local work only when actually dispatching the final model.
+    # No extra model calls. A retry cannot launch another encoder.
+    pending = getattr(review, "pending", None)
+    if stage == "full" and pending is not None:
+        pending.start()
     started = time.monotonic()
     try:
         if client is None:

@@ -23,6 +23,7 @@ class HevcEditList(unittest.TestCase):
         self.make_plan = ns["_shared_clip_plan"]
         self.enterContext(patch.dict(os.environ, VERIFYD_VIDEO_PHONE_STREAMS="1",
                                      VERIFYD_VIDEO_EXTENDED_CLIPS="1", VERIFYD_VIDEO_HEVC_FIELDS="1",
+                                     VERIFYD_VIDEO_HEVC_ONE_TICK="1",
                                      VERIFYD_VIDEO_HEVC_TAIL="1"))
         # 478 samples. The nominal 1,434,518 ticks are clipped to 15,938 ms
         # in the edit list. Only the final sample's duration changes.
@@ -83,3 +84,46 @@ class HevcEditList(unittest.TestCase):
         raw[30*7 + 4] = 0x2a
         self.path.write_bytes(raw)
         self.assertIsNone(self.plan())
+
+    def test_terminal_packet_is_one_tick_longer_than_the_track(self):
+        # Full sample table vs. a 90 kHz track ending one tick earlier.
+        expected = self.plan()
+        self.stream["duration_ts"] = 1434517
+        self.packets[-1]["duration"] = 3002
+        self.assertEqual(self.packets[-1]["pts"] + self.packets[-1]["duration"], 1434518)
+        with self.assertLogs(self.log) as logs:
+            plan = self.plan()
+        self.assertEqual(plan, expected)
+        self.assertEqual(plan[:3], (572400, 240, 1301400))
+        self.assertEqual(len(plan[3]), 434)
+        self.assertIn("correction_ticks=1", " ".join(logs.output))
+        for flag in ("VERIFYD_VIDEO_HEVC_FIELDS", "VERIFYD_VIDEO_HEVC_TAIL",
+                     "VERIFYD_VIDEO_HEVC_ONE_TICK"):
+            with patch.dict(os.environ, {flag: "0"}):
+                self.assertIsNone(self.plan())
+        with patch.dict(self.packets[-1], duration=3001):
+            # Other demuxers already trim the last packet for us.
+            self.assertEqual(self.plan(), expected)
+
+    def test_tail_never_repairs_in_window_gaps_unknown_packet_ends_or_open_gops(self):
+        self.stream["duration_ts"] = 1434517
+        self.packets[-1]["duration"] = 3002
+        with patch.dict(self.stream, duration_ts=1434516):
+            self.assertIsNone(self.plan())
+        for index, field in ((-1, dict(duration=3000)), (-1, dict(duration=3003)),
+                             (191, dict(duration=self.packets[191]["duration"]+1)),
+                             (191, dict(dts=self.packets[191]["dts"]+1)),
+                             (191, dict(pts=self.packets[191]["pts"]+1)),
+                             (0, dict(side_data_list=[dict(side_data_type="New Extradata")]))):
+            with patch.dict(self.packets[index], field):
+                self.assertIsNone(self.plan())
+        original = self.path.read_bytes()
+        key = self.packets[180]["pos"] + 4
+        for nal, reason in ((0x2a, "random_access"), (0x40, "parameter_set"),
+                            (0x42, "parameter_set"), (0x44, "parameter_set"),
+                            (0x4e, "metadata"), (0x02, "picture_layout")):
+            self.path.write_bytes(original[:key] + bytes([nal]) + original[key+1:])
+            with self.assertLogs(self.log) as logs:
+                self.assertIsNone(self.plan())
+            self.assertIn("reason=" + reason, " ".join(logs.output))
+            self.assertNotIn("private", " ".join(logs.output))
