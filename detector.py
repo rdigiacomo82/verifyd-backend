@@ -63,7 +63,7 @@ def _frequency_score(gray: np.ndarray) -> float:
     return float(high_freq / total)
 
 
-def _dct_grid_artifact(gray: np.ndarray, block_size: int = 8) -> float:
+def _dct_grid_artifact(gray: np.ndarray, block_size: int = 8, *, optimize_visual=False) -> float:
     h, w = gray.shape
     bh = (h // block_size) * block_size
     bw = (w // block_size) * block_size
@@ -74,8 +74,26 @@ def _dct_grid_artifact(gray: np.ndarray, block_size: int = 8) -> float:
     n = block_size
     blocks = crop.reshape(bh // n, n, bw // n, n).transpose(0, 2, 1, 3).reshape(-1, n, n)
     coeff = np.empty_like(blocks)
-    for src, dst in zip(blocks, coeff):
-        cv2.dct(src, dst)
+    # On low-detail frames many 8x8 blocks repeat exactly. Use the full
+    # block bytes, not a similarity score. Keep each block's original place
+    # in the reduction. A sparse probe avoids bookkeeping on busy frames.
+    reuse = False
+    if optimize_visual and n == 8 and 64 <= len(blocks) <= 4096:
+        probe = blocks[::13]
+        reuse = len({src.tobytes() for src in probe}) * 4 <= len(probe) * 3
+    if reuse:
+        seen = {}
+        for src, dst in zip(blocks, coeff):
+            key = src.tobytes()
+            previous = seen.get(key)
+            if previous is None:
+                cv2.dct(src, dst)
+                seen[key] = dst
+            else:
+                dst[:] = previous
+    else:
+        for src, dst in zip(blocks, coeff):
+            cv2.dct(src, dst)
     values = np.abs(coeff)
     border_vals = np.concatenate((values[:, 0], values[:, -1], values[:, :, 0],
                                   values[:, :, -1]), axis=1).mean(axis=1)
@@ -462,7 +480,15 @@ def _interframe_diff_variance(motion_scores: List[float]) -> float:
 
 
 # ── v8: Flat-region noise floor ──────────────────────────────
-def _flat_region_noise_floor(frames_gray: List[np.ndarray]) -> float:
+def _luma_blocks(gray: np.ndarray) -> np.ndarray:
+    """Original 16x16 uint8 luma patches, in raster order, excluding the final boundary."""
+    h, w = gray.shape
+    rows, cols = (h - 1) // 16, (w - 1) // 16
+    grid = gray[:rows*16, :cols*16].reshape(rows, 16, cols, 16)
+    return grid.transpose(0, 2, 1, 3).reshape(-1, 256)
+
+
+def _flat_region_noise_floor(frames_gray: List[np.ndarray], *, optimize_visual=False) -> float:
     """
     Measures noise standard deviation in the 10% flattest image patches.
     AI renders: near-zero noise in flat areas (computed pixel values, no photon noise).
@@ -481,15 +507,25 @@ def _flat_region_noise_floor(frames_gray: List[np.ndarray]) -> float:
     for g in frames_gray[:20]:
         h, w = g.shape
         ph, pw = 16, 16
-        patch_vars = []
-        for y in range(0, h - ph, ph):
-            for x in range(0, w - pw, pw):
-                patch = g[y:y+ph, x:x+pw]
-                brightness = float(patch.mean())
-                # Guard: skip dark crushed patches (H.264 quantization makes them falsely clean)
-                if brightness < 40:
-                    continue
-                patch_vars.append((float(patch.var()), y, x))
+        # With 256 integer pixels all means and squared deviations are
+        # exactly representable in float64. Retain coordinate ties and both
+        # brightness guards in their original order around the percentile.
+        if optimize_visual and g.dtype == np.uint8 and min(h, w) > ph:
+            patches = _luma_blocks(g)
+            cols = (w - 1) // pw
+            variances = patches.var(axis=1)
+            patch_vars = [(float(variances[i]), (i // cols) * ph, (i % cols) * pw)
+                          for i in np.flatnonzero(patches.mean(axis=1) >= 40).tolist()]
+        else:
+            patch_vars = []
+            for y in range(0, h - ph, ph):
+                for x in range(0, w - pw, pw):
+                    patch = g[y:y+ph, x:x+pw]
+                    brightness = float(patch.mean())
+                    # Guard: skip dark crushed patches (H.264 quantization makes them falsely clean)
+                    if brightness < 40:
+                        continue
+                    patch_vars.append((float(patch.var()), y, x))
         if not patch_vars:
             continue
         patch_vars.sort()
@@ -543,7 +579,7 @@ def _shadow_direction_drift(frames_gray: List[np.ndarray]) -> float:
 
 
 # ── v9: Omnidirectional flow entropy (cinematic AI) ──────────
-def _omni_flow_entropy(frames_gray: List[np.ndarray]) -> float:
+def _omni_flow_entropy(frames_gray: List[np.ndarray], *, optimize_visual=False) -> float:
     """
     Measures the UNIFORMITY of optical flow direction distribution.
     This is the INVERSE complement to the existing flow_dir_entropy crowd signal.
@@ -565,6 +601,8 @@ def _omni_flow_entropy(frames_gray: List[np.ndarray]) -> float:
     if len(frames_gray) < 4:
         return 2.0
     all_angles = []
+    count = 0
+    bins = np.zeros(16, dtype=np.int64)
     for i in range(1, min(len(frames_gray), 20)):
         flow = cv2.calcOpticalFlowFarneback(
             frames_gray[i-1], frames_gray[i], None,
@@ -572,10 +610,17 @@ def _omni_flow_entropy(frames_gray: List[np.ndarray]) -> float:
         mag, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
         significant = mag > 1.0
         if significant.any():
-            all_angles.extend(ang[significant].flatten().tolist())
-    if len(all_angles) < 50:
+            if optimize_visual:
+                # Match the float64 conversion of the original Python list,
+                # adding integer bin counts instead of storing millions of floats.
+                angles = ang[significant].astype(np.float64)
+                count += angles.size
+                bins += np.histogram(angles, bins=16, range=(0, 2 * np.pi))[0]
+            else:
+                all_angles.extend(ang[significant].flatten().tolist())
+    if (count if optimize_visual else len(all_angles)) < 50:
         return 2.0
-    hist, _ = np.histogram(all_angles, bins=16, range=(0, 2 * np.pi))
+    hist = bins if optimize_visual else np.histogram(all_angles, bins=16, range=(0, 2 * np.pi))[0]
     hist = hist / (hist.sum() + 1e-10)
     entropy = float(-np.sum(hist * np.log2(hist + 1e-10)))
     return entropy
@@ -850,7 +895,7 @@ def _hf_laplacian_kurtosis(video_path: str, n_frames: int = 15) -> float:
         return 0.0
 
 
-def _flat_region_sensor_noise(video_path: str, n_frames: int = 20) -> float:
+def _flat_region_sensor_noise(video_path: str, n_frames: int = 20, *, optimize_visual=False) -> float:
     """
     Measure noise level in the flattest (most uniform) regions of each frame.
 
@@ -876,11 +921,14 @@ def _flat_region_sensor_noise(video_path: str, n_frames: int = 20) -> float:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float64)
             h, w = gray.shape
             block = 16
-            block_stds = []
-            for y in range(0, h - block, block):
-                for x in range(0, w - block, block):
-                    patch = gray[y:y+block, x:x+block]
-                    block_stds.append(patch.std())
+            if optimize_visual and min(h, w) > block and gray.size <= 512 * 1024:
+                block_stds = _luma_blocks(gray).std(axis=1).tolist()
+            else:
+                block_stds = []
+                for y in range(0, h - block, block):
+                    for x in range(0, w - block, block):
+                        patch = gray[y:y+block, x:x+block]
+                        block_stds.append(patch.std())
             if block_stds:
                 block_stds.sort()
                 n_flat = max(1, len(block_stds) // 7)
@@ -920,7 +968,7 @@ def _color_channel_correlation(video_path: str, n_frames: int = 20) -> float:
         return 0.0
 
 
-def detect_ai(video_path: str) -> int:
+def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     """
     Analyze video for AI-generation signals.
     Returns 0-100 where HIGH = likely AI, LOW = likely real.
@@ -1018,7 +1066,7 @@ def detect_ai(video_path: str) -> int:
         edge_pixels = np.count_nonzero(edges_raw)
         edge_counts_temporal.append(float(edge_pixels))
         edge_scores.append(float(edge_pixels / edges_raw.size * 100))
-        dct_grid_scores.append(_dct_grid_artifact(gray))
+        dct_grid_scores.append(_dct_grid_artifact(gray, optimize_visual=optimize_visual))
         grad_entropy_scores.append(_gradient_orientation_entropy(gray))
         texture_entropy_scores.append(_local_texture_entropy(gray))
         color_corr_scores.append(_color_channel_noise_correlation(frame))
@@ -1120,9 +1168,9 @@ def detect_ai(video_path: str) -> int:
     # ── NEW v7/v8/v9 signals ─────────────────────────────────
     motion_period   = _motion_periodicity(motion_scores)
     ifdv            = _interframe_diff_variance(motion_scores)
-    noise_floor     = _flat_region_noise_floor(v9_all_gray_frames)
+    noise_floor     = _flat_region_noise_floor(v9_all_gray_frames, optimize_visual=optimize_visual)
     shadow_drift    = _shadow_direction_drift(v9_all_gray_frames)
-    omni_flow_ent   = _omni_flow_entropy(v9_all_gray_frames)
+    omni_flow_ent   = _omni_flow_entropy(v9_all_gray_frames, optimize_visual=optimize_visual)
     edge_mean_var, edge_cov_var = _edge_temporal_coherence(v9_all_gray_frames)
     tcv             = _temporal_color_variance(v5_bgr_frames)   # reuse BGR sample set
 
@@ -1436,7 +1484,7 @@ def detect_ai(video_path: str) -> int:
     # Physics: shot noise + PRNU both scale with sensor characteristics.
     # Validated 8/8: Real=1.55-2.54, AI=0.54-1.33. Threshold=1.40.
     # Guard: skip for very short clips — not enough flat regions to sample
-    _flat_noise = _flat_region_sensor_noise(video_path)
+    _flat_noise = _flat_region_sensor_noise(video_path, optimize_visual=optimize_visual)
     log.info("FLAT_NOISE (PRNU proxy): %.4f", _flat_noise)
     # FLAT_NOISE scoring — graduated thresholds to avoid binary cliff edges
     # that cause large swings from small encode differences.

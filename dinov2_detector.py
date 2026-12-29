@@ -57,6 +57,7 @@
 
 import os
 import logging
+from time import monotonic
 import numpy as np
 from typing import Tuple, Dict, List, Optional
 
@@ -249,6 +250,7 @@ def _extract_restrav_frames(
     video_path: str,
     n_frames: int = _RESTRAV_FRAMES,
     window_sec: float = _RESTRAV_WINDOW_SEC,
+    *, canonical_clip=False,
 ) -> List[np.ndarray]:
     """
     Sample a centered temporal window for ReStraV shadow analysis.
@@ -299,12 +301,17 @@ def _extract_restrav_frames(
             dtype=np.float64,
         )
 
+        indices = [max(0, min(total - 1, int(round(float(t) * fps)))) for t in times]
+        if canonical_clip:
+            from video_cpu import read_clip_frames
+            sampled = read_clip_frames(cap, indices)
+            cap.release()
+            if sampled is not None:
+                return sampled
+            cap = cv2.VideoCapture(video_path)
+
         frames = []
-
-        for t in times:
-            frame_index = int(round(float(t) * fps))
-            frame_index = max(0, min(total - 1, frame_index))
-
+        for frame_index in indices:
             cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
             ret, frame = cap.read()
 
@@ -499,7 +506,7 @@ def _extract_restrav_geometry(
         return None
 
 
-def _extract_frames(video_path: str, max_frames: int) -> List[np.ndarray]:
+def _extract_frames(video_path: str, max_frames: int, *, canonical_clip=False) -> List[np.ndarray]:
     """Extract evenly-spaced BGR frames from video."""
     try:
         import cv2
@@ -510,6 +517,13 @@ def _extract_frames(video_path: str, max_frames: int) -> List[np.ndarray]:
             return []
 
         step = max(1, total // max_frames)
+        if canonical_clip:
+            from video_cpu import read_clip_frames
+            sampled = read_clip_frames(cap, range(0, min(total, max_frames * step), step))
+            cap.release()
+            if sampled is not None:
+                return sampled
+            cap = cv2.VideoCapture(video_path)
         frames = []
         for i in range(0, min(total, max_frames * step), step):
             if len(frames) >= max_frames:
@@ -524,7 +538,26 @@ def _extract_frames(video_path: str, max_frames: int) -> List[np.ndarray]:
         return []
 
 
-def analyze_dinov2(video_path: str) -> Tuple[int, Dict]:
+def _shadow_geometry(frames, canonical_clip):
+    """Bound only the non-scoring diagnostic on the single-vCPU upload worker."""
+    from video_cpu import one_thread, tune_upload
+    if canonical_clip and tune_upload("SHADOW"):
+        try:
+            import torch
+            eligible = (not _dino_model.training and _dino_model.device.type == "cpu"
+                        and _dino_model.dtype == torch.float32 and torch.get_num_threads() > 1)
+        except (ImportError, AttributeError, TypeError, RuntimeError):
+            eligible = False
+        if eligible:
+            with one_thread(torch.get_num_threads, torch.set_num_threads):
+                result = _extract_restrav_geometry(frames)
+            if result and result.get("n_frames") == len(frames):
+                return result
+            log.warning("ReStraV incomplete, retrying with original CPU settings")
+    return _extract_restrav_geometry(frames)
+
+
+def analyze_dinov2(video_path: str, *, canonical_clip=False) -> Tuple[int, Dict]:
     """
     Run DINOv2 feature analysis on a video clip.
 
@@ -557,7 +590,8 @@ def analyze_dinov2(video_path: str) -> Tuple[int, Dict]:
     signals["available"] = True
 
     try:
-        frames = _extract_frames(video_path, _MAX_FRAMES)
+        started = monotonic()
+        frames = _extract_frames(video_path, _MAX_FRAMES, canonical_clip=canonical_clip)
         if len(frames) < 2:
             log.debug("DINOv2: insufficient frames (%d)", len(frames))
             return 0, signals
@@ -650,15 +684,17 @@ def analyze_dinov2(video_path: str) -> Tuple[int, Dict]:
         # Collect ReStraV temporal geometry for benchmarking.
         # It MUST NOT alter score or production classification.
         # ====================================================
+        scored = monotonic()
         if _restrav_shadow_enabled():
             try:
                 restrav_frames = _extract_restrav_frames(
                     video_path,
                     n_frames=_RESTRAV_FRAMES,
                     window_sec=_RESTRAV_WINDOW_SEC,
+                    canonical_clip=canonical_clip,
                 )
 
-                restrav = _extract_restrav_geometry(restrav_frames)
+                restrav = _shadow_geometry(restrav_frames, canonical_clip)
 
                 if restrav:
                     signals["restrav_available"] = True
@@ -733,6 +769,10 @@ def analyze_dinov2(video_path: str) -> Tuple[int, Dict]:
                     restrav_exc,
                 )
 
+        if canonical_clip:
+            log.info("Video DINOv2 score_ms=%d shadow_ms=%d frames=%d shadow_frames=%d",
+                     (scored - started) * 1000, (monotonic() - scored) * 1000,
+                     feats["n_frames"], signals["restrav_n_frames"])
         log.info("DINOv2: score=%d [%s]", score, " ".join(components))
         return score, signals
 

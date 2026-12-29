@@ -48,6 +48,7 @@
 import numpy as np
 import cv2
 import logging
+from functools import lru_cache
 from typing import Tuple, Dict, List
 
 log = logging.getLogger("verifyd.npr")
@@ -60,7 +61,7 @@ _FRAME_SIZE        = 256   # resize to this for FFT consistency
 _LAPLACIAN_KERNEL  = np.array([[0,-1,0],[-1,4,-1],[0,-1,0]], dtype=np.float32)
 
 
-def analyze_npr(video_path: str) -> Tuple[int, Dict]:
+def analyze_npr(video_path: str, *, canonical_clip: bool = False) -> Tuple[int, Dict]:
     """
     Run NPR frequency domain analysis on a video clip.
 
@@ -78,7 +79,9 @@ def analyze_npr(video_path: str) -> Tuple[int, Dict]:
     }
 
     try:
-        frames = _extract_gray_frames(video_path, _MAX_FRAMES)
+        frames = _read_canonical_frames(video_path) if canonical_clip else None
+        if frames is None:
+            frames = _extract_gray_frames(video_path, _MAX_FRAMES)
         if len(frames) < 3:
             log.debug("NPR: insufficient frames (%d) in %s", len(frames), video_path)
             return 0, signals
@@ -87,19 +90,23 @@ def analyze_npr(video_path: str) -> Tuple[int, Dict]:
         components = []
 
         # ── Signal 1: Spectral slope ──────────────────────────
-        slope, slope_score = _analyze_spectral_slope(frames)
+        # All three frequency tests use the same unmodified FFT magnitudes.
+        # Keep them local to this clip, never in the geometry cache.
+        magnitudes = _fft_magnitudes(frames)
+        slope, slope_score = _analyze_spectral_slope(frames, magnitudes=magnitudes)
         signals["spectral_slope"] = round(slope, 4)
         score += slope_score
         components.append(f"slope={slope:.3f}→{slope_score:+d}")
 
         # ── Signal 2: Grid artifact strength ─────────────────
-        grid_strength, grid_score = _analyze_grid_artifacts(frames)
+        grid_strength, grid_score = _analyze_grid_artifacts(frames, magnitudes=magnitudes)
         signals["grid_artifact_strength"] = round(grid_strength, 4)
         score += grid_score
         components.append(f"grid={grid_strength:.3f}→{grid_score:+d}")
 
         # ── Signal 3: Azimuthal uniformity ───────────────────
-        az_ratio, az_score = _analyze_azimuthal_uniformity(frames)
+        az_ratio, az_score = _analyze_azimuthal_uniformity(frames, magnitudes=magnitudes)
+        del magnitudes
         signals["azimuthal_uniformity"] = round(az_ratio, 4)
         score += az_score
         components.append(f"azimuth={az_ratio:.3f}→{az_score:+d}")
@@ -129,6 +136,32 @@ def analyze_npr(video_path: str) -> Tuple[int, Dict]:
         return 0, signals
 
 
+def _read_canonical_frames(video_path: str):
+    """Only for locally encoded 30 fps clips. Retry by seeking on any mismatch."""
+    try:
+        from video_cpu import read_clip_frames
+        cap = cv2.VideoCapture(video_path)
+        try:
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if total < _MAX_FRAMES:
+                return None
+            step = total // _MAX_FRAMES
+            sampled = read_clip_frames(cap, [i * step for i in range(_MAX_FRAMES)])
+        finally:
+            cap.release()
+        if sampled is None or len(sampled) != _MAX_FRAMES:
+            return None
+        frames = []
+        for frame in sampled:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gray = cv2.resize(gray, (_FRAME_SIZE, _FRAME_SIZE))
+            frames.append(gray.astype(np.float32))
+        return frames
+    except Exception:
+        log.debug("NPR: sequential sampling unavailable, retrying with seeks")
+        return None
+
+
 def _extract_gray_frames(video_path: str, max_frames: int) -> List[np.ndarray]:
     """Extract evenly-spaced grayscale frames from video."""
     cap = cv2.VideoCapture(video_path)
@@ -155,7 +188,24 @@ def _extract_gray_frames(video_path: str, max_frames: int) -> List[np.ndarray]:
     return frames
 
 
-def _analyze_spectral_slope(frames: List[np.ndarray]) -> Tuple[float, int]:
+def _fft_magnitudes(frames):
+    return [np.abs(np.fft.fftshift(np.fft.fft2(frame))) for frame in frames]
+
+
+@lru_cache(maxsize=1)
+def _radial_bins(h: int, w: int):
+    """Only integer pixel offsets depend on image geometry. No media is cached."""
+    cy, cx = h // 2, w // 2
+    y, x = np.ogrid[:h, :w]
+    radius = np.sqrt((x - cx)**2 + (y - cy)**2).astype(int)
+    # flatnonzero preserves the original boolean mask's row-major summation order.
+    bins = tuple(np.flatnonzero(radius == i) for i in range(min(cx, cy)))
+    for indices in bins:
+        indices.setflags(write=False)
+    return bins
+
+
+def _analyze_spectral_slope(frames: List[np.ndarray], *, magnitudes=None) -> Tuple[float, int]:
     """
     Measure the spectral slope of the averaged power spectrum.
 
@@ -166,44 +216,19 @@ def _analyze_spectral_slope(frames: List[np.ndarray]) -> Tuple[float, int]:
     Returns (slope, score_delta)
     """
     slopes = []
-    for frame in frames:
-        # 2D FFT and shift
-        fft = np.fft.fft2(frame)
-        fft_shift = np.fft.fftshift(fft)
-        power = np.abs(fft_shift) ** 2
-        power = np.log1p(power)
-
-        # Radial average
-        h, w = power.shape
-        cy, cx = h // 2, w // 2
-        y_idx, x_idx = np.ogrid[:h, :w]
-        r = np.sqrt((x_idx - cx)**2 + (y_idx - cy)**2).astype(int)
-        r_max = min(cx, cy)
-
-        radial_mean = np.zeros(r_max)
-        for i in range(r_max):
-            mask = (r == i)
-            if mask.sum() > 0:
-                radial_mean[i] = power[mask].mean()
-
-        # Fit log-log slope using raw power (not log1p)
-        # Expected: real images follow ~1/f^2 so slope ~ -2.0
-        # Use raw power spectrum for correct scaling
-        fft2 = np.fft.fft2(frame)
-        fft2_shift = np.fft.fftshift(fft2)
-        power_raw = np.abs(fft2_shift) ** 2
-
-        h2, w2 = power_raw.shape
-        cy2, cx2 = h2 // 2, w2 // 2
-        y2, x2 = np.ogrid[:h2, :w2]
-        r2 = np.sqrt((x2 - cx2)**2 + (y2 - cy2)**2).astype(int)
-        r_max2 = min(cx2, cy2)
-
+    if magnitudes is None:
+        magnitudes = _fft_magnitudes(frames)
+    for magnitude in magnitudes:
+        # Only the raw power spectrum enters the fit. Preserve the original
+        # dtype, order and NumPy mean, avoiding changes close to thresholds.
+        power_raw = magnitude ** 2
+        bins = _radial_bins(*power_raw.shape)
+        r_max2 = len(bins)
         radial2 = np.zeros(r_max2)
-        for i in range(r_max2):
-            mask2 = (r2 == i)
-            if mask2.sum() > 0:
-                radial2[i] = power_raw[mask2].mean()
+        flat = power_raw.ravel()
+        for i, indices in enumerate(bins):
+            if indices.size:
+                radial2[i] = flat[indices].mean()
 
         valid2 = radial2[2:r_max2] > 0
         if valid2.sum() < 5:
@@ -237,7 +262,7 @@ def _analyze_spectral_slope(frames: List[np.ndarray]) -> Tuple[float, int]:
     return avg_slope, score
 
 
-def _analyze_grid_artifacts(frames: List[np.ndarray]) -> Tuple[float, int]:
+def _analyze_grid_artifacts(frames: List[np.ndarray], *, magnitudes=None) -> Tuple[float, int]:
     """
     Detect periodic grid artifacts in the frequency domain.
 
@@ -249,11 +274,9 @@ def _analyze_grid_artifacts(frames: List[np.ndarray]) -> Tuple[float, int]:
     """
     grid_strengths = []
 
-    for frame in frames:
-        fft = np.fft.fft2(frame)
-        fft_shift = np.fft.fftshift(fft)
-        magnitude = np.abs(fft_shift)
-
+    if magnitudes is None:
+        magnitudes = _fft_magnitudes(frames)
+    for magnitude in magnitudes:
         h, w = magnitude.shape
         cy, cx = h // 2, w // 2
 
@@ -306,7 +329,7 @@ def _analyze_grid_artifacts(frames: List[np.ndarray]) -> Tuple[float, int]:
     return avg_strength, score
 
 
-def _analyze_azimuthal_uniformity(frames: List[np.ndarray]) -> Tuple[float, int]:
+def _analyze_azimuthal_uniformity(frames: List[np.ndarray], *, magnitudes=None) -> Tuple[float, int]:
     """
     Measure azimuthal (rotational) uniformity of the power spectrum.
 
@@ -318,11 +341,10 @@ def _analyze_azimuthal_uniformity(frames: List[np.ndarray]) -> Tuple[float, int]
     """
     ratios = []
 
-    for frame in frames:
-        fft = np.fft.fft2(frame)
-        fft_shift = np.fft.fftshift(fft)
-        power = np.abs(fft_shift) ** 2
-
+    if magnitudes is None:
+        magnitudes = _fft_magnitudes(frames)
+    for magnitude in magnitudes:
+        power = magnitude ** 2
         h, w = power.shape
         cy, cx = h // 2, w // 2
 
@@ -401,13 +423,11 @@ def _analyze_residual_kurtosis(frames: List[np.ndarray]) -> Tuple[float, int]:
         for y in range(0, h - patch_size, patch_size):
             for x in range(0, w - patch_size, patch_size):
                 patch = residual[y:y+patch_size, x:x+patch_size].flatten()
-                if patch.std() < 0.5:
+                sigma = patch.std()
+                if sigma < 0.5:
                     continue  # Skip flat patches
                 # Kurtosis = E[(x-mu)^4] / sigma^4
                 mu = patch.mean()
-                sigma = patch.std()
-                if sigma < 1e-8:
-                    continue
                 kurt = np.mean(((patch - mu) / sigma) ** 4)
                 kurtosis_vals.append(kurt)
 
