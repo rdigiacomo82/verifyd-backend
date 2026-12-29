@@ -1,0 +1,428 @@
+"""Shared, request-only VeriFYD rewards shop. Disabled until reviewed.
+Uses the existing server-awarded achievement ledger without decrementing rank.
+No payments, shipping details, external calls or supplier orders.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import threading
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Header, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field
+from database import get_db
+
+router = APIRouter(prefix="/shop", tags=["VeriFYD Rewards Shop"])
+FLAG = "VERIFYD_REWARDS_SHOP_ENABLED"
+PUBLIC = "VERIFYD_REWARDS_SHOP_PUBLIC_ENABLED"
+_READY = False
+_LOCK = threading.Lock()
+CATALOG = {
+    "notebook": dict(name="A5 pocket journal", category="School", points=150,
+        description="Compact A5 journal with a secure elastic closure for notes and ideas.",
+        supplier="Sheng Kang Industrial (HK) Limited", cost_range_cents=[70,78], moq=10,
+        source="https://www.alibaba.com/product-detail/High-Quality-Custom-LOGO-PU-Notebook_1601713464851.html"),
+    "pencils": dict(name="Mini colored pencils", category="Creative", points=100,
+        description="A small boxed set of colored pencils for drawing and doodling.",
+        supplier="Sheng Kang Industrial (HK) Limited", cost_range_cents=[20,53], moq=10,
+        source="https://www.alibaba.com/product-detail/6-color-12-color-Mini-Colored_1601743908279.html"),
+    "slide-puzzle": dict(name="Animal sliding puzzle", category="Games", points=125,
+        description="Slide tiles in a compact tray to rearrange an animal picture.",
+        supplier="Yiwu Yuyang Crafts Co., Ltd.", cost_range_cents=[30,38], moq=10,
+        source="https://www.alibaba.com/product-detail/Animal-Sliding-Puzzle-Huarongdao-Maze-Educational_1601900143925.html"),
+    "sketchbook": dict(name="Spiral sketchbook", category="Creative", points=250,
+        description="A4 spiral-bound drawing pad with a kraft cover for sketches and activities.",
+        supplier="Yiwu Xinyi Culture Products Co., Ltd.", cost_range_cents=[145,210], moq=10,
+        source="https://www.alibaba.com/product-detail/A4-60-Pages-160gsm-Sketchpad-Spiral_1600717863761.html"),
+    "art-kit": dict(name="Drawing activity kit", category="Creative", points=400,
+        description="Assorted drawing and coloring materials in a portable art set.",
+        supplier="Shenzhen Huiboxin Electronics Co., Ltd.", cost_range_cents=[190,230], moq=10,
+        source="https://www.alibaba.com/product-detail/86pcs-Children-Pencil-Drawing-Tools-Painting_1601261465686.html"),
+}
+# Quoted merchandise prices are research only, not approved stock or landed costs.
+# Every product starts disabled. Prices are versioned in immutable request lines.
+CART_MAX = 5
+IMAGE_RE = re.compile(r"^/static/rewards-shop/[a-zA-Z0-9_-]+\.(?:webp|png|jpg|jpeg)$")
+
+
+def _flag(name):
+    return os.getenv(name, "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def enabled():
+    return _flag(FLAG)
+
+
+def _ids(name):
+    return {x.strip() for x in os.getenv(name, "").split(",") if x.strip()}
+
+
+def _eligible(user):
+    return _flag(PUBLIC) or user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS")
+
+
+def fail(code, reason):
+    raise HTTPException(code, detail={"error": reason})
+
+
+def _owner(authorization, admin=False):
+    from trust_voice_ranks import enabled as ranking_enabled
+    from trust_voice_signaling import _verify_token, _identity_by_id
+    if not enabled() or not ranking_enabled():
+        fail(404, "rewards_shop_unavailable")
+    if not authorization or not authorization.lower().startswith("bearer "):
+        fail(401, "session_required")
+    p = _verify_token(authorization.split(" ", 1)[1].strip())
+    # Exclude app-review, guest and legacy unrevocable credentials.
+    if p.get("purpose") != "trust_voice_session" or not p.get("session_id"):
+        fail(403, "rewards_shop_session_not_supported")
+    if p.get("simulation_only") or p.get("app_review") or p.get("demo"):
+        fail(403, "rewards_shop_session_not_supported")
+    user = str(p.get("identity_id") or "")
+    row = _identity_by_id(user)
+    if not row or row.get("status") != "active" or row.get("email_verified") is not True:
+        fail(401, "session_required")
+    if admin:
+        if user not in _ids("VERIFYD_REWARDS_SHOP_ADMIN_IDS"):
+            fail(403, "shop_operator_required")
+    elif not _eligible(user):
+        fail(403, "rewards_shop_pilot_only")
+    schema()
+    return user
+
+
+def schema():
+    global _READY
+    if _READY:
+        return
+    with _LOCK:
+        if _READY:
+            return
+        from trust_voice_ranks import _schema as rank_schema
+        rank_schema()
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_rewards_shop_v1'))")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_inventory(
+                sku TEXT PRIMARY KEY, stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
+                enabled BOOLEAN NOT NULL DEFAULT FALSE, landed_cents INTEGER CHECK(landed_cents BETWEEN 1 AND 999),
+                approved_image TEXT, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_requests(
+                request_id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                idempotency_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                items JSONB NOT NULL, points INTEGER NOT NULL CHECK(points > 0),
+                status TEXT NOT NULL DEFAULT 'requested' CHECK(status IN
+                ('requested','approved','fulfilled','cancelled','declined')),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE(identity_id,idempotency_key))""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS idx_verifyd_shop_owner ON
+                           verifyd_shop_requests(identity_id,created_at DESC)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_events(
+                event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL REFERENCES verifyd_shop_requests(request_id) ON DELETE CASCADE,
+                actor_id TEXT NOT NULL, status TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_inventory_events(
+                event_id TEXT PRIMARY KEY, sku TEXT NOT NULL REFERENCES verifyd_shop_inventory(sku),
+                actor_id TEXT NOT NULL, delta INTEGER NOT NULL, landed_cents INTEGER NOT NULL,
+                enabled BOOLEAN NOT NULL, approved_image TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            # Account deletion must not be blocked or strand reserved inventory.
+            cur.execute("""CREATE OR REPLACE FUNCTION verifyd_shop_release_on_delete()
+                RETURNS trigger LANGUAGE plpgsql AS $$
+                DECLARE line jsonb;
+                BEGIN
+                    IF OLD.status IN ('requested','approved') THEN
+                        FOR line IN SELECT value FROM jsonb_array_elements(OLD.items) ORDER BY value->>'sku' LOOP
+                            UPDATE verifyd_shop_inventory SET stock=stock+(line->>'quantity')::integer,updated_at=NOW()
+                            WHERE sku=line->>'sku';
+                        END LOOP;
+                    END IF;
+                    RETURN OLD;
+                END $$""")
+            cur.execute("""DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='verifyd_shop_delete_release'
+                    AND tgrelid='verifyd_shop_requests'::regclass) THEN
+                    CREATE TRIGGER verifyd_shop_delete_release BEFORE DELETE ON verifyd_shop_requests
+                    FOR EACH ROW EXECUTE FUNCTION verifyd_shop_release_on_delete();
+                END IF;
+                END $$""")
+            for sku in CATALOG:
+                cur.execute("INSERT INTO verifyd_shop_inventory(sku) VALUES(%s) ON CONFLICT DO NOTHING",(sku,))
+        _READY = True
+
+
+def balance(cur, user):
+    # One statement = one consistent snapshot even while new awards are earned.
+    cur.execute("""SELECT
+        (SELECT COALESCE(SUM(points),0) FROM verifyd_circle_rank_awards WHERE identity_id=%s) AS points_earned,
+        COALESCE(SUM(points) FILTER (WHERE status IN ('requested','approved')),0) AS points_reserved,
+        COALESCE(SUM(points) FILTER (WHERE status='fulfilled'),0) AS points_spent
+        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,user))
+    data = {k:int(v) for k,v in cur.fetchone().items()}
+    return summarize(**data)
+
+
+def summarize(points_earned, points_reserved, points_spent):
+    used = points_reserved + points_spent
+    return dict(points_earned=points_earned, points_reserved=points_reserved,
+                points_spent=points_spent, points_used=used,
+                points_available=max(0, points_earned-used))
+
+
+def _lock_user(cur, user):
+    cur.execute("SELECT status,email_verified FROM verifyd_identities WHERE id=%s FOR UPDATE",(user,))
+    row = cur.fetchone()
+    if not row or row["status"] != "active" or row["email_verified"] is not True:
+        fail(401,"session_required")
+
+
+def private_balance(authorization):
+    """Called only by the owner-only profile route; never by public rank."""
+    user = _owner(authorization)
+    with get_db() as conn:
+        return balance(conn.cursor(), user)
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Line(Strict):
+    sku: str = Field(min_length=1,max_length=50)
+    quantity: int = Field(ge=1,le=3,strict=True)
+
+
+class Cart(Strict):
+    request_key: uuid.UUID
+    items: list[Line] = Field(min_length=1,max_length=CART_MAX)
+
+
+def normalize(items):
+    lines = {}
+    for item in items:
+        if item.sku not in CATALOG:
+            fail(422,"unknown_product")
+        if item.sku in lines:
+            fail(422,"duplicate_cart_product")
+        lines[item.sku] = item.quantity
+    if not lines or sum(lines.values()) > CART_MAX:
+        fail(422,"cart_limit")
+    return dict(sorted(lines.items()))
+
+
+def fingerprint(lines):
+    return hashlib.sha256(json.dumps(lines,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+
+
+def _event(cur, rid, actor, state):
+    cur.execute("INSERT INTO verifyd_shop_events(event_id,request_id,actor_id,status) VALUES(%s,%s,%s,%s)",
+                (str(uuid.uuid4()),rid,actor,state))
+
+
+def _receipt(row):
+    return {k:row[k] for k in ("request_id","items","points","status","created_at","updated_at")}
+
+
+@router.get("/catalog")
+def catalog(response: Response, authorization: str | None = Header(None)):
+    user = _owner(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT sku,stock,enabled,approved_image,landed_cents FROM verifyd_shop_inventory ORDER BY sku")
+        rows = {r["sku"]:r for r in cur.fetchall()}
+        products = []
+        for sku, d in CATALOG.items():
+            row = rows.get(sku,{})
+            img = row.get("approved_image")
+            products.append(dict(sku=sku,name=d["name"],category=d["category"],description=d["description"],
+                            points=d["points"],image=img,
+                            available=bool(row.get("enabled") and row.get("stock",0)>0 and
+                                           img and row.get("landed_cents"))))
+        return dict(products=products, balance=balance(cur,user), cart_max=CART_MAX,
+                    request_only=True, fulfillment="manual_review")
+
+
+@router.get("/me")
+def me(response: Response, authorization: str | None = Header(None),
+       limit: int = Query(50,ge=1,le=100), offset: int = Query(0,ge=0,le=10000)):
+    user = _owner(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("""SELECT request_id,items,points,status,created_at,updated_at FROM verifyd_shop_requests
+                       WHERE identity_id=%s ORDER BY created_at DESC,request_id LIMIT %s OFFSET %s""",
+                    (user,limit,offset))
+        requests = [dict(r) for r in cur.fetchall()]
+        return dict(balance=balance(cur,user),requests=requests)
+
+
+@router.post("/requests",status_code=202)
+def submit(payload: Cart, response: Response, authorization: str | None = Header(None)):
+    user = _owner(authorization)
+    response.headers["Cache-Control"] = "no-store"
+    lines = normalize(payload.items)
+    key, fp = str(payload.request_key), fingerprint(lines)
+    with get_db() as conn:
+        cur = conn.cursor()
+        # Serialize every movement of this user's points; concurrent earn operations
+        # only increase them. Sorted inventory locks avoid multi-SKU deadlocks.
+        _lock_user(cur,user)
+        cur.execute("SELECT * FROM verifyd_shop_requests WHERE identity_id=%s AND idempotency_key=%s",(user,key))
+        existing = cur.fetchone()
+        if existing:
+            if existing["fingerprint"] != fp:
+                fail(409,"request_key_conflict")
+            return dict(request=_receipt(existing),balance=balance(cur,user),replayed=True)
+        total = sum(CATALOG[s]["points"] * q for s,q in lines.items())
+        if total > balance(cur,user)["points_available"]:
+            fail(409,"insufficient_points")
+        # Limit outstanding requests, including approved, to avoid hoarding stock.
+        cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests WHERE identity_id=%s
+                       AND status IN ('requested','approved')""",(user,))
+        if cur.fetchone()["n"] >= 3:
+            fail(409,"pending_request_limit")
+        snapshots = []
+        for sku,qty in lines.items():
+            cur.execute("SELECT * FROM verifyd_shop_inventory WHERE sku=%s FOR UPDATE",(sku,))
+            row=cur.fetchone()
+            if not row or not row["enabled"] or not row["approved_image"] or not row["landed_cents"] or row["stock"]<qty:
+                fail(409,"product_unavailable")
+            cur.execute("UPDATE verifyd_shop_inventory SET stock=stock-%s,updated_at=NOW() WHERE sku=%s",(qty,sku))
+            snapshots.append(dict(sku=sku,name=CATALOG[sku]["name"],quantity=qty,unit_points=CATALOG[sku]["points"]))
+        rid=str(uuid.uuid4())
+        cur.execute("""INSERT INTO verifyd_shop_requests
+                       (request_id,identity_id,idempotency_key,fingerprint,items,points)
+                       VALUES(%s,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
+                    (rid,user,key,fp,json.dumps(snapshots),total))
+        rec=cur.fetchone()
+        _event(cur,rid,user,"requested")
+        return dict(request=_receipt(rec),balance=balance(cur,user),replayed=False)
+
+
+def transition(cur, rid, actor, target, owner_only):
+    # Acquire owner lock before the request lock just like submit.
+    cur.execute("SELECT identity_id FROM verifyd_shop_requests WHERE request_id=%s",(rid,))
+    info=cur.fetchone()
+    if not info or (owner_only and info["identity_id"] != actor):
+        fail(404,"request_not_found")
+    user=info["identity_id"]
+    # Operators can decline requests from inactive accounts. Keep points and
+    # inventory auditable; deleting identities with orders needs a reviewed policy.
+    if owner_only:
+        _lock_user(cur,user)
+    else:
+        cur.execute("SELECT id FROM verifyd_identities WHERE id=%s FOR UPDATE",(user,))
+        if not cur.fetchone(): fail(404,"request_not_found")
+    cur.execute("SELECT * FROM verifyd_shop_requests WHERE request_id=%s FOR UPDATE",(rid,))
+    row=cur.fetchone()
+    if row["status"] == target:
+        return row
+    allowed={"requested":{"cancelled"} if owner_only else {"approved","declined"},
+             "approved":set() if owner_only else {"fulfilled","declined"}}
+    if target not in allowed.get(row["status"],set()):
+        fail(409,"invalid_request_transition")
+    if target in {"cancelled","declined"}:
+        for item in sorted(row["items"],key=lambda x:x["sku"]):
+            cur.execute("UPDATE verifyd_shop_inventory SET stock=stock+%s,updated_at=NOW() WHERE sku=%s",
+                        (item["quantity"],item["sku"]))
+    cur.execute("UPDATE verifyd_shop_requests SET status=%s,updated_at=NOW() WHERE request_id=%s RETURNING *",(target,rid))
+    row=cur.fetchone()
+    _event(cur,rid,actor,target)
+    return row
+
+
+@router.post("/requests/{rid}/cancel")
+def cancel(rid: uuid.UUID, response: Response, authorization: str | None = Header(None)):
+    user=_owner(authorization)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor()
+        row=transition(cur,str(rid),user,"cancelled",True)
+        return dict(request=_receipt(row),balance=balance(cur,user))
+
+
+class Review(Strict):
+    status: Literal["approved","fulfilled","declined"]
+
+
+@router.get("/operator/requests")
+def operator_requests(response: Response, authorization: str | None = Header(None),
+                      status: Literal["requested","approved","fulfilled","declined","cancelled"]="requested",
+                      limit: int = Query(50,ge=1,le=100), offset: int = Query(0,ge=0,le=10000)):
+    _owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT request_id,identity_id,items,points,status,created_at,updated_at
+                    FROM verifyd_shop_requests WHERE status=%s ORDER BY created_at,request_id LIMIT %s OFFSET %s""",
+                    (status,limit,offset))
+        return {"requests":[dict(r) for r in cur.fetchall()]}
+
+
+@router.post("/operator/requests/{rid}/review")
+def review(rid: uuid.UUID,payload: Review,response: Response,authorization: str | None = Header(None)):
+    actor=_owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        return {"request":_receipt(transition(conn.cursor(),str(rid),actor,payload.status,False))}
+
+
+class Inventory(Strict):
+    adjustment_key: uuid.UUID
+    delta: int = Field(ge=-100,le=100,strict=True)
+    landed_cents: int = Field(ge=1,le=999,strict=True)
+    enabled: bool
+    approved_image: str = Field(max_length=180)
+    supplier_and_safety_reviewed: Literal[True]
+    picture_rights_reviewed: Literal[True]
+
+
+@router.get("/operator/catalog")
+def operator_catalog(response: Response,authorization: str | None = Header(None)):
+    _owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT * FROM verifyd_shop_inventory ORDER BY sku")
+        return {"products":[{**dict(row),**CATALOG[row["sku"]]} for row in cur.fetchall() if row["sku"] in CATALOG]}
+
+
+@router.patch("/operator/catalog/{sku}")
+def inventory(sku: str,payload: Inventory,response: Response,authorization: str | None = Header(None)):
+    actor=_owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    if sku not in CATALOG or not IMAGE_RE.fullmatch(payload.approved_image):
+        fail(422,"invalid_product_or_image")
+    from pathlib import Path
+    if not (Path(__file__).parent / payload.approved_image.lstrip("/")).is_file():
+        fail(422,"approved_image_missing")
+    with get_db() as conn:
+        cur=conn.cursor()
+        # Stock is available stock, not the reserved quantities; adjustments
+        # recorded as an audit event, after physical stock/landed-price review.
+        cur.execute("SELECT stock FROM verifyd_shop_inventory WHERE sku=%s FOR UPDATE",(sku,))
+        stock=cur.fetchone()["stock"]
+        cur.execute("SELECT * FROM verifyd_shop_inventory_events WHERE event_id=%s",(str(payload.adjustment_key),))
+        previous=cur.fetchone()
+        if previous:
+            expected=(sku,actor,payload.delta,payload.landed_cents,payload.enabled,payload.approved_image)
+            actual=tuple(previous[x] for x in ("sku","actor_id","delta","landed_cents","enabled","approved_image"))
+            if expected != actual: fail(409,"adjustment_key_conflict")
+            cur.execute("SELECT * FROM verifyd_shop_inventory WHERE sku=%s",(sku,))
+            return {"product":dict(cur.fetchone()),"replayed":True}
+        stock += payload.delta
+        if not 0 <= stock <= 1000000:
+            fail(409,"invalid_stock")
+        cur.execute("""UPDATE verifyd_shop_inventory SET stock=%s,enabled=%s,landed_cents=%s,
+                   approved_image=%s,updated_at=NOW() WHERE sku=%s RETURNING *""",
+                    (stock,payload.enabled,payload.landed_cents,payload.approved_image,sku))
+        row=cur.fetchone()
+        cur.execute("""INSERT INTO verifyd_shop_inventory_events
+                    (event_id,sku,actor_id,delta,landed_cents,enabled,approved_image)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+                    (str(payload.adjustment_key),sku,actor,payload.delta,payload.landed_cents,payload.enabled,payload.approved_image))
+        return {"product":dict(row)}
