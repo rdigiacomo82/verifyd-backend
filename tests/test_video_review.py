@@ -115,7 +115,7 @@ class ModelRouting(unittest.TestCase):
         content = json.dumps({"scores":dict.fromkeys(v.DIMENSIONS, value),
                               "generator_guess":"Real","top_flags":[]})
         return Mock(status_code=200, content=json.dumps(
-            {"choices":[{"message":{"content":content}}]}).encode())
+            {"choices":[{"finish_reason":"stop","message":{"content":content}}]}).encode())
 
     def route(self, responses, ctx):
         self.client.reset_mock()

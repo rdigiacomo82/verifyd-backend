@@ -754,12 +754,24 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             if raw_text.startswith("json"):
                 raw_text = raw_text[4:]
 
-        result = json.loads(raw_text.strip())
+        # json.loads normally keeps the last of two conflicting ratings.
+        # Do not accept ambiguous or truncated evidence for certification.
+        duplicate = False
+        def unique_fields(pairs):
+            nonlocal duplicate
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                duplicate = True
+            return obj
+
+        result = json.loads(raw_text.strip(), object_pairs_hook=unique_fields)
 
         # Extract and clamp scores
         raw_scores = result.get("scores", {})
         valid = sum(type(raw_scores.get(k)) in (int, float) and 0 <= raw_scores[k] <= 10
                     for k in DIMENSIONS)
+        complete = (valid == len(DIMENSIONS) and not duplicate
+                    and choice.get("finish_reason") == "stop")
         log_review(review, stage, req, data, valid=valid)
         scores = {}
         for dim in DIMENSIONS:
@@ -900,6 +912,7 @@ def analyze_frames_with_gpt(frames_b64: list, physics_summary: str = "",
             "scores":           scores,
             "generator_guess":  generator_guess,
             "available":        True,
+            "visual_review_complete": complete,
         }
 
     except Exception as e:
@@ -1807,7 +1820,8 @@ def gpt_vision_score(video_path: str) -> dict:
         return _unavailable_result("Could not extract frames")
 
     result = analyze_frames_with_gpt(frames)
-    result["available"] = True
+    # A failed request must remain unavailable. Source evidence above may
+    # independently establish AI, but cannot establish visual completeness.
     return result
 
 
@@ -1851,6 +1865,11 @@ def gpt_vision_score_with_context(frames_b64: list, physics_context: dict, *, re
             frames_b64, physics_summary, content_type, model=GPT_MODEL, **review_options
         )
         result["model_route"] = f"full:{_route_reason}"
+    # Decide only after the existing Mini routing has finished. A malformed
+    # final review must not supply a vote in either direction or cause a retry.
+    if result.get("visual_review_complete") is False:
+        result = {**_unavailable_result("Incomplete visual review."),
+                  "model_route": result["model_route"], "visual_review_complete": False}
     # VERIFYD_SURREAL_ANIMAL_OBJECT_GPT_GUARD_V2
     # Gemini/AI edits can preserve realistic people/backgrounds while inserting an impossible animal/object.
     # Lift GPT out of REAL/low-undetermined when visual staging plus forensic signals indicate AI-composite risk.

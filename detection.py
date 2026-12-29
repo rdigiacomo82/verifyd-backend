@@ -22,7 +22,7 @@ import logging
 import os
 from detector    import detect_ai
 from gpt_vision  import (
-    gpt_vision_score_with_context, extract_key_frames,
+    gpt_vision_score_with_context, extract_key_frames, MAX_FRAMES,
     reconcile_x_forensic_explanation,
 )
 
@@ -74,6 +74,28 @@ def _get_audio_analyzer():
 
 THRESHOLD_REAL         = 55
 THRESHOLD_UNDETERMINED = 40
+
+
+def _incomplete_visual_review(label, review, *, coverage):
+    """Never turn a refusal, missing evidence or default scores into a certificate."""
+    # Keep independent AI decisions, including provenance and forensic overrides.
+    if label == "AI":
+        return None
+    if (coverage and review.get("available") is True and not review.get("gpt_refused")
+            and review.get("visual_review_complete") is True):
+        return None
+    reason = ("refused" if review.get("gpt_refused") else
+              "coverage" if not coverage else
+              "unavailable" if not review.get("available") else "incomplete")
+    log.warning("Video visual review incomplete reason=%s certification=withheld", reason)
+    from video_review import withheld_video_result
+    result = withheld_video_result()
+    return None, "UNDETERMINED", {
+        "label": "UNDETERMINED", "authenticity": None, "ai_score": None,
+        "gpt_ai_score": None, "gpt_available": False,
+        "visual_review_complete": False, "blend_mode": "visual-review-incomplete",
+        "gpt_flags": result["gpt_flags"], "gpt_reasoning": result["gpt_reasoning"],
+    }
 
 
 # ─────────────────────────────────────────────────────────────
@@ -697,6 +719,9 @@ def run_detection(video_path: str) -> tuple:
     else:
         label = "AI"
 
+    hold = _incomplete_visual_review(label, gpt_result, coverage=len(frames_b64) == MAX_FRAMES)
+    if hold:
+        return hold
     detail = {
         "ai_score":        int(round(combined_ai_score)),
         "authenticity":    authenticity,
@@ -3014,6 +3039,14 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         "AI"
     )
 
+    hold = _incomplete_visual_review(
+        label, gpt_result,
+        coverage=len(valid) == n_clips and len(all_frames) == n_clips * _frames_per_clip_pre,
+    )
+    if hold:
+        _remove_detection_clips(clips)
+        return hold
+
     # ── Aggregate signal context across all clips for reasoning ─
     # Collect the most diagnostic values from all clips
     _agg_ctx = {}
@@ -3093,12 +3126,7 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         int(round(combined_ai_score)), authenticity, label, hybrid_flag, mode,
     )
 
-    # Cleanup clips
-    for clip_path, _ in clips:
-        try:
-            os.remove(clip_path)
-        except Exception:
-            pass
+    _remove_detection_clips(clips)
 
     detail = {
         "ai_score":           int(round(combined_ai_score)),
@@ -3128,6 +3156,14 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
         detail["blend_mode"] = mode
 
     return authenticity, label, detail
+
+
+def _remove_detection_clips(clips):
+    for clip_path, _ in clips:
+        try:
+            os.remove(clip_path)
+        except OSError:
+            pass
 
 
 
