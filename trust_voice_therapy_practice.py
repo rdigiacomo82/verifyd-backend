@@ -149,6 +149,8 @@ def _schema():
             )""")
             cur.execute("""ALTER TABLE verifyd_therapy_tasks ADD COLUMN IF NOT EXISTS
                 rank_points INTEGER NOT NULL DEFAULT 0 CHECK(rank_points BETWEEN 0 AND 5)""")
+            cur.execute("""ALTER TABLE verifyd_therapy_tasks ADD COLUMN IF NOT EXISTS
+                scheduled_release_at TIMESTAMPTZ""")
         _READY = True
 
 
@@ -539,7 +541,7 @@ def publish_task(program_id:str,task_id:str,authorization:Optional[str]=Header(d
         if cur.fetchone()['n'] < 1:
             raise HTTPException(409,detail={"error":"no_active_recipients"})
         cur.execute("""UPDATE verifyd_therapy_tasks SET status='published'
-            WHERE program_id=%s AND task_id=%s AND status='draft' RETURNING task_id""",(program_id,task_id))
+            WHERE program_id=%s AND task_id=%s AND status='draft' AND scheduled_release_at IS NULL RETURNING task_id""",(program_id,task_id))
         if not cur.fetchone():
             raise HTTPException(409,detail={"error":"task_not_draft"})
     return {"status":"published","task_id":task_id}
@@ -553,7 +555,7 @@ def list_tasks(program_id:str,authorization:Optional[str]=Header(default=None)):
         cur=conn.cursor()
         member=_membership(cur,program_id,user)
         if member['professional_id']==user:
-            cur.execute("""SELECT task_id,title,instructions,mode,activities,due_at,status,created_at,rank_points
+            cur.execute("""SELECT task_id,title,instructions,mode,activities,due_at,status,created_at,rank_points,scheduled_release_at
                 FROM verifyd_therapy_tasks WHERE program_id=%s ORDER BY created_at DESC LIMIT 200""",(program_id,))
         else:
             cur.execute("""SELECT t.task_id,t.title,t.instructions,t.mode,t.activities,t.due_at,t.status,t.created_at,t.rank_points
