@@ -384,10 +384,15 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                         bearer = _provider_token()
                         stage = "apns_request"
                         host = "api.sandbox.push.apple.com" if device["transport"] == "apns-sandbox" else "api.push.apple.com"
-                        response = client.post(f"https://{host}/3/device/{token}",
-                            headers={"authorization": "bearer " + bearer, "apns-push-type": "alert",
-                                     "apns-topic": "com.verifyd.safety", "apns-expiration": str(expires),
-                                     "apns-collapse-id": android["data"]["key"]}, json=apns)
+                        headers = {"authorization": "bearer " + bearer, "apns-push-type": "alert",
+                                   "apns-topic": "com.verifyd.safety", "apns-expiration": str(expires),
+                                   "apns-collapse-id": android["data"]["key"]}
+                        if category in {"urgent", "all_clear"}:
+                            headers["apns-priority"] = "10"
+                        response = client.post(f"https://{host}/3/device/{token}", headers=headers, json=apns)
+                        if category in {"urgent", "all_clear"}:
+                            log.info("Safety native APNs category=%s status=%d result=%s", category,
+                                     response.status_code, "accepted" if response.is_success else "rejected")
                         invalid = response.status_code == 410
                     if stage == "fcm":
                         log.info("Safety native FCM category=%s status=%d result=%s", category, response.status_code,

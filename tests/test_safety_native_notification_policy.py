@@ -27,7 +27,7 @@ class SafetyNotificationTests(unittest.TestCase):
             self.assertEqual(android["data"]["expires_at"], "900")
             self.assertNotIn("private-incident-id", repr((apple, android)))
             self.assertEqual(android["priority"], "HIGH" if category in {"urgent", "all_clear"} else "NORMAL")
-            self.assertEqual(apple["aps"]["interruption-level"], "time-sensitive" if category == "urgent" else "active")
+            self.assertEqual(apple["aps"]["interruption-level"], "time-sensitive" if category in {"urgent", "all_clear"} else "active")
             self.assertEqual(apple["aps"]["sound"], {"urgent": "verifyd_emergency_v2.wav", "all_clear": "verifyd_all_clear.wav", "routine": "default"}[category])
 
     def test_message_is_ordinary_and_backward_compatible(self):
@@ -67,7 +67,7 @@ class SafetyNotificationTests(unittest.TestCase):
         self.assertNotEqual(urgent["data"]["key"], clear["data"]["key"])
         self.assertEqual(clear["data"]["key"], retry["data"]["key"])
 
-    def test_android_all_clear_targets_only_its_original_broadcast(self):
+    def test_all_clear_targets_only_its_original_broadcast(self):
         parent = "verifyd-broadcast-ssbc_" + "a" * 32
         _, urgent = native_payloads("urgent", parent, 120, 900)
         _, other = native_payloads("urgent", "verifyd-broadcast-ssbc_" + "b" * 32, 120, 900)
@@ -80,7 +80,23 @@ class SafetyNotificationTests(unittest.TestCase):
         self.assertEqual(link, retry["data"]["clears_key"])
         self.assertEqual(set(clear["data"]), {"key", "type", "expires_at", "clears_key"})
         self.assertNotIn(parent, repr((apple, clear)))
-        self.assertNotIn(link, repr(apple))
+        self.assertEqual(apple["verifyd_safety"], clear["data"])
+        self.assertNotIn(link, repr(apple["aps"]))
+
+    def test_apple_routing_allowlist_and_time_sensitive_all_clear(self):
+        for category in ("urgent", "all_clear", "message", "routine", "drill", "school_media"):
+            with self.subTest(category=category):
+                apple, android = native_payloads(category, "private-incident-id", 60, 910)
+                if category in {"urgent", "all_clear"}:
+                    self.assertEqual(set(apple), {"aps", "verifyd_safety"})
+                    self.assertEqual(apple["verifyd_safety"], {
+                        "type": category, "key": android["data"]["key"], "expires_at": "910"})
+                else:
+                    self.assertEqual(set(apple), {"aps"})
+                self.assertNotIn("private-incident-id", repr(apple))
+        clear, _ = native_payloads("all_clear", "tag", 60, 910, critical=True)
+        self.assertEqual(clear["aps"]["interruption-level"], "time-sensitive")
+        self.assertEqual(clear["aps"]["sound"], "verifyd_all_clear.wav")
 
     def test_unrelated_notifications_cannot_clear_an_emergency(self):
         parent = "verifyd-broadcast-ssbc_" + "a" * 32
@@ -90,5 +106,6 @@ class SafetyNotificationTests(unittest.TestCase):
                 self.assertNotIn("clears_key", android["data"])
         for tag in ("", "verifyd-principal-123", parent[:-1], parent + "x", parent + "\n"):
             with self.subTest(tag=tag):
-                _, android = native_payloads("all_clear", tag, 120, 900)
+                apple, android = native_payloads("all_clear", tag, 120, 900)
                 self.assertNotIn("clears_key", android["data"])
+                self.assertNotIn("clears_key", apple["verifyd_safety"])
