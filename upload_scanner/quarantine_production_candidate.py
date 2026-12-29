@@ -50,7 +50,7 @@ def _video_producer_store(pid, account, access, secret):
     # signing keys, payloads or verdicts are shared across inspections.
     from video_put import configure_video_put
     store = R2ProductionStore(account, access, secret)
-    configure_video_put(store.client, account, store.bucket, quarantine=True)
+    configure_video_put(store.client, account, store.bucket, quarantine=True, request_manifest=True)
     return store
 
 

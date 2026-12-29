@@ -1109,7 +1109,7 @@ def stamp_photo(input_path: str, output_path: str, cert_id: str) -> None:
     log.info("stamp_photo: success output=%s size=%d", output_path, sz)
 
 
-def _shared_clip_plan(video_path, info, second_start):
+def _shared_clip_plan(video_path, info, second_start, *, closed_pts=None):
     """Share a decode only when timestamps and the seek boundary are unambiguous."""
     import json
     from fractions import Fraction
@@ -1313,6 +1313,11 @@ def _shared_clip_plan(video_path, info, second_start):
         # but do not force a decode of the tail outside the sampled region.
         stop = shift + int(Fraction(81, 10) / tb)
         expected = tuple(sorted(t for t in pts if t < stop))
+        # Optional preview hint only. All IDRs have passed _independent_avc.
+        # Do not consume this until the decoder has proved every timestamp.
+        if (closed_pts is not None and ticks == 90000 and origin == 0 and
+                stream.get("has_b_frames") == 0 and all(p["pts"] == p["dts"] for p in packets)):
+            closed_pts.update(p["pts"] for p in packets if "K" in p["flags"])
         return shift, second_frames, stop, expected
     return shift, second_frames
 
@@ -1429,7 +1434,8 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
     success = False
     try:
         started = time.monotonic()
-        plan = _shared_clip_plan(video_path, info, second_start)
+        closed_pts = set()
+        plan = _shared_clip_plan(video_path, info, second_start, closed_pts=closed_pts)
         if plan is None:
             return None
         shift, second_frames = plan[:2]
@@ -1490,6 +1496,9 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
         log.info("Video shared clip timing plan_ms=%d decode_scale_encode_ms=%d verify_ms=%d",
                  1000 * (encoding - started), 1000 * (verifying - encoding),
                  1000 * (time.monotonic() - verifying))
+        if proof and closed_pts:
+            from video_cert import remember_preview_idr
+            remember_preview_idr(video_path, info, plan[3], closed_pts)
         success = True
         return list(zip(paths, offsets))
     except (OSError, subprocess.SubprocessError, LookupError, ValueError, TypeError,

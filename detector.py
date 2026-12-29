@@ -38,6 +38,7 @@ import numpy as np
 import os
 import subprocess
 import tempfile
+from functools import lru_cache
 from typing import List
 
 log = logging.getLogger("verifyd.detector")
@@ -133,11 +134,57 @@ def _edge_quality(gray: np.ndarray) -> float:
     return float(np.mean(edges > 0) * 100)
 
 
-def _gradient_orientation_entropy(gray: np.ndarray) -> float:
-    gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
-    angles = np.arctan2(gy, gx)
-    hist, _ = np.histogram(angles, bins=36, range=(-np.pi, np.pi))
+_SOBEL_MAX = 4 * 255  # Sum of the positive 3x3 Sobel kernel weights times uint8 max.
+
+
+@lru_cache(maxsize=1)
+def _sobel_bins():
+    """36 orientation bins for every integer (gy, gx). Contains no image data."""
+    radius = _SOBEL_MAX
+    table = np.empty((2*radius + 1, 2*radius + 1), dtype=np.uint8)
+    # In the positive quadrant, bin changes occur at the first integer y
+    # >= x*tan(theta). No non-axis integer pair lies on a 10-degree boundary.
+    x = np.arange(1, radius + 1)[:, None]
+    slopes = np.tan(np.deg2rad(np.arange(10, 90, 10)))
+    first_y = np.ceil(x * slopes).astype(np.int32)
+    starts = np.zeros((radius, radius + 2), dtype=np.uint8)
+    np.add.at(starts, (x - 1, np.minimum(first_y, radius + 1)), 1)
+    quadrant = starts[:, 1:radius+1].cumsum(axis=1, dtype=np.uint8).T
+    table[:radius, :radius] = quadrant[::-1, ::-1]
+    table[radius+1:, :radius] = 35 - quadrant[:, ::-1]
+    table[radius+1:, radius+1:] = 18 + quadrant
+    table[:radius, radius+1:] = 17 - quadrant[::-1]
+    # arctan2(0, 0) = 0. The last histogram bin includes +pi.
+    table[radius, :radius] = 35
+    table[radius, radius:] = 18
+    table[:radius, radius] = 9
+    table[radius+1:, radius] = 27
+    table.flags.writeable = False
+    return table
+
+
+def _gradient_orientation_entropy(gray: np.ndarray, *, compact=False) -> float:
+    hist = None
+    if compact and gray.dtype == np.uint8 and gray.ndim == 2 and 0 < gray.size <= 512**2:
+        try:
+            gx = cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray, cv2.CV_16S, 0, 1, ksize=3)
+            bins = _sobel_bins()
+            stride = bins.shape[1]
+            # Linear indices and histogram counts are exact even in float32.
+            index = cv2.addWeighted(gy, stride, gx, 1, _SOBEL_MAX * (stride + 1),
+                                    dtype=cv2.CV_32S)
+            labels = bins.ravel()[index]
+            hist = cv2.calcHist([labels], [0], None, [36], [0, 36]).ravel().astype(np.int64)
+            if hist.sum() != gray.size:
+                hist = None
+        except (cv2.error, ValueError, IndexError, MemoryError):
+            hist = None
+    if hist is None:
+        gx = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+        angles = np.arctan2(gy, gx)
+        hist, _ = np.histogram(angles, bins=36, range=(-np.pi, np.pi))
     hist = hist / (hist.sum() + 1e-10)
     entropy = -np.sum(hist * np.log2(hist + 1e-10))
     return float(entropy)
@@ -209,6 +256,23 @@ def _optical_flow_regularity(prev_gray: np.ndarray, curr_gray: np.ndarray) -> fl
 def _flow_regularity(flow: np.ndarray) -> float:
     magnitude = np.sqrt(flow[..., 0]**2 + flow[..., 1]**2)
     return float(np.var(magnitude))
+
+
+def _flow_angle_counts(angles, *, compact=False):
+    """Count each direction with the same float32 boundaries as np.histogram."""
+    if compact and angles.dtype == np.float32 and angles.ndim == 2 and 16 <= angles.size <= 512**2:
+        edges = np.histogram_bin_edges(angles, bins=8, range=(0, 2 * np.pi))
+        if edges.dtype == np.float32:
+            try:
+                # Differencing cumulative counts retains the inclusive last
+                # edge and excludes out-of-range values, including NaNs.
+                counts = [cv2.countNonZero(cv2.compare(angles, float(e), cv2.CMP_LT))
+                          for e in edges[:-1]]
+                counts.append(cv2.countNonZero(cv2.compare(angles, float(edges[-1]), cv2.CMP_LE)))
+                return np.diff(counts)
+            except (cv2.error, MemoryError):
+                pass
+    return np.histogram(angles.flatten(), bins=8, range=(0, 2 * np.pi))[0]
 
 
 def _temporal_pixel_flicker(frames_gray: List[np.ndarray]) -> float:
@@ -1127,6 +1191,8 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
                    os.getenv("VERIFYD_VIDEO_SENSOR_PASS", "1") == "1")
     previous_blocks = ({} if single_pass and os.getenv("VERIFYD_VIDEO_BLOCK_REUSE", "1") == "1"
                        else None)
+    compact_angles = (single_pass and cap_h > 512 and total_frames >= 120
+                      and os.getenv("VERIFYD_VIDEO_ANGLE_BINS", "1") == "1")
     # Retain the union of the original, independent samplers only for a
     # validated silent clip. At most 30 BGR frames. Never export partial reads.
     wanted, sampled, review_positions = set(), {}, []
@@ -1212,7 +1278,8 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
         dct_grid_scores.append(_dct_grid_artifact(
             gray, optimize_visual=optimize_visual,
             previous_blocks=previous_blocks if single_pass else None))
-        grad_entropy_scores.append(_gradient_orientation_entropy(gray))
+        grad_entropy_scores.append(_gradient_orientation_entropy(
+            gray, compact=compact_angles and single_pass))
         texture_entropy_scores.append(_local_texture_entropy(gray, compact=reuse))
         color_corr_scores.append(_color_channel_noise_correlation(frame, joint=single_pass))
         saturation_scores.append(_saturation_mean(frame))
@@ -1230,7 +1297,7 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
                 flow_buffer = flow
             flow_regularity_scores.append(_flow_regularity(flow))
             _, ang = cv2.cartToPolar(flow[..., 0], flow[..., 1])
-            ang_hist, _ = np.histogram(ang.flatten(), bins=8, range=(0, 2 * np.pi))
+            ang_hist = _flow_angle_counts(ang, compact=compact_angles and single_pass)
             ang_hist = ang_hist / (ang_hist.sum() + 1e-10)
             dir_entropy = float(-np.sum(ang_hist * np.log2(ang_hist + 1e-10)))
             flow_dir_scores.append(dir_entropy)

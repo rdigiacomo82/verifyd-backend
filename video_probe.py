@@ -62,3 +62,33 @@ def report(path, executable="ffprobe"):
     except (TypeError, OSError, ValueError):
         pass
     return None
+
+
+def audio_hint(path):
+    """Select an already-validated report on the job thread, before handing off audio."""
+    if not _current.get() or not tune_upload("AUDIO_PROBE"):
+        return None
+    data = report(path, os.environ.get("FFPROBE_BIN", "ffprobe"))
+    if not data:
+        return None
+    streams = data["streams"]
+    if (len(streams) != 2 or streams[0].get("codec_name") != "hevc"
+            or streams[1].get("codec_name") != "aac"
+            or (streams[0].get("width"), streams[0].get("height")) not in
+            ((1920, 1080), (1080, 1920))):
+        return None
+    # Recheck the same job's immutable file identity on the audio thread.
+    return _current.get()
+
+
+def audio_report(path, hint, executable):
+    """Never use a stale file, a different binary, or data from another process."""
+    from video_cert import _identity
+    try:
+        key, data = hint["key"], hint["report"]
+        if (key[0] == os.getpid() and _identity(path) == key[-1] and
+                os.path.samefile(shutil.which("ffprobe"), shutil.which(executable))):
+            return data
+    except (TypeError, OSError, ValueError, IndexError, KeyError):
+        pass
+    return None
