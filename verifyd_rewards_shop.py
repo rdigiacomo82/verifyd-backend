@@ -22,23 +22,23 @@ PUBLIC = "VERIFYD_REWARDS_SHOP_PUBLIC_ENABLED"
 _READY = False
 _LOCK = threading.Lock()
 CATALOG = {
-    "notebook": dict(name="A5 pocket journal", category="School", points=150,
+    "notebook": dict(name="A5 pocket journal", category="School", grades="Grades 4–12", points=150,
         description="Compact A5 journal with a secure elastic closure for notes and ideas.",
         supplier="Sheng Kang Industrial (HK) Limited", cost_range_cents=[70,78], moq=10,
         source="https://www.alibaba.com/product-detail/High-Quality-Custom-LOGO-PU-Notebook_1601713464851.html"),
-    "pencils": dict(name="Mini colored pencils", category="Creative", points=100,
+    "pencils": dict(name="Mini colored pencils", category="Creative", grades="Grades K–8 (age review required)", points=100,
         description="A small boxed set of colored pencils for drawing and doodling.",
         supplier="Sheng Kang Industrial (HK) Limited", cost_range_cents=[20,53], moq=10,
         source="https://www.alibaba.com/product-detail/6-color-12-color-Mini-Colored_1601743908279.html"),
-    "slide-puzzle": dict(name="Animal sliding puzzle", category="Games", points=125,
+    "slide-puzzle": dict(name="Animal sliding puzzle", category="Games", grades="Grades 3–8 (age review required)", points=125,
         description="Slide tiles in a compact tray to rearrange an animal picture.",
         supplier="Yiwu Yuyang Crafts Co., Ltd.", cost_range_cents=[30,38], moq=10,
         source="https://www.alibaba.com/product-detail/Animal-Sliding-Puzzle-Huarongdao-Maze-Educational_1601900143925.html"),
-    "sketchbook": dict(name="Spiral sketchbook", category="Creative", points=250,
+    "sketchbook": dict(name="Spiral sketchbook", category="Creative", grades="Grades K–12", points=250,
         description="A4 spiral-bound drawing pad with a kraft cover for sketches and activities.",
         supplier="Yiwu Xinyi Culture Products Co., Ltd.", cost_range_cents=[145,210], moq=10,
         source="https://www.alibaba.com/product-detail/A4-60-Pages-160gsm-Sketchpad-Spiral_1600717863761.html"),
-    "art-kit": dict(name="Drawing activity kit", category="Creative", points=400,
+    "art-kit": dict(name="Drawing activity kit", category="Creative", grades="Grades 3–12 (age review required)", points=400,
         description="Assorted drawing and coloring materials in a portable art set.",
         supplier="Shenzhen Huiboxin Electronics Co., Ltd.", cost_range_cents=[190,230], moq=10,
         source="https://www.alibaba.com/product-detail/86pcs-Children-Pencil-Drawing-Tools-Painting_1601261465686.html"),
@@ -238,7 +238,7 @@ def catalog(response: Response, authorization: str | None = Header(None)):
         for sku, d in CATALOG.items():
             row = rows.get(sku,{})
             img = row.get("approved_image")
-            products.append(dict(sku=sku,name=d["name"],category=d["category"],description=d["description"],
+            products.append(dict(sku=sku,name=d["name"],category=d["category"],grades=d["grades"],description=d["description"],
                             points=d["points"],image=img,
                             available=bool(row.get("enabled") and row.get("stock",0)>0 and
                                            img and row.get("landed_cents"))))
