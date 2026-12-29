@@ -741,10 +741,23 @@ def _run_analysis(source_path: str) -> tuple:
         raise
 
     ui_text, color, certify = LABEL_UI.get(label, ("UNKNOWN", "grey", False))
-    log.info("Analysis: label=%s authenticity=%d ai_score=%d",
+    log.info("Analysis: label=%s authenticity=%s ai_score=%s",
              label, authenticity, detail["ai_score"])
     # Return clip_path — caller stamps from it then cleans up
     return authenticity, label, detail, ui_text, color, certify, clip_path
+
+
+def _withhold_video(clip_path, *, html=False):
+    """Return a final, unscored sync response before any certificate write."""
+    from video_review import withheld_video_result
+    try:
+        os.remove(clip_path)
+    except FileNotFoundError:
+        pass
+    result = withheld_video_result()
+    if html:
+        return HTMLResponse("<h1>Video undetermined</h1><p>" + result["gpt_reasoning"] + "</p>")
+    return JSONResponse(result)
 
 
 def _stamp_video_background(
@@ -1019,6 +1032,8 @@ async def upload(file: UploadFile = File(...), email: str = Form(...)):
             sha256 = _sha256(raw_path)
             authenticity, label, detail, ui_text, color, certify, clip_path = _run_analysis(raw_path)
             increment_user_uses(email)
+            if detail.get("visual_review_complete") is False:
+                return _withhold_video(clip_path)
             cid = job_id
             insert_certificate(
                 cert_id=cid, email=email, original_file=safe_name,
@@ -4420,6 +4435,9 @@ def analyze_link(request: Request, video_url: str, email: str = ""):
             increment_user_uses(email)
             log.info("analyze-link: counted use for %s", email)
 
+        if detail.get("visual_review_complete") is False:
+            accept = request.headers.get("accept", "")
+            return _withhold_video(clip_path, html="text/html" in accept and "application/json" not in accept)
         cid = str(uuid.uuid4())
         insert_certificate(
             cert_id       = cid,
@@ -4554,6 +4572,8 @@ async def analyze_link_json(request: Request, video_url: str, email: str = ""):
             authenticity, label, detail, ui_text, color, certify, clip_path = _run_analysis(tmp_path)
             if email != "anonymous@verifyd.com":
                 increment_user_uses(email)
+            if detail.get("visual_review_complete") is False:
+                return _withhold_video(clip_path)
             insert_certificate(cert_id=job_id, email=email, original_file=video_url[:100],
                                label=label, authenticity=authenticity,
                                ai_score=detail["ai_score"], sha256=None)
@@ -6654,8 +6674,9 @@ function showResult(data) {{
   var color = (data.color || 'blue').toLowerCase();
   box.className = 'result-box ' + color;
   document.getElementById('resultLabel').className    = 'result-label ' + color;
-  document.getElementById('resultLabel').textContent  = data.status || 'RESULT';
-  document.getElementById('resultScore').textContent  = 'Authenticity Score: ' + (data.authenticity_score || 0) + ' / 100';
+  document.getElementById('resultLabel').textContent  = data.display_status || data.status || 'RESULT';
+  document.getElementById('resultScore').textContent  = data.visual_review_complete === false
+    ? 'Score unavailable' : 'Authenticity Score: ' + (data.authenticity_score || 0) + ' / 100';
   var reasoning = data.gpt_reasoning || '';
   document.getElementById('resultReasoning').textContent    = reasoning;
   document.getElementById('resultReasoning').style.display  = reasoning ? '' : 'none';
@@ -6802,6 +6823,8 @@ async def widget_upload(
             sha256 = _sha256(raw_path)
             authenticity, label, detail, ui_text, color, certify, clip_path = _run_analysis(raw_path)
             increment_api_key_uses(key)
+            if detail.get("visual_review_complete") is False:
+                return _withhold_video(clip_path)
             cid = job_id
             insert_certificate(
                 cert_id=cid, email=tracking_email, original_file=safe_name,

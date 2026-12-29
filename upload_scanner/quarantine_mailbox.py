@@ -115,6 +115,37 @@ def copy_checked(source, target, size):
         raise Rejected("length mismatch")
     return digest.hexdigest()
 
+
+def _snapshot(source, target, size, *, video=False):
+    """One private scratch buffer per bounded video producer submission.
+
+    Only fall back before starting I/O. A partial or failed copy must never
+    be resubmitted, signed or offered to the scanner.
+    """
+    if (not video or type(size) is not int or not 8*CHUNK <= size <= 32*CHUNK
+            or os.getenv("VERIFYD_VIDEO_SCAN_BUFFER", "1") != "1"
+            or not callable(getattr(source, "readinto", None))):
+        return copy_checked(source, target, size)
+    try:
+        buf = memoryview(bytearray(CHUNK // 2))
+    except MemoryError:
+        return copy_checked(source, target, size)
+    left = size
+    digest = hashlib.sha256()
+    while left:
+        block = buf[:left]
+        n = source.readinto(block)
+        if type(n) is not int or not 0 < n <= len(block):
+            raise Rejected("length mismatch")
+        digest.update(block[:n])
+        if target.write(block[:n]) != n:
+            raise Rejected("incomplete snapshot")
+        left -= n
+    if source.read(1) != b"":
+        raise Rejected("length mismatch")
+    return digest.hexdigest()
+
+
 class Mailbox:
     """Store implementation: create_once(key, stream, count), open(key).
 
@@ -159,7 +190,8 @@ class Mailbox:
         with private_source(file_path) as (src, size), tempfile.TemporaryFile() as snapshot:
             if not 0 < size <= authorized_limit:
                 raise Rejected("existing upload limit exceeded")
-            digest = copy_checked(src, snapshot, size)
+            digest = _snapshot(src, snapshot, size,
+                               video=not delegated and getattr(self.store, "_video_producer", False) is True)
             snapshot.seek(0)
             now = int(self.clock())
             job = Job(secrets.token_hex(16), size, digest, now, now + TTL)

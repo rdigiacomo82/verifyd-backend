@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
+import logging
 import math
 import os
 import shutil
@@ -11,6 +12,7 @@ from video_cert import probe_key
 from video_cpu import tune_upload
 
 _current = ContextVar("video_source_probe", default=None)
+log = logging.getLogger("verifyd.video_probe")
 
 
 @contextmanager
@@ -67,7 +69,7 @@ def report(path, executable="ffprobe"):
 
 
 def phone_preflight(path, executable, fields):
-    """Read the configured decoder's stream and packet reports in one invocation.
+    """Read the configured decoder's stream report and optional packet table.
 
     PATH and the bundled ffprobe may differ. The first, complete metadata
     inspection is an eligibility and consistency check only. Do not mix the
@@ -78,6 +80,7 @@ def phone_preflight(path, executable, fields):
     try:
         original = report(path)
         if not original:
+            log.info("Video phone preflight declined reason=source_report")
             return None
         stream = original["streams"][0]
         if (stream.get("codec_name") != "hevc" or stream.get("codec_tag_string") != "hvc1"
@@ -86,7 +89,51 @@ def phone_preflight(path, executable, fields):
                     ((1920, 1080), (1080, 1920))
                 or not 12 <= float(original["format"]["duration"]) < 18.46
                 or not 1 <= int(stream["nb_frames"]) <= 560):
+            if stream.get("codec_name") == "hevc":
+                log.info("Video HEVC preflight declined reason=source_profile")
             return None
+        def agrees(fresh, data):
+            return (all(fresh[k] == stream[k] for k in (
+                    "codec_type", "codec_name", "codec_tag_string", "pix_fmt", "width", "height",
+                    "time_base", "start_pts", "nb_frames", "duration_ts", "avg_frame_rate"))
+                    and float(data["format"]["duration"]) == float(original["format"]["duration"]))
+
+        # A video-only packet query cannot prove the matching AAC track
+        # required by the certified preview's direct IDR seek. For eligible
+        # rotated phones, collect both track descriptions from the configured
+        # binary. The normal video-only packet query follows in the planner,
+        # preserving its 561-packet ceiling and every original timing check.
+        from video_cert import _phone_preview
+        if (tune_upload("PHONE_TRACKS") and tune_upload("PREVIEW_IDR")
+                and _current.get()["key"][-1][-1] <= 32 * 1024 * 1024
+                and _phone_preview(stream) and len(original["streams"]) == 2
+                and original["streams"][1].get("codec_name") == "aac"
+                and stream.get("time_base") == "1/90000" and stream.get("has_b_frames") == 0):
+            result = subprocess.run([
+                executable, "-v", "error", "-show_entries", fields + ":stream=index",
+                "-of", "json", path
+            ], capture_output=True, text=True, timeout=10, check=True)
+            if result.stderr or len(result.stdout) > 131072 or report(path) is not original:
+                log.info("Video HEVC paired tracks declined reason=probe_or_identity")
+                return None
+            data = json.loads(result.stdout)
+            fresh, audio = data["streams"]
+            if (fresh["index"] != 0 or fresh["codec_type"] != "video" or not _phone_preview(fresh)
+                    or fresh["time_base"] != "1/90000" or fresh["has_b_frames"] != 0
+                    or audio["index"] != 1 or audio["codec_type"] != "audio"
+                    or audio["codec_name"] != "aac"):
+                log.info("Video HEVC paired tracks declined reason=track_layout")
+                return None
+            # _phone_preview verified both entire quarter-turn matrices.
+            # Compare rotation rather than whitespace in the printed matrices.
+            # A one-tick packet-table correction still needs two agreeing
+            # stream reports and a full timeline proof in _shared_clip_plan.
+            if (not agrees(fresh, data)
+                    or fresh["side_data_list"][0]["rotation"] != stream["side_data_list"][0]["rotation"]):
+                log.info("Video HEVC paired tracks declined reason=stream_mismatch")
+                return None
+            return data, None
+        log.info("Video HEVC paired tracks declined reason=preview_profile")
         result = subprocess.run([
             executable, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#561",
             "-show_entries", fields + ":packet=pts,dts,duration,flags,pos,size:"
@@ -101,14 +148,13 @@ def phone_preflight(path, executable, fields):
                 or not all(isinstance(p, dict) for p in packets)):
             return None
         fresh = data["streams"][0]
-        if (any(fresh[k] != stream[k] for k in (
-                "codec_type", "codec_name", "codec_tag_string", "pix_fmt", "width", "height",
-                "time_base", "start_pts", "nb_frames", "duration_ts", "avg_frame_rate"))
-                or float(data["format"]["duration"]) != float(original["format"]["duration"])):
+        if not agrees(fresh, data):
+            log.info("Video HEVC preflight declined reason=stream_mismatch")
             return None
         return data, packets
     except (OSError, subprocess.SubprocessError, TypeError, LookupError, ValueError,
             AttributeError, OverflowError):
+        log.info("Video phone preflight declined reason=incomplete_probe")
         return None
 
 

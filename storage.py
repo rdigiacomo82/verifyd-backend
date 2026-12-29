@@ -170,7 +170,12 @@ def download_video(key: str, dest_path: str, *, video_transfer=False) -> None:
     """Download a staged upload from R2 to dest_path."""
     start = time.monotonic()
     client, bucket = docs_storage_key_target(key, video_transfer=video_transfer)
-    client.download_file(bucket, key, dest_path)
+    pinned = False
+    if _fast_video(str(key).rsplit("/", 1)[-1].split(".", 1)[0], video_transfer):
+        from video_put import download_from_receipt
+        pinned = download_from_receipt(client, bucket, key, dest_path)
+    if not pinned:
+        client.download_file(bucket, key, dest_path)
     if video_transfer:
         log.info("Video storage download_ms=%d", 1000*(time.monotonic()-start))
     log.info("storage: raw upload retrieved")

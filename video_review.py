@@ -51,6 +51,18 @@ class UploadReview:
     pending: object = None
 
 
+def withheld_video_result():
+    """A completed job with no score, certificate, download or share link."""
+    return {
+        "status": "VIDEO UNDETERMINED", "label": "UNDETERMINED", "color": "blue",
+        "job_status": "complete", "media_type": "video", "video_ready": False,
+        "visual_review_complete": False, "certification_status": "not_issued",
+        "authenticity_score": None, "gpt_score": None,
+        "gpt_flags": ["visual_review_incomplete"],
+        "gpt_reasoning": "The visual review could not be completed. No authenticity score or certificate was issued.",
+    }
+
+
 @contextmanager
 def upload_review(*, pending=None):
     # Resolve RQ state on the job thread. The audio executor receives only

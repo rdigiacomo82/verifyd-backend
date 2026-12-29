@@ -1548,6 +1548,7 @@ def extract_clips_for_detection(video_path: str) -> list:
         try:
             from video_probe import phone_preflight, report
             info = report(video_path, FFPROBE_BIN)
+            combined = None
             fields = ("stream=codec_type,codec_name,avg_frame_rate,field_order,"
                       "r_frame_rate,codec_tag_string,pix_fmt,width,height,start_pts,nb_frames,"
                       "time_base,duration_ts,is_avc,nal_length_size,has_b_frames:"
@@ -1568,7 +1569,9 @@ def extract_clips_for_detection(video_path: str) -> list:
                 clean_probe = not probe.stderr
             else:
                 clean_probe = True
-                if packets is None:
+                if combined and packets is None:
+                    log.info("Video HEVC configured preview tracks verified")
+                elif packets is None:
                     log.info("Video source probe reused for clip extraction")
                 else:
                     log.info("Video HEVC combined stream and packet probe count=%d", len(packets))

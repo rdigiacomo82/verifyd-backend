@@ -363,7 +363,7 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         import time
         started = time.monotonic()
         overlap = os.getenv("VERIFYD_VIDEO_REVIEW_OVERLAP", "1") == "1"
-        from video_review import upload_review
+        from video_review import upload_review, withheld_video_result
         from video_probe import upload_probe
         from video_pending import PendingPreview
         pending = PendingPreview(tmp_path, job_id)
@@ -381,6 +381,12 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
             pending.close()
 
         increment_user_uses(email)
+        # Evaluate signed AI provenance first. A visual hold is terminal and
+        # must never create a publicly verifiable database record by job ID.
+        if label != "AI" and detail.get("visual_review_complete") is False:
+            result = withheld_video_result()
+            _store_result(r, job_id, result)
+            return result
         insert_certificate(
             cert_id=job_id,
             email=email,
@@ -1217,6 +1223,11 @@ def process_link_job(job_id: str, video_url: str, email: str, double_count: bool
         uses = 2 if double_count else 1
         for _ in range(uses):
             increment_user_uses(email)
+        if label != "AI" and detail.get("visual_review_complete") is False:
+            from video_review import withheld_video_result
+            result = withheld_video_result()
+            _store_result(r, job_id, result)
+            return result  # Never cache an incomplete review as a link verdict.
         insert_certificate(cert_id=job_id, email=email, original_file=video_url, label=label, authenticity=authenticity, ai_score=detail["ai_score"], sha256=sha256)
         try:
             update_certificate_hashes(job_id, original_sha256=sha256)
