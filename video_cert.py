@@ -34,15 +34,50 @@ def probe_key(path):
     return None
 
 
-def remember_offset(path, key, duration):
+def _quarter_turn(side):
+    if (not isinstance(side, list) or len(side) != 1 or not isinstance(side[0], dict)
+            or side[0].get("side_data_type") != "Display Matrix"
+            or side[0].get("rotation") not in (-90, 90)):
+        return False
+    sign = 65536 if side[0]["rotation"] == 90 else -65536
+    matrix = side[0].get("displaymatrix")
+    if not isinstance(matrix, str):
+        return False
+    try:
+        values = [[int(v) for v in line.split()[1:]] for line in matrix.strip().splitlines()]
+    except ValueError:
+        return False
+    return values == [[0, -sign, 0], [sign, 0, 0], [0, 0, 1073741824]]
+
+
+def _phone_preview(stream):
+    """Permit the shorter filter chain only for an even, rotated 1080p HEVC track."""
+    if not isinstance(stream, dict):
+        return False
+    side = stream.get("side_data_list")
+    return (stream.get("codec_name") == "hevc" and stream.get("codec_tag_string") == "hvc1"
+            and stream.get("pix_fmt") == "yuv420p" and stream.get("width") == 1920
+            and stream.get("height") == 1080 and stream.get("start_pts") == 0
+            and stream.get("field_order") in (None, "unknown", "progressive")
+            and _quarter_turn(side))
+
+
+def remember_offset(path, key, duration, *, stream=None):
     if key and math.isfinite(duration) and duration >= 0 and key == probe_key(path):
-        _offset.set((key, int(duration * 0.20) if duration > 12.0 else 0))
+        _offset.set((key, int(duration * 0.20) if duration > 12.0 else 0,
+                     _phone_preview(stream)))
+
+
+def take_preview_plan(path):
+    saved = _offset.get()
+    _offset.set(None)
+    if saved and saved[0] == probe_key(path):
+        return saved[1], saved[2] and tune_upload("CERT_PHONE")
+    return None, False
 
 
 def take_offset(path):
-    saved = _offset.get()
-    _offset.set(None)
-    return saved[1] if saved and saved[0] == probe_key(path) else None
+    return take_preview_plan(path)[0]
 
 
 def _render_logo(source, *, bounded=False):

@@ -43,6 +43,19 @@ def digest_file(path, expected_size):
             raise ValueError("private upload changed")
         return hashlib.file_digest(f,"sha256").hexdigest()
 
+def _private_identity(path):
+    with private_source(path) as (f, size):
+        info = os.fstat(f.fileno())
+        return info.st_dev, info.st_ino, size, info.st_mtime_ns, info.st_ctime_ns
+
+def _cleanup(mailbox, job_id):
+    # Best effort, as before. This only deletes the completed job's private
+    # copies in request, payload, result order. Never retry or publish here.
+    try:
+        mailbox.store.cleanup_completed_job(job_id)
+    except Exception:
+        pass
+
 def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.sleep, video=False):
     """Authenticate the scan verdict and bind it to the exact private source."""
     if mailbox_factory is None:
@@ -91,26 +104,44 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
             sleep(min(interval,max(0,deadline-now)))
     else:
         raise ValueError("inspection deadline")
+    cleaner = None
     try:
         if video and received>=deadline:
             raise ValueError("inspection deadline")
         if verdict not in {"no_detection","blocked"}:
             raise ValueError("inspection inconclusive")
+        # Only after a signed final verdict. Hide the last local file pass
+        # behind existing remote deletes, inside the same admission slot.
+        if (video and 8*MIB <= job.size <= SMALL and
+                os.getenv("VERIFYD_VIDEO_SCAN_OVERLAP","1") == "1"):
+            before = _private_identity(path)
+            try:
+                task = threading.Thread(target=_cleanup, args=(mailbox, job.job_id),
+                                        name="video-scan-cleanup")
+                task.start()
+                cleaner = task
+            except (OSError, RuntimeError):
+                pass  # No thread available. Keep serial cleanup.
         if not hmac.compare_digest(digest_file(path,job.size),job.sha256):
             raise ValueError("private upload changed")
-        return verdict
     finally:
         checked=clock()
-        try: mailbox.store.cleanup_completed_job(job.job_id)
-        except Exception: pass
+        if cleaner is None:
+            _cleanup(mailbox, job.job_id)
+        else:
+            cleaner.join()
         if video:
             # The first API request can precede the worker logging setup.
+            # cleanup_ms is time still waiting for cleanup after the digest.
             logging.getLogger("uvicorn.error").info(
                 "Video scan submit_ms=%d wait_ms=%d check_ms=%d cleanup_ms=%d polls=%d "
-                "setup_ms=%d transfer_ms=%d",
+                "setup_ms=%d transfer_ms=%d overlap=%s",
                 1000*(submitted-start),1000*(received-submitted),
                 1000*(checked-received),1000*(clock()-checked),polls,
-                1000*(prepared-start),1000*(submitted-prepared))
+                1000*(prepared-start),1000*(submitted-prepared), cleaner is not None)
+    if cleaner is not None and _private_identity(path) != before:
+        raise ValueError("private upload changed")
+    return verdict
 
 def require(flow,path):
     """Invoked only within the existing route, before any content parsing."""
