@@ -8,6 +8,6 @@ export function ShippingFields({value,onChange,disabled=false}) {
  return <fieldset className="vfr-shipping" disabled={disabled}><legend>Shipping details</legend>
  <p>U.S. pilot delivery only. Enter an adult recipient and their authorized delivery address. Only designated fulfillment staff can access it. No payment is collected.</p>
  {fields.slice(0,4).map(x=>input(...x))}
- <label>State<select value={value.state} onChange={e=>onChange({...value,state:e.target.value})} autoComplete="shipping address-level1" required><option value="">Choose state</option>{states.map(s=><option key={s}>{s}</option>)}</select></label>
+ <label>State<select aria-label="State" value={value.state} onChange={e=>onChange({...value,state:e.target.value})} autoComplete="shipping address-level1" required><option value="">Choose state</option>{states.map(s=><option key={s}>{s}</option>)}</select></label>
  {input(...fields[4])}<p>Country: United States</p></fieldset>;
 }
