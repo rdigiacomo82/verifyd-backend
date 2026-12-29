@@ -1097,6 +1097,26 @@ def _silent_clip_streams(video_path):
     return None
 
 
+def _local_h264_capture(video_path):
+    """Avoid an FFmpeg decoder pool per clip on the shared one-vCPU worker."""
+    cap = None
+    try:
+        if cv2.getNumberOfCPUs() <= 1:
+            return None  # Already the backend default.
+        cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+        if (cap.isOpened() and cap.get(cv2.CAP_PROP_N_THREADS) == 1
+                and cap.get(cv2.CAP_PROP_FRAME_WIDTH) == 320
+                and 0 < cap.get(cv2.CAP_PROP_FRAME_HEIGHT) <= 640
+                and 20 <= cap.get(cv2.CAP_PROP_FRAME_COUNT) <= 240
+                and cap.get(cv2.CAP_PROP_FPS) == 30 and cap.get(cv2.CAP_PROP_POS_FRAMES) == 0):
+            return cap
+    except (cv2.error, AttributeError, TypeError, ValueError):
+        pass
+    if cap is not None:
+        cap.release()
+    return None
+
+
 def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samples=None,
               review_count=0, sample_dino=False) -> int:
     """
@@ -1111,7 +1131,17 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
     """
     log.info("Primary detector v5 running on %s", video_path)
 
-    cap = cv2.VideoCapture(video_path)
+    allow_reuse = optimize_visual and os.getenv("VERIFYD_VIDEO_LOCAL_REUSE", "1") == "1"
+    # Only the shared sample path receives locally generated clips. Check the
+    # silent H.264 stream before opening FFmpeg and reuse that same probe below.
+    probe_first = (allow_reuse and clip_samples is not None and not _retry
+                   and os.getenv("VERIFYD_VIDEO_SENSOR_PASS", "1") == "1"
+                   and os.getenv("VERIFYD_VIDEO_SINGLE_DECODER", "1") == "1")
+    clip_streams = _silent_clip_streams(video_path) if probe_first else None
+    cap = _local_h264_capture(video_path) if clip_streams is not None else None
+    tuned_decoder = cap is not None
+    if not tuned_decoder:
+        cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         log.error("Could not open video: %s", video_path)
         return 50
@@ -1126,9 +1156,12 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
     # Get codec name via ffprobe for codec-aware signal guards
     # Restrict these savings to locally generated upload clips. Any deviation
     # from the canonical format keeps both original probes and decoder path.
-    local = (optimize_visual and os.getenv("VERIFYD_VIDEO_LOCAL_REUSE", "1") == "1"
+    local = (allow_reuse
              and cap_w == 320 and 0 < cap_h <= 640 and 1 <= total_frames <= 240 and fps == 30)
-    clip_streams = _silent_clip_streams(video_path) if local else None
+    if not local:
+        clip_streams = None
+    elif not probe_first:
+        clip_streams = _silent_clip_streams(video_path)
     reuse = clip_streams is not None
     video_codec = "unknown"
     try:
@@ -1242,7 +1275,7 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
                     channel_values.append(_three_correlations(r.ravel(), g.ravel(), b.ravel()))
             except Exception:
                 single_pass = False
-            if not single_pass and frame_count > 20:
+            if not single_pass and (tuned_decoder or frame_count > 20):
                 cap.release()
                 return detect_ai(video_path, optimize_visual=optimize_visual, _retry=True)
         if hf_values is not None and frame_count - 1 in hf_indices:
@@ -1461,16 +1494,26 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
     # Edge density stays consistent (single subject indoors) → LOW edge_std (not AI signal).
     # These are REAL characteristics that the AI-crowd signals incorrectly penalize.
     _talking_head_skin  = False
+    reused_portrait = False
     if _is_portrait and avg_motion > 8.0 and avg_edge > 18.0:
         # Quick skin tone check using center of frame
         try:
-            sample_frame = gray_buffer[len(gray_buffer)//2]
-            # Load original color frame for skin check
-            _th_cap = cv2.VideoCapture(video_path)
-            _th_cap.set(cv2.CAP_PROP_POS_FRAMES, len(gray_buffer)//2 * max(1, total_frames // len(gray_buffer)))
-            _th_ret, _th_frame = _th_cap.read()
-            _th_cap.release()
-            if _th_ret:
+            # Use only the exact original BGR frame from a completed, validated
+            # upload pass. For 240 frames this is frame 120, already kept for
+            # NPR and face analysis. Other lengths may require the original seek.
+            index = len(gray_buffer)//2 * max(1, total_frames // len(gray_buffer))
+            _th_frame = sampled.get(index) if single_pass and sampled.keys() == wanted else None
+            reused_portrait = _th_frame is not None
+            if not reused_portrait:
+                _th_cap = cv2.VideoCapture(video_path)
+                try:
+                    _th_cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+                    _th_ret, _th_frame = _th_cap.read()
+                    if not _th_ret:
+                        _th_frame = None
+                finally:
+                    _th_cap.release()
+            if _th_frame is not None:
                 _th_hsv = cv2.cvtColor(_th_frame, cv2.COLOR_BGR2HSV)
                 _th_skin = cv2.inRange(_th_hsv, np.array([0,20,70]), np.array([20,255,255]))
                 _talking_head_skin = (_th_skin.sum() / (_th_skin.shape[0]*_th_skin.shape[1]*255)) > 0.06
@@ -2671,6 +2714,8 @@ def detect_ai(video_path: str, *, optimize_visual=False, _retry=False, clip_samp
         "clip_px":     cap_w * cap_h,
     }
     if single_pass and wanted and sampled.keys() == wanted:
+        log.info("Video local decode bounded=%s portrait_reused=%s frames=%d",
+                 tuned_decoder, reused_portrait, frame_count)
         for count in counts:
             clip_samples[count] = [sampled[i * (total_frames // count)] for i in range(count)]
         if review_positions:
