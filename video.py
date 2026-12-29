@@ -1180,18 +1180,32 @@ def _shared_clip_plan(video_path, info, second_start):
         return decline("video_start")
     fixed = (rate in (24, 25, 30, Fraction(30000, 1001), Fraction(24000, 1001)) and
              rate == Fraction(stream["r_frame_rate"]) and step.denominator == 1)
-    # With B pictures, MP4 may express the average over decode timestamps
-    # and the duration over presentation timestamps. Allow less than 1 ms of
-    # difference only when verifying every selected PTS against the decoder.
+    # An MP4 edit list may shorten the last picture while the frame rate
+    # still describes the original sample table. Keep the actual seek fixed.
+    # A tail adjustment must be entirely beyond the sampled windows and
+    # leave both end times inside the same final picture (checked below).
     reordered = (check_fields and not fixed and origin == 0 and
                  stream.get("has_b_frames") in (1, 2, 3, 4))
-    duration_ok = count * step == stream["duration_ts"]
-    if reordered and (count * step).denominator == 1:
-        duration_ok = abs(count * step - stream["duration_ts"]) * tb * 1000 < 1
-    if (seek.denominator == 2 or not duration_ok or
-            (not fixed and (not extended or seek.denominator != 1)) or
-            count * step < seek + 8 / tb + 2 * step):
-        return decline("timing")
+    nominal, duration = count * step, stream["duration_ts"]
+    if type(duration) is not int or not 0 < duration <= 2**31:
+        return decline("track_duration")
+    if seek.denominator == 2 or (not fixed and (not extended or seek.denominator != 1)):
+        return decline("seek_ticks")
+    if nominal < seek + 8 / tb + 2 * step:
+        return decline("window_length")
+    # Preserve the existing sub-millisecond B-frame allowance. Any new
+    # case needs an integral tick count and the full decoder proof.
+    tail = nominal != duration and not (reordered and nominal.denominator == 1
+                                        and abs(nominal - duration) * tb * 1000 < 1)
+    if tail:
+        log.info("Video clip timing count=%d duration_ticks=%d nominal_ticks=%d seek_ticks=%d",
+                 count, duration, round(nominal), round(seek))
+        if (not check_fields or fixed or origin != 0 or nominal.denominator != 1
+                or stream.get("has_b_frames", 0) not in (0, 1, 2, 3, 4)
+                or not 0 < nominal - duration < step
+                or duration * tb < Fraction(second_start) + Fraction(83, 10)
+                or os.getenv("VERIFYD_VIDEO_HEVC_TAIL", "1") != "1"):
+            return decline("duration_summary")
     # Match the demuxer's rounded seek in stream ticks. Keep fractional
     # sample phase for fps=30 instead of resetting to the first frame.
     shift = round(seek)
@@ -1209,6 +1223,11 @@ def _shared_clip_plan(video_path, info, second_start):
             "K" not in packets[0]["flags"] or any(p["flags"].strip("K_") for p in packets)):
         return decline("packets")
     pts = [p["pts"] for p in packets]
+    if tail:
+        last = max(pts)
+        if (last * tb <= Fraction(second_start) + Fraction(81, 10) or
+                any(not 20 <= (end - last) * tb * 1000 <= 50 for end in (duration, nominal))):
+            return decline("tail_picture")
     if fixed:
         if (sorted(pts) != list(range(origin, origin + count * int(step), int(step))) or
                 any(p["duration"] != step or p["dts"] != packets[0]["dts"] + i * step

@@ -95,13 +95,28 @@ def _transfer_target(job_id, video_transfer):
     return docs_storage_target(job_id)
 
 
+def warm_video_storage():
+    """Construct only local SDK and MIME state in the serving API process."""
+    if (not _is_configured() or os.getenv("VERIFYD_VIDEO_STORAGE_WARM", "1") != "1"
+            or os.getenv("VERIFYD_VIDEO_TRANSFER_FAST", "1") != "1"):
+        return False
+    # Use the same PID and credentials as the post-verdict transfer. No
+    # storage operation, bucket check or upload data is needed here.
+    _video_client(os.getpid(), R2_ENDPOINT, BUCKET, ACCESS_KEY, SECRET_KEY)
+    _content_type_for_path("warm.mp4")
+    return True
+
+
 def _upload_config(job_id, path, video_transfer):
     # Avoid multipart initiation, part uploads and completion for bounded
     # video files. Keep the SDK's normal upload path and retry policy.
     limit = 32 * 1024 * 1024
     if _fast_video(job_id, video_transfer) and 0 < os.path.getsize(path) <= limit:
         from boto3.s3.transfer import TransferConfig
-        return {"Config": TransferConfig(multipart_threshold=limit + 1)}
+        # One bounded PUT has no parts to run in parallel. Retain the SDK's
+        # managed transfer, checksum, signing, error and retry behavior.
+        inline = os.getenv("VERIFYD_VIDEO_INLINE_PUT", "1") == "1"
+        return {"Config": TransferConfig(multipart_threshold=limit + 1, use_threads=not inline)}
     return {}
 
 
@@ -131,16 +146,22 @@ def upload_video(job_id: str, file_path: str, filename: str, *, video_transfer=F
 
     start = time.monotonic()
     client, bucket = _transfer_target(job_id, video_transfer)
+    client_ready = time.monotonic()
     options = _upload_config(job_id, file_path, video_transfer)
+    media_type = _content_type_for_path(filename, "application/octet-stream")
+    prepared = time.monotonic()
     client.upload_file(
         file_path,
         bucket,
         key,
-        ExtraArgs={"ContentType": _content_type_for_path(filename, "application/octet-stream")},
+        ExtraArgs={"ContentType": media_type},
         **options,
     )
     if video_transfer:
-        log.info("Video storage upload_ms=%d single_put=%s", 1000*(time.monotonic()-start), bool(options))
+        finish = time.monotonic()
+        log.info("Video storage upload_ms=%d single_put=%s client_ms=%d prep_ms=%d sdk_ms=%d",
+                 1000*(finish-start), bool(options), 1000*(client_ready-start),
+                 1000*(prepared-client_ready), 1000*(finish-prepared))
     log.info("storage: raw upload stored")
     return key
 
