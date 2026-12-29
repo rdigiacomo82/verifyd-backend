@@ -5,6 +5,7 @@ from unittest.mock import patch
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 if __name__ not in ("__main__","rewards_shop_browser_fixture"): raise unittest.SkipTest("Standalone disposable PostgreSQL rewards tests")
+from cryptography.fernet import Fernet
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException
@@ -38,6 +39,9 @@ stub("database",get_db=db)
 stub("trust_voice_ranks",enabled=lambda:True,_schema=lambda:None)
 stub("trust_voice_signaling",_identity_by_id=identity,_verify_token=token)
 import verifyd_rewards_shop as shop
+TEST_SHIPPING={"recipient":"Fictional Adult","address1":"123 Demo Lane","address2":"","city":"Example","state":"NY","postal_code":"11700","country":"US"}
+os.environ.update({shop.SHIPPING_FLAG:"1",shop.SHIPPING_KEY:Fernet.generate_key().decode(),shop.ALERT_FLAG:"0"})
+
 app=FastAPI();app.include_router(shop.router,prefix="/trust-voice/ranks")
 BASE="/trust-voice/ranks/shop"
 os.environ.update({shop.FLAG:"1",shop.PUBLIC:"0","VERIFYD_REWARDS_SHOP_ADMIN_IDS":"op","VERIFYD_REWARDS_SHOP_PILOT_IDS":"a,b",shop.K12_FLAG:"1",shop.K12_IDS:"child",shop.GUARDIAN_IDS:"guardian,otherguardian"})
@@ -87,11 +91,13 @@ class Tests(unittest.TestCase):
         with db() as conn:
             cur=conn.cursor()
             cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref) VALUES
-                ('child',300,'classroom:fictional','challenge','classroom-review:fictional:child'),
+                
                 ('child',500,'therapy:practice:fake','challenge','practice-review:fake:child'),
                 ('child',500,'therapy:studio:fake','game','anything'),
-                ('child',500,'unverified','game','anything'),
-                ('a',250,'homework:fictional','challenge','verified-homework:a')""")
+                ('child',500,'unverified','game','anything')""")
+            cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+                SELECT u,5,'classroom:fixture-'||n,'challenge','classroom-review:fixture-'||n||':'||u
+                FROM (VALUES('child',60),('a',100)) AS users(u,num) CROSS JOIN LATERAL generate_series(1,num) n""")
     def test_k12_consent_redemption_isolation(self):
         self.enroll()
         with db() as conn:conn.cursor().execute("INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref) VALUES('child',999,'classroom:before','challenge','classroom-review:before:child')")
@@ -100,19 +106,22 @@ class Tests(unittest.TestCase):
         self.assertNotIn("notebook",[p['sku'] for p in cat['products']]);self.assertIn("pencils",[p['sku'] for p in cat['products']]);self.assertEqual(cat['balance']['points_earned'],300)
         self.check("POST","/requests","child",403,json=cart(("notebook",1)))
         self.check("POST","/requests","child",403,json=cart(("paddlezlam-pro-set",1)))
-        self.assertEqual(self.check("GET","/me","a",200)['balance']['points_earned'],250)
+        self.assertEqual(self.check("GET","/me","a",200)['balance']['points_earned'],500)
         payload=cart(("pencils",1))
+        self.check("POST","/requests","child",422,json={**payload,"shipping":TEST_SHIPPING})
         r=self.check("POST","/requests","child",202,json=payload)['request'];rid=r['request_id']
-        self.assertTrue(r['guardian_approval_required']);self.assertEqual(points("child")['points_reserved'],100)
+        self.assertTrue(r['guardian_approval_required']);self.assertEqual(points("child")['points_reserved'],200)
         self.assertEqual(self.check("POST","/requests","child",202,json=payload)['request']['request_id'],rid)
+        self.check("GET",f"/operator/requests/{rid}/shipping","op",404)
         self.check("POST",f"/operator/requests/{rid}/review","op",409,json={'status':'approved'})
-        self.check("POST",f"/guardian/child/requests/{rid}/approve","otherguardian",404)
+        self.check("POST",f"/guardian/child/requests/{rid}/approve","otherguardian",404,json={"shipping":TEST_SHIPPING})
         self.check("GET","/guardian/child/requests","otherguardian",404)
         self.check("GET","/me","guardian",403)
         r=self.check("GET","/guardian/child/requests","guardian",200)
         self.assertNotIn('classroom:',str(r));self.assertNotIn('therapy:',str(r));self.assertNotIn('balance',r)
-        self.check("POST",f"/guardian/child/requests/{rid}/approve","guardian",200)
-        self.check("POST",f"/guardian/child/requests/{rid}/approve","guardian",200)
+        self.check("POST",f"/guardian/child/requests/{rid}/approve","guardian",200,json={"shipping":TEST_SHIPPING})
+        self.check("POST",f"/guardian/child/requests/{rid}/approve","guardian",200,json={"shipping":TEST_SHIPPING})
+        self.assertEqual(self.check("GET",f"/operator/requests/{rid}/shipping","op",200)["shipping"],TEST_SHIPPING)
         self.check("POST",f"/operator/requests/{rid}/review","op",200,json={'status':'approved'})
         # Revoke even after approval: return inventory and points; no fulfillment.
         self.assertEqual(self.check("POST","/guardian/child/revoke","guardian",200)['released_requests'],1)
@@ -145,6 +154,6 @@ class Tests(unittest.TestCase):
         self.check('POST',f'/guardian/child/requests/{rid}/approve','guardian',200)
         self.check('POST',f'/operator/requests/{rid}/review','op',200,json={'status':'approved'})
         self.check('POST',f'/operator/requests/{rid}/review','op',200,json={'status':'fulfilled'})
-        self.assertEqual(points('child')['points_spent'],100)
-        self.assertEqual(points('child')['points_available'],200)
+        self.assertEqual(points('child')['points_spent'],200)
+        self.assertEqual(points('child')['points_available'],100)
 if __name__=='__main__':unittest.main(verbosity=2)
