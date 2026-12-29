@@ -220,8 +220,13 @@ def warm_video_intake():
         import rq
         import storage
         from boto3.s3.transfer import TransferConfig
+        imported = time.monotonic()
+        warmed = storage.warm_video_storage()
         log.info("Video intake ready scanner_setup_ms=%d queue_setup_ms=%d",
-                 1000 * (prepared-start), 1000 * (time.monotonic()-prepared))
+                 1000 * (prepared-start), 1000 * (imported-prepared))
+        logging.getLogger("uvicorn.error").info(
+            "Video storage preload ready=%s setup_ms=%d",
+            warmed, 1000 * (time.monotonic()-imported))
     except Exception:
         # No bypass on failure. The upload path always runs the original gate.
         log.warning("Video intake preload unavailable, using request-time setup")
