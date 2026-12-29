@@ -8,6 +8,7 @@ service or before credential, engine and latency validation.
 """
 import os
 import re
+from functools import lru_cache
 from upload_scanner.quarantine_mailbox import Mailbox, R2ProductionStore, Rejected
 from upload_scanner.quarantine_gate_transport import _scan_fixed_payload
 from upload_scanner.quarantine_worker_candidate import _fixed_r2_poller
@@ -43,7 +44,14 @@ def _key(name):
         raise Rejected("invalid production signing configuration")
     return bytes.fromhex(key)
 
-def _mailbox(role):
+@lru_cache(maxsize=1)
+def _video_producer_store(pid, account, access, secret):
+    # Cache only restricted producer connections in this process. No jobs,
+    # signing keys, payloads or verdicts are shared across inspections.
+    return R2ProductionStore(account, access, secret)
+
+
+def _mailbox(role, *, reuse_store=False):
     if role not in IDENTITIES or os.getenv("VERIFYD_PRODUCTION_MAILBOX_ENABLED")!="1":
         raise Rejected("production mailbox not explicitly configured")
     expected_id, names = IDENTITIES[role]
@@ -61,9 +69,13 @@ def _mailbox(role):
     result_key=_key("VERIFYD_PRODUCTION_MAILBOX_RESULT_KEY_HEX")
     if request_key==result_key:
         raise Rejected("separate mailbox keys required")
-    store=R2ProductionStore(os.getenv("VERIFYD_PRODUCTION_R2_ACCOUNT_ID",""),
-                           os.getenv(prefix+"_ACCESS_KEY",""),
-                           os.getenv(prefix+"_SECRET_KEY",""))
+    credentials=(os.getenv("VERIFYD_PRODUCTION_R2_ACCOUNT_ID",""),
+                 os.getenv(prefix+"_ACCESS_KEY",""),
+                 os.getenv(prefix+"_SECRET_KEY",""))
+    if reuse_store and role=="producer":
+        store=_video_producer_store(os.getpid(), *credentials)
+    else:
+        store=R2ProductionStore(*credentials)
     return Mailbox(store,request_key,result_key)
 
 def scan_for_flow(flow,payload,*,mailbox_factory=_mailbox,transport=_scan_fixed_payload):

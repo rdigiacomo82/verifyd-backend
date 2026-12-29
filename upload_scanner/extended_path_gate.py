@@ -21,6 +21,9 @@ LARGE=500*MIB
 FLOWS=frozenset({"VIDEO","PHOTO","AUDIO","DOCS_BULK","TRUST_MAIL","DOCUMENT","WIDGET_VIDEO","VERIFY_SEAL"})
 BUSY=threading.BoundedSemaphore(1)
 LOG=logging.getLogger(__name__)
+# Spend the first four reads near scan completion instead of issuing a
+# result GET immediately after submitting the full video.
+VIDEO_READ_TIMES=(2.0,3.3,4.7,6.0)
 
 def selected(flow):
     return flow in FLOWS and os.getenv("VERIFYD_UPLOAD_SCAN_EXTENDED_PATHS","0")=="1"
@@ -38,15 +41,22 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
     """Authenticate the scan verdict and bind it to the exact private source."""
     if mailbox_factory is None:
         from upload_scanner.quarantine_production_candidate import _mailbox
-        mailbox_factory=lambda:_mailbox("producer")
+        if video and os.getenv("VERIFYD_VIDEO_TRANSFER_FAST","1")=="1":
+            mailbox_factory=lambda:_mailbox("producer", reuse_store=True)
+        else:
+            mailbox_factory=lambda:_mailbox("producer")
     start=clock()
     mailbox=mailbox_factory()
     job=mailbox.submit(path,authorized_limit=limit())
     submitted=clock()
     deadline=submitted+290
     fast=video and os.getenv("VERIFYD_VIDEO_FAST_POLL","1")=="1"
+    slots=()
+    if fast and 8*MIB <= job.size <= SMALL:
+        slots=tuple(submitted+t for t in VIDEO_READ_TIMES)
+        sleep(max(0,slots[0]-clock()))
     polls=0
-    while clock()<deadline:
+    while clock()<deadline and polls<145:
         try:
             polls+=1
             verdict=mailbox.verdict(job)
@@ -58,7 +68,11 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
             # jobs, retaining the 290s deadline and the original poll budget.
             elapsed=now-submitted
             interval=2
-            if fast:
+            if polls < len(slots) and now < slots[-1]:
+                # Skip missed slots after slow reads. Never poll in a burst.
+                target=next(t for t in slots[polls:] if t>now)
+                interval=max(0.5,target-now)
+            elif fast:
                 if 6 <= elapsed < 16:
                     interval=0.5
                 elif elapsed >= 30:
@@ -67,6 +81,8 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
     else:
         raise ValueError("inspection deadline")
     try:
+        if video and received>=deadline:
+            raise ValueError("inspection deadline")
         if verdict not in {"no_detection","blocked"}:
             raise ValueError("inspection inconclusive")
         if not hmac.compare_digest(digest_file(path,job.size),job.sha256):
@@ -77,9 +93,11 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
         try: mailbox.store.cleanup_completed_job(job.job_id)
         except Exception: pass
         if video:
-            LOG.info("Video scan submit_ms=%d wait_ms=%d check_ms=%d cleanup_ms=%d polls=%d",
-                     1000*(submitted-start),1000*(received-submitted),
-                     1000*(checked-received),1000*(clock()-checked),polls)
+            # The first API request can precede the worker logging setup.
+            logging.getLogger("uvicorn.error").info(
+                "Video scan submit_ms=%d wait_ms=%d check_ms=%d cleanup_ms=%d polls=%d",
+                1000*(submitted-start),1000*(received-submitted),
+                1000*(checked-received),1000*(clock()-checked),polls)
 
 def require(flow,path):
     """Invoked only within the existing route, before any content parsing."""

@@ -80,7 +80,7 @@ def _store_file_in_redis(redis_conn, job_id: str, raw_path: str) -> str:
     return file_key
 
 
-def _try_store_file_in_r2(job_id: str, raw_path: str, filename: str) -> Optional[str]:
+def _try_store_file_in_r2(job_id: str, raw_path: str, filename: str, *, video_transfer=False) -> Optional[str]:
     """
     Try to store an upload in Cloudflare R2.
     Returns an R2 object key if successful, otherwise None.
@@ -97,7 +97,10 @@ def _try_store_file_in_r2(job_id: str, raw_path: str, filename: str) -> Optional
 
         if not r2_available():
             return None
-        r2_key = upload_video(job_id, raw_path, filename)
+        if video_transfer:
+            r2_key = upload_video(job_id, raw_path, filename, video_transfer=True)
+        else:
+            r2_key = upload_video(job_id, raw_path, filename)
         log.info("Stored file in R2: key=%s", r2_key)
         return r2_key
     except Exception as exc:
@@ -161,7 +164,8 @@ def _enqueue_file_job(
         finally:
             _safe_remove(raw_path)
 
-    r2_key = _try_store_file_in_r2(job_id, raw_path, filename)
+    r2_key = _try_store_file_in_r2(job_id, raw_path, filename,
+                                   video_transfer=getattr(worker_func, "__name__", "") == "process_upload_job")
     if r2_key:
         _safe_remove(raw_path)
         return q.enqueue(

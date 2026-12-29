@@ -287,8 +287,8 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         r2_key = file_key[3:]
         try:
             from storage import download_video, delete_video
-            download_video(r2_key, tmp_path)
-            delete_video(r2_key)
+            download_video(r2_key, tmp_path, video_transfer=True)
+            delete_video(r2_key, video_transfer=True)
             log.info("Retrieved file from R2: job=%s key=%s size=%d bytes", job_id, r2_key, os.path.getsize(tmp_path))
         except Exception as e:
             log.error("R2 download failed: key=%s job=%s error=%s", r2_key, job_id, e)
