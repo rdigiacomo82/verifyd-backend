@@ -57,7 +57,8 @@ def _private_identity(path):
 
 def _cleanup(mailbox, job_id):
     # Best effort, as before. This only deletes the completed job's private
-    # copies in request, payload, result order. Never retry or publish here.
+    # copies. Remove the request first, then the payload and result. Never
+    # retry or publish here. The store waits for both deletes before returning.
     try:
         mailbox.store.cleanup_completed_job(job_id)
     except Exception:

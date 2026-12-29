@@ -44,6 +44,79 @@ class ConfiguredPhoneTracks(unittest.TestCase):
     def read(self):
         return vp.phone_preflight(self.path, "configured", "stream=codec_type,codec_name")
 
+    def timing_case(self):
+        self.data["format"]["start_time"] = self.fresh["format"]["start_time"] = "0.000000"
+        self.fresh["format"]["duration"] = "15.939078"
+        self.stream["avg_frame_rate"] = "43020000/1434517"
+        ticks = [i * 1434518 // 478 for i in range(479)]
+        rows = [dict(pts=a, dts=a, duration=b-a, pos=str(16+i*50), size="50",
+                     flags="K___" if i % 30 == 0 else "____")
+                for i, (a, b) in enumerate(zip(ticks, ticks[1:]))]
+        self.packets = {"configured": rows, "ffprobe": [dict(p, flags=p["flags"][:-1]) for p in rows]}
+        self.packets["ffprobe"][-1]["duration"] -= 1
+
+        def run(args, **kw):
+            if "-read_intervals" not in args:
+                return SimpleNamespace(stderr="", stdout=json.dumps(self.fresh))
+            self.assertEqual(args[args.index("-select_streams")+1], "v:0")
+            self.assertEqual(args[args.index("-read_intervals")+1], "%+#561")
+            self.assertEqual(kw["timeout"], 5)
+            self.assertTrue(kw["check"])
+            return SimpleNamespace(stderr="", stdout=json.dumps({"packets": self.packets[args[0]]}))
+        self.run_probe.side_effect = run
+
+    def test_reconcile_only_matching_samples_and_keep_configured_timestamps(self):
+        self.timing_case()
+        with self.assertLogs(vp.log, level="INFO") as logs:
+            info, packets = self.read()
+        self.assertEqual(info, self.fresh)
+        self.assertEqual(packets, self.packets["configured"])
+        self.assertEqual(self.stream["avg_frame_rate"], "43020000/1434517")
+        self.assertEqual([c.args[0][0] for c in self.run_probe.call_args_list],
+                         ["configured", "ffprobe", "configured"])
+        self.assertIn("fields=avg_frame_rate,duration", logs.output[0])
+        self.assertIn("reconciled packets=478", logs.output[-1])
+        self.assertNotIn(str(self.path), " ".join(logs.output))
+        with patch.dict(self.stream, duration_ts=1434518, avg_frame_rate="21510000/717259"):
+            self.assertIsNotNone(self.read())
+
+    def test_decline_changed_window_unsupported_rate_or_disabled_proof(self):
+        self.timing_case()
+        for change in (patch.dict(self.fresh["format"], duration="15.940"),
+                       patch.dict(self.fresh["format"], start_time="0.001"),
+                       patch.dict(self.stream, avg_frame_rate="30/1"),
+                       patch.dict(self.stream, avg_frame_rate="1/0"),
+                       patch.dict(self.stream, duration_ts=1434515),
+                       patch.dict(self.stream, nb_frames="477"),
+                       patch.dict(os.environ, VERIFYD_VIDEO_CPU_PHONE_TIMELINE="0"),
+                       patch.dict(os.environ, VERIFYD_VIDEO_HEVC_ONE_TICK="0")):
+            self.run_probe.reset_mock()
+            with change:
+                self.assertIsNone(self.read())
+                self.assertEqual(self.run_probe.call_count, 1)
+
+    def test_decline_mismatched_or_incomplete_packet_proofs(self):
+        self.timing_case()
+        for rows in self.packets.values():
+            for change in (dict(pts=1), dict(dts=1), dict(size="49"), dict(pos="17"),
+                           dict(flags="K__"), dict(flags="D_"), dict(flags="_K_"), dict(side_data_list=[{}]),
+                           dict(duration=3000)):
+                with patch.dict(rows[17], change):
+                    self.assertIsNone(self.read())
+            with patch.dict(rows[-1], duration=rows[-1]["duration"]+2):
+                self.assertIsNone(self.read())
+            final = rows.pop()
+            self.assertIsNone(self.read())
+            rows.append(final)
+        run = self.run_probe.side_effect
+
+        def replace_on_last_probe(args, **kw):
+            if "-read_intervals" in args and args[0] == "configured":
+                self.path.write_bytes(b"another")
+            return run(args, **kw)
+        self.run_probe.side_effect = replace_on_last_probe
+        self.assertIsNone(self.read())
+
     def test_both_descriptions_from_configured_binary_packet_probe_still_required(self):
         self.fresh["streams"][1]["language"] = "fixture"
         info, packets = self.read()
