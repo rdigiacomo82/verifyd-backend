@@ -1,10 +1,11 @@
 """Shared, request-only VeriFYD rewards shop. Disabled until reviewed.
 Uses the existing server-awarded achievement ledger without decrementing rank.
-No payments, shipping details, external calls or supplier orders.
+No payments or supplier orders. Optional guarded fulfillment uses encrypted shipping and a durable alert outbox.
 """
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -13,8 +14,8 @@ import uuid
 from datetime import date
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from database import get_db
 
 router = APIRouter(prefix="/shop", tags=["VeriFYD Rewards Shop"])
@@ -28,10 +29,20 @@ K12_FLAG = "VERIFYD_REWARDS_K12_TEST_ENABLED"
 K12_POLICY = "rewards-k12-v1-test"
 K12_IDS = "VERIFYD_REWARDS_K12_TEST_IDS"
 GUARDIAN_IDS = "VERIFYD_REWARDS_K12_TEST_GUARDIAN_IDS"
-CHAMPION_POINTS = 5000
+CHAMPION_POINTS = 10000
+SHIPPING_FLAG = "VERIFYD_REWARDS_SHOP_FULFILLMENT_ENABLED"
+ALERT_FLAG = "VERIFYD_REWARDS_SHOP_ALERTS_ENABLED"
+SHIPPING_KEY = "VERIFYD_REWARDS_SHOP_SHIPPING_KEY"
+ALERT_TO = "support@vfvid.com"
 CHAMPION_WEEKS = 28
 CHAMPION_STRETCH_WEEKS = 12
 WEEKLY_REWARD_POINTS = 160
+ARCADE_GAMES = frozenset(("pattern","logic","word","route","mosaic","math-orbit","eco-explorer","story-sleuth","map-quest","code-runner","budget-boss"))
+MISSION_GAMES = frozenset(("mars-rescue","media-detective","debate-duel","design-lab"))
+GAME_LEVEL_POINTS = {"beginner":10,"explorer":25,"expert":50}
+# Current reviewed homework catalog; future assignments require server review.
+HOMEWORK_IDS = frozenset(("k2-math-add","k2-ela-story","k2-science-plants","k2-social-community","g35-math-fractions","g35-ela-main-idea","g35-science-erosion","g35-social-maps","g68-math-ratios","g68-ela-claims","g68-science-ecosystem","g68-social-sources","g912-math-linear","g912-ela-rhetoric","g912-science-carbon","g912-social-civics"))
+UUID_PATTERN=r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 PREMIUM_SKUS = frozenset(("paddlezlam-pro-set", "spikeball-standard-kit"))
 # Separate review ceiling for the two specifically approved premium SKUs.
 # This is not purchase authority; no purchasing or payments are implemented.
@@ -39,91 +50,91 @@ PREMIUM_LANDED_CAP = 10000
 _READY = False
 _LOCK = threading.Lock()
 CATALOG = {
-    "notebook": dict(name="A5 pocket journal", category="School", grades="Grades 4–12", points=150,
+    "notebook": dict(name="A5 pocket journal", category="School", grades="Grades 4–12", points=300,
         description="Compact A5 journal with a secure elastic closure for notes and ideas.",
         supplier="Sheng Kang Industrial (HK) Limited", cost_range_cents=[70,78], moq=10,
         source="https://www.alibaba.com/product-detail/High-Quality-Custom-LOGO-PU-Notebook_1601713464851.html"),
-    "pencils": dict(name="Mini colored pencils", category="Creative", grades="Grades K–8 (age review required)", points=100,
+    "pencils": dict(name="Mini colored pencils", category="Creative", grades="Grades K–8 (age review required)", points=200,
         description="A small boxed set of colored pencils for drawing and doodling.",
         supplier="Sheng Kang Industrial (HK) Limited", cost_range_cents=[20,53], moq=10,
         source="https://www.alibaba.com/product-detail/6-color-12-color-Mini-Colored_1601743908279.html"),
-    "slide-puzzle": dict(name="Animal sliding puzzle", category="Games", grades="Grades 3–8 (age review required)", points=125,
+    "slide-puzzle": dict(name="Animal sliding puzzle", category="Games", grades="Grades 3–8 (age review required)", points=250,
         description="Slide tiles in a compact tray to rearrange an animal picture.",
         supplier="Yiwu Yuyang Crafts Co., Ltd.", cost_range_cents=[30,38], moq=10,
         source="https://www.alibaba.com/product-detail/Animal-Sliding-Puzzle-Huarongdao-Maze-Educational_1601900143925.html"),
-    "sketchbook": dict(name="Spiral sketchbook", category="Creative", grades="Grades K–12", points=250,
+    "sketchbook": dict(name="Spiral sketchbook", category="Creative", grades="Grades K–12", points=500,
         description="A4 spiral-bound drawing pad with a kraft cover for sketches and activities.",
         supplier="Yiwu Xinyi Culture Products Co., Ltd.", cost_range_cents=[145,210], moq=10,
         source="https://www.alibaba.com/product-detail/A4-60-Pages-160gsm-Sketchpad-Spiral_1600717863761.html"),
-    "art-kit": dict(name="Drawing activity kit", category="Creative", grades="Grades 3–12 (age review required)", points=400,
+    "art-kit": dict(name="Drawing activity kit", category="Creative", grades="Grades 3–12 (age review required)", points=800,
         description="Assorted drawing and coloring materials in a portable art set.",
         supplier="Shenzhen Huiboxin Electronics Co., Ltd.", cost_range_cents=[190,230], moq=10,
         source="https://www.alibaba.com/product-detail/86pcs-Children-Pencil-Drawing-Tools-Painting_1601261465686.html"),
-    "jump-rope": dict(name="Cotton jump rope", category="Sports", grades="Grades K–7 (age review required)", points=200,
+    "jump-rope": dict(name="Cotton jump rope", category="Sports", grades="Grades K–7 (age review required)", points=400,
         description="Wood-handle braided skipping rope for supervised recess and fitness.",
         supplier="Hainan Muwan International Trade Co., Ltd.", cost_range_cents=[79,79], moq=1,
         source="https://www.alibaba.com/product-detail/Cartoon-Wooden-Handle-Cotton-Braided-Skipping_1601590635191.html"),
-    "catch-set": dict(name="Throw-and-catch game", category="Sports", grades="Grades K–6 (age review required)", points=250,
+    "catch-set": dict(name="Throw-and-catch game", category="Sports", grades="Grades K–6 (age review required)", points=500,
         description="Plastic catch-and-throw sports kit for partner play.",
         supplier="Shantou Chenghai Longxiang Toy Industry Co., Ltd.", cost_range_cents=[103,103], moq=1,
         source="https://www.alibaba.com/product-detail/Kids-Outdoor-Games-for-Birthday-Party_1601438023367.html"),
-    "training-cones": dict(name="Agility cones (10)", category="Sports", grades="Grades K–12 (age review required)", points=200,
+    "training-cones": dict(name="Agility cones (10)", category="Sports", grades="Grades K–12 (age review required)", points=400,
         description="Ten flexible disc markers for PE courses and sports drills.",
         supplier="Hunan Huian Sports Co., Ltd.", cost_range_cents=[80,80], moq=1,
         source="https://www.alibaba.com/product-detail/Factory-Wholesale-Custom-Logo-Training-Cones_1601538917211.html"),
-    "badminton": dict(name="Badminton rackets (pair)", category="Sports", grades="Grades 4–12 (age review required)", points=400,
+    "badminton": dict(name="Badminton rackets (pair)", category="Sports", grades="Grades 4–12 (age review required)", points=800,
         description="Two training rackets for partner play; confirm shuttlecock separately.",
         supplier="Hangzhou Super Sports Goods Co., Ltd.", cost_range_cents=[205,205], moq=1,
         source="https://www.alibaba.com/product-detail/Factory-Direct-Badminton-Rackets-with-T_1601437762830.html"),
-    "volleyball": dict(name="Soft training volleyball", category="Sports", grades="Grades 4–12 (age review required)", points=350,
+    "volleyball": dict(name="Soft training volleyball", category="Sports", grades="Grades 4–12 (age review required)", points=700,
         description="Size 5 training volleyball for supervised skills and team play.",
         supplier="Nanjing Allshing Trade Company Limited", cost_range_cents=[160,160], moq=2,
         source="https://www.alibaba.com/product-detail/Wholesale-Soft-Official-Volleyball-for-Indoor_1601383073909.html"),
-    "flying-disc": dict(name="175 g flying disc", category="Sports", grades="Grades 6–12 (age review required)", points=500,
+    "flying-disc": dict(name="175 g flying disc", category="Sports", grades="Grades 6–12 (age review required)", points=1000,
         description="Full-weight throwing disc for supervised outdoor passing games.",
         supplier="Cangnan County Keyin Craft Co., Ltd.", cost_range_cents=[329,329], moq=1,
         source="https://www.alibaba.com/product-detail/Aisenwer-Professional-Plate-175g-Graffiti-Flying_1601523426559.html"),
-    "soccer-ball": dict(name="Size 4 or 5 soccer ball", category="Sports", grades="Grades 3–12 (age review required)", points=700,
+    "soccer-ball": dict(name="Size 4 or 5 soccer ball", category="Sports", grades="Grades 3–12 (age review required)", points=1400,
         description="Training football for dribbling and passing; select the age-appropriate size.",
         supplier="Henan Tuoyu Information Technology Co., Ltd.", cost_range_cents=[470,470], moq=1,
         source="https://www.alibaba.com/product-detail/Factory-Football-Wholesale-Custom-Logo-Official_1601834585679.html"),
-    "beanbag-target": dict(name="Beanbag target toss", category="Sports", grades="Grades K–6 (age review required)", points=550,
+    "beanbag-target": dict(name="Beanbag target toss", category="Sports", grades="Grades K–6 (age review required)", points=1100,
         description="Double-sided baseball-themed target and soft toss bags; confirm contents.",
         supplier="Shenzhen Huanyue Toys Co., Ltd.", cost_range_cents=[344,344], moq=2,
         source="https://www.alibaba.com/product-detail/New-Toss-Game-Kids-Throw-Sandbags_1601981125844.html"),
-    "pickleball": dict(name="Wooden pickleball kit", category="Sports", grades="Grades 5–12 (age review required)", points=850,
+    "pickleball": dict(name="Wooden pickleball kit", category="Sports", grades="Grades 5–12 (age review required)", points=1700,
         description="Two wooden paddles, four balls and a carry bag (confirm exact variant).",
         supplier="Hangzhou Super Sports Goods Co., Ltd.", cost_range_cents=[554,554], moq=1,
         source="https://www.alibaba.com/product-detail/Pickleball-Equipments-Paddle-Set-with-Wooden_1601612539190.html"),
-    "roundnet": dict(name="Roundnet game kit (generic)", category="Sports", grades="Grades 5–12 (age review required)", points=1200,
+    "roundnet": dict(name="Roundnet game kit (generic)", category="Sports", grades="Grades 5–12 (age review required)", points=2400,
         description="Generic round net game kit for team rallies; not branded Spikeball.",
         supplier="Ningbo Lontime Leisure Products Co., Ltd.", cost_range_cents=[800,800], moq=2,
         source="https://www.alibaba.com/product-detail/Outdoor-Beach-Ball-Games-3-Ball_1601157973153.html"),
-    "basketball": dict(name="Basketball (select size)", category="Sports", grades="Grades 3–12 (age review required)", points=1250,
+    "basketball": dict(name="Basketball (select size)", category="Sports", grades="Grades 3–12 (age review required)", points=2500,
         description="Basketball listed in sizes 5, 6 and 7; choose appropriate size.",
         supplier="Henan Gelee Sports Goods Co., Ltd.", cost_range_cents=[850,850], moq=1,
         source="https://www.alibaba.com/product-detail/Hot-Selling-Customize-Your-Own-Basketball_1601017428097.html"),
-    "tic-tac-toe": dict(name="Wooden tic-tac-toe", category="Games", grades="Grades K–5 (age review required)", points=125,
+    "tic-tac-toe": dict(name="Wooden tic-tac-toe", category="Games", grades="Grades K–5 (age review required)", points=250,
         description="Portable X-and-O board for two-player turn-taking.",
         supplier="Hainan Muwan International Trade Co., Ltd.", cost_range_cents=[45,45], moq=10,
         source="https://www.alibaba.com/product-detail/Fun-Family-Wooden-Tic-Tac-Toe_1601611145088.html"),
-    "hex-puzzle": dict(name="Wooden hexagon shape puzzle", category="Games", grades="Grades 3–8 (age review required)", points=350,
+    "hex-puzzle": dict(name="Wooden hexagon shape puzzle", category="Games", grades="Grades 3–8 (age review required)", points=700,
         description="Eleven irregular blocks to arrange in a hexagonal tray.",
         supplier="Hubei Lifang Culture Co., Ltd.", cost_range_cents=[60,225], moq=3,
         source="https://www.alibaba.com/product-detail/Wooden-Hexagonal-Tangram-Puzzle-11-Piece_1601993799893.html"),
-    "four-in-row": dict(name="Wooden four-in-a-row", category="Games", grades="Grades 3–12 (age review required)", points=850,
+    "four-in-row": dict(name="Wooden four-in-a-row", category="Games", grades="Grades 3–12 (age review required)", points=1700,
         description="Two-player wooden strategy game with drop-in playing pieces.",
         supplier="Guizhou Yicheng Xinye Trading Co., Ltd.", cost_range_cents=[339,579], moq=1,
         source="https://www.alibaba.com/product-detail/High-Quality-Wooden-4-Row-Game_1601757282455.html"),
-    "table-tennis": dict(name="Beginner table-tennis racket", category="Sports", grades="Grades 4–12 (age review required)", points=550,
+    "table-tennis": dict(name="Beginner table-tennis racket", category="Sports", grades="Grades 4–12 (age review required)", points=1100,
         description="Lightweight practice racket; ball, net and other equipment not assumed.",
         supplier="HK CX SILICONE PRODUCTS LIMITED", cost_range_cents=[126,370], moq=5,
         source="https://www.alibaba.com/product-detail/Popular-Beginner-Training-Table-Tennis-Rackets_1601709980574.html"),
-    "chess-checkers": dict(name="Folding chess/checkers board", category="Games", grades="Grades 3–12 (age review required)", points=550,
+    "chess-checkers": dict(name="Folding chess/checkers board", category="Games", grades="Grades 3–12 (age review required)", points=1100,
         description="Foldable strategy board game; verify chess/checkers pieces and no loose magnets.",
         supplier="Zhejiang Tongcheng Toys Co., Ltd.", cost_range_cents=[90,350], moq=1,
         source="https://www.alibaba.com/product-detail/Checkers-Folding-International-Chess-Set-Wooden_62116884114.html"),
-    "rookie21": dict(name="PaddleZlam Rookie 21", category="Sports", grades="Grades 3–12 (age review required)", points=1500,
+    "rookie21": dict(name="PaddleZlam Rookie 21", category="Sports", grades="Grades 3–12 (age review required)", points=3000,
         description="One adjustable-string Rookie 21 racket, sold separately; no ball or game set included.",
         supplier="PaddleZlam (your own brand)", cost_range_cents=[999,999], moq=1,
         source="https://paddlezlam.com/shop/ultimate-paddlezlam-racket"),
@@ -156,7 +167,7 @@ def _ids(name):
 
 def _eligible(user):
     return (user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS") and user not in _ids(K12_IDS)
-            and user not in _ids(GUARDIAN_IDS)) or _minor_pilot(user)
+            and user not in _ids(GUARDIAN_IDS) and user not in _ids("VERIFYD_REWARDS_SHOP_ADMIN_IDS")) or _minor_pilot(user)
 
 
 def _minor_pilot(user):
@@ -216,6 +227,7 @@ def schema():
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('verifyd_rewards_shop_v1'))")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_shop_rank_evidence ON verifyd_circle_rank_awards(evidence_ref) WHERE kind='game'")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_inventory(
                 sku TEXT PRIMARY KEY, stock INTEGER NOT NULL DEFAULT 0 CHECK(stock >= 0),
                 enabled BOOLEAN NOT NULL DEFAULT FALSE, landed_cents INTEGER,
@@ -271,6 +283,14 @@ def schema():
                 CHECK(guardian_id IS NULL OR guardian_id <> identity_id))""")
             cur.execute("""ALTER TABLE verifyd_shop_requests ADD COLUMN IF NOT EXISTS k12_guardian_required BOOLEAN NOT NULL DEFAULT FALSE,
                 ADD COLUMN IF NOT EXISTS guardian_approved_at TIMESTAMPTZ""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_shipping(
+                request_id TEXT PRIMARY KEY REFERENCES verifyd_shop_requests(request_id) ON DELETE CASCADE,
+                sealed TEXT NOT NULL, submitted_by TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_shop_alerts(
+                request_id TEXT PRIMARY KEY REFERENCES verifyd_shop_requests(request_id) ON DELETE CASCADE,
+                state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','sending','sent','uncertain','cancelled')),
+                provider_message_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
             # Account deletion must not be blocked or strand reserved inventory.
             cur.execute("""CREATE OR REPLACE FUNCTION verifyd_shop_release_on_delete()
                 RETURNS trigger LANGUAGE plpgsql AS $$
@@ -334,69 +354,99 @@ def therapy_champion_pilot_eligible(user):
             and user in _ids("VERIFYD_REWARDS_SHOP_PILOT_IDS") and user not in _ids(K12_IDS))
 
 
-def sync_champion(cur,user):
-    """Credit only finished New York weeks of actual server-issued awards.
-    Existing rank awards are unique per challenge and identity. No clinical
-    outcomes, grades, client claims, logins, or time-on-device qualify.
-    The primary key makes parallel refreshes/replays credit each week once.
-    """
-    start=champion_start(cur)
-    if start is None:
-        return False
-    enrollment=_enrollment(cur,user)
-    # Do not qualify weeks before affirmative consent. Start at the next full local week.
+# Select once per stable server challenge AND once per completion receipt.
+# Require an identity-bound review receipt for assignments; restrict physical
+# rewards to reviewed practice and verified educational/game producers.
+# This does not rewrite existing lifelong rank. Self-reported Studio actions
+# are deliberately excluded from cash-equivalent physical reward eligibility.
+def verified_awards(cur,user,enrollment):
     earliest=enrollment["consented_at"] if enrollment else None
-    cur.execute("""SELECT date_trunc('week',created_at AT TIME ZONE 'America/New_York')::date AS week_start,
-        COUNT(*) FILTER(WHERE kind='challenge' AND
-            ((challenge_id LIKE 'classroom:%%' AND evidence_ref LIKE 'classroom-review:%%')
-              OR (challenge_id LIKE 'homework:%%' AND evidence_ref LIKE 'verified-homework:%%')
-              OR (%s AND points BETWEEN 1 AND 5
-                  AND challenge_id ~ '^therapy:practice:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-                  AND evidence_ref = 'practice-review:' || split_part(challenge_id,':',3) || ':' || identity_id))) AS assignments,
-        COUNT(*) FILTER(WHERE kind='game' AND
-            ((challenge_id LIKE 'arcade-%%' AND evidence_ref LIKE 'arcade-session:%%')
-              OR (challenge_id LIKE 'mission:%%' AND evidence_ref LIKE 'ranked-mission-session:%%'))) AS games,
-        COUNT(*) FILTER(WHERE kind='game' AND
-            ((challenge_id LIKE 'arcade-%%' AND evidence_ref LIKE 'arcade-session:%%'
-              AND (challenge_id LIKE '%%-explorer' OR challenge_id LIKE '%%-expert'))
-             OR (challenge_id LIKE 'mission:%%' AND evidence_ref LIKE 'ranked-mission-session:%%'
-              AND (challenge_id LIKE '%%:explorer' OR challenge_id LIKE '%%:expert')))) AS advanced_games
-        FROM verifyd_circle_rank_awards
-        WHERE identity_id=%s AND created_at >= (%s::date::timestamp AT TIME ZONE 'America/New_York')
-          AND (%s::timestamptz IS NULL OR created_at >= ((date_trunc('week',%s::timestamptz AT TIME ZONE 'America/New_York') + interval '1 week') AT TIME ZONE 'America/New_York'))
-          AND created_at < (date_trunc('week',NOW() AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York')
-        GROUP BY 1 ORDER BY 1""", (therapy_champion_pilot_eligible(user),user,start,earliest,earliest))
-    for row in cur.fetchall():
-        qualified,stretch=week_qualification(row["assignments"],row["games"],row["advanced_games"])
+    cur.execute("""SELECT a.challenge_id,a.kind,a.points,a.evidence_ref,a.created_at,
+        date_trunc('week',created_at AT TIME ZONE 'America/New_York')::date AS week_start,
+        (created_at < (date_trunc('week',NOW() AT TIME ZONE 'America/New_York') AT TIME ZONE 'America/New_York')) AS finished_week
+        FROM verifyd_circle_rank_awards a
+        WHERE a.identity_id=%s AND a.points BETWEEN 1 AND 1000
+          AND a.challenge_id IS NOT NULL AND a.evidence_ref IS NOT NULL
+          AND (a.kind<>'game' OR NOT EXISTS(
+            SELECT 1 FROM verifyd_circle_rank_awards b WHERE b.kind='game'
+            AND b.evidence_ref=a.evidence_ref AND b.identity_id<>a.identity_id
+            AND (b.created_at,b.identity_id,b.challenge_id)<(a.created_at,a.identity_id,a.challenge_id)))
+          AND (%s::timestamptz IS NULL OR created_at >= %s::timestamptz)
+        ORDER BY created_at,challenge_id,evidence_ref,points""",(user,earliest,earliest))
+    seen_challenges=set();seen_evidence=set();eligible=[]
+    for r in cur.fetchall():
+        challenge,evidence,kind,points=r["challenge_id"],r["evidence_ref"],r["kind"],r["points"]
+        approved=False
+        if kind=="challenge":
+            if challenge.startswith("classroom:"):
+                approved=1<=points<=5 and evidence=="classroom-review:"+challenge.removeprefix("classroom:")+":"+user
+            elif challenge.startswith("homework:"):
+                approved=points==60 and challenge.removeprefix("homework:") in HOMEWORK_IDS and evidence=="verified-homework:"+user+":"+challenge.removeprefix("homework:")
+            elif not enrollment and challenge.startswith("therapy:practice:") and 1<=points<=5:
+                task=challenge.removeprefix("therapy:practice:")
+                approved=bool(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",task)
+                             and evidence=="practice-review:"+task+":"+user)
+        elif kind=="game":
+            if challenge.startswith("arcade-"):
+                game,_,level=challenge.removeprefix("arcade-").rpartition("-")
+                approved=bool(game in ARCADE_GAMES and GAME_LEVEL_POINTS.get(level)==points
+                             and re.fullmatch("arcade-session:"+UUID_PATTERN,evidence))
+            elif challenge.startswith("mission:"):
+                game,_,level=challenge.removeprefix("mission:").rpartition(":")
+                approved=bool(game in MISSION_GAMES and GAME_LEVEL_POINTS.get(level)==points
+                             and re.fullmatch("ranked-mission-session:"+UUID_PATTERN,evidence))
+                # Actual producer uses canonical level names; malformed or
+                # unreviewed source/difficulty entries do not earn shop points.
+        if not approved or challenge in seen_challenges or evidence in seen_evidence:continue
+        seen_challenges.add(challenge);seen_evidence.add(evidence)
+        eligible.append(r)
+    return eligible
+
+
+def sync_champion(cur,user,awards=None):
+    """Single shared completion per identity and finished New York week."""
+    start=champion_start(cur)
+    if start is None:return False
+    enrollment=_enrollment(cur,user)
+    earliest=enrollment["consented_at"] if enrollment else None
+    if earliest:
+        from datetime import timedelta
+        from zoneinfo import ZoneInfo
+        day=earliest.astimezone(ZoneInfo("America/New_York")).date()
+        start=max(start,day+timedelta(days=7-day.weekday()))
+    weeks={}
+    for r in awards if awards is not None else verified_awards(cur,user,enrollment):
+        if not r["finished_week"] or r["week_start"]<start:continue
+        c=r["challenge_id"]
+        if c.startswith("therapy:practice:") and not therapy_champion_pilot_eligible(user):continue
+        counts=weeks.setdefault(r["week_start"],[0,0,0])
+        if r["kind"]=="challenge":counts[0]+=1
+        else:
+            counts[1]+=1
+            if c.endswith(("-explorer","-expert",":explorer",":expert")):counts[2]+=1
+    for week,(assignments,games,advanced) in sorted(weeks.items()):
+        qualified,stretch=week_qualification(assignments,games,advanced)
         if qualified:
             cur.execute("""INSERT INTO verifyd_shop_champion_weeks(identity_id,week_start,stretch,points)
                 VALUES(%s,%s,%s,%s) ON CONFLICT(identity_id,week_start) DO NOTHING""",
-                (user,row["week_start"],stretch,WEEKLY_REWARD_POINTS))
+                (user,week,stretch,WEEKLY_REWARD_POINTS))
     return True
 
 
-def balance(cur, user):
-    # Lock in the same order for reads that reconcile earned credits and writes
-    # that reserve or return points. This avoids cross-request lock inversion.
+def balance(cur,user):
     _lock_user(cur,user)
     enrollment=_access(cur,user)
-    sync_champion(cur,user)
-    # Bonus points are redeemable shop credits, never public rank or Nova points.
-    # Keep credits earned even if the premium program is subsequently paused.
+    awards=verified_awards(cur,user,enrollment)
+    sync_champion(cur,user,awards)
     cur.execute("""SELECT
-        (SELECT COALESCE(SUM(points),0) FROM verifyd_circle_rank_awards WHERE identity_id=%s
-          AND (%s::timestamptz IS NULL OR (created_at >= %s::timestamptz AND (
-            (kind='challenge' AND ((challenge_id LIKE 'classroom:%%' AND evidence_ref LIKE 'classroom-review:%%')
-              OR (challenge_id LIKE 'homework:%%' AND evidence_ref LIKE 'verified-homework:%%')))
-            OR (kind='game' AND ((challenge_id LIKE 'arcade-%%' AND evidence_ref LIKE 'arcade-session:%%')
-              OR (challenge_id LIKE 'mission:%%' AND evidence_ref LIKE 'ranked-mission-session:%%'))))))) AS rank_points,
         (SELECT COALESCE(SUM(points),0) FROM verifyd_shop_champion_weeks WHERE identity_id=%s) AS shop_bonus_points,
         COALESCE(SUM(points) FILTER (WHERE status IN ('requested','approved')),0) AS points_reserved,
         COALESCE(SUM(points) FILTER (WHERE status='fulfilled'),0) AS points_spent
-        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,enrollment["consented_at"] if enrollment else None,enrollment["consented_at"] if enrollment else None,user,user))
-    data = {k:int(v) for k,v in cur.fetchone().items()}
-    return {**summarize(data["rank_points"]+data["shop_bonus_points"], data["points_reserved"], data["points_spent"]),
-            "rank_points":data["rank_points"],"shop_bonus_points":data["shop_bonus_points"]}
+        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,user))
+    data={k:int(v) for k,v in cur.fetchone().items()}
+    rank_points=sum(int(r["points"]) for r in awards)
+    return {**summarize(rank_points+data["shop_bonus_points"],data["points_reserved"],data["points_spent"]),
+            "rank_points":rank_points,"shop_bonus_points":data["shop_bonus_points"]}
 
 
 def summarize(points_earned, points_reserved, points_spent):
@@ -488,9 +538,100 @@ class Line(Strict):
     quantity: int = Field(ge=1,le=3,strict=True)
 
 
+class Shipping(Strict):
+    recipient: str = Field(min_length=2,max_length=100)
+    address1: str = Field(min_length=3,max_length=120)
+    address2: str = Field(default="",max_length=120)
+    city: str = Field(min_length=2,max_length=80)
+    state: str = Field(pattern=r"^[A-Z]{2}$")
+    postal_code: str = Field(pattern=r"^[0-9]{5}(-[0-9]{4})?$")
+    country: Literal["US"] = "US"
+    @field_validator("recipient","address1","address2","city","state","postal_code",mode="before")
+    @classmethod
+    def clean(cls,v):
+        if not isinstance(v,str) or any(ord(c)<32 or ord(c)==127 for c in v):
+            raise ValueError("invalid shipping field")
+        return v.strip()
+    @field_validator("state")
+    @classmethod
+    def valid_state(cls,v):
+        if v not in "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY".split():
+            raise ValueError("unsupported state")
+        return v
+
+
 class Cart(Strict):
     request_key: uuid.UUID
     items: list[Line] = Field(min_length=1,max_length=CART_MAX)
+    shipping: Shipping | None = None
+
+
+class GuardianShipping(Strict):
+    shipping: Shipping
+
+
+def shipping_cipher():
+    if not _flag(SHIPPING_FLAG):return None
+    try:
+        from cryptography.fernet import Fernet
+        return Fernet(os.environ[SHIPPING_KEY].encode())
+    except (KeyError,ValueError,ImportError):
+        return None
+
+
+def require_fulfillment():
+    box=shipping_cipher()
+    if box is None:fail(503,"shipping_unavailable")
+    return box
+
+
+def shipping_bytes(shipping):
+    return json.dumps(shipping.model_dump(),sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+
+
+def save_shipping(cur,rid,actor,shipping,box):
+    cur.execute("""INSERT INTO verifyd_shop_shipping(request_id,sealed,submitted_by)
+         VALUES(%s,%s,%s)""",(rid,box.encrypt(shipping_bytes(shipping)).decode(),actor))
+
+
+def queue_alert(cur,rid):
+    cur.execute("INSERT INTO verifyd_shop_alerts(request_id) VALUES(%s) ON CONFLICT DO NOTHING",(rid,))
+
+
+def alert_message(rid,items):
+    # Never include recipient identity, the delivery address, or any learner,
+    # school, clinical, or private record in a mailbox.
+    lines="\n".join(f'{i["quantity"]} x {i["name"]}' for i in items)
+    return {"from":"VeriFYD <noreply@vfvid.com>","to":[ALERT_TO],
+            "subject":"VeriFYD Shop: request ready for review",
+            "text":f"Order reference: {rid}\n{lines}\nReview and view the protected shipping destination at https://vfvid.com/admin (VeriFYD Shop). Do not ship before approving the request."}
+
+
+def deliver_alert(rid):
+    # Run AFTER the order transaction is committed. Claim once; a crash or
+    # uncertain provider result requires operator reconciliation, never auto-retry.
+    if not enabled() or not _flag(ALERT_FLAG) or not shipping_cipher():return
+    if not os.getenv("RESEND_API_KEY"):return
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""UPDATE verifyd_shop_alerts a SET state='sending',updated_at=NOW()
+            FROM verifyd_shop_requests r WHERE a.request_id=%s AND a.request_id=r.request_id
+            AND a.state='pending' AND r.status IN ('requested','approved')
+            AND (NOT r.k12_guardian_required OR r.guardian_approved_at IS NOT NULL)
+            AND EXISTS(SELECT 1 FROM verifyd_shop_shipping s WHERE s.request_id=r.request_id)
+            RETURNING r.items""",(rid,))
+        row=cur.fetchone()
+    if not row:return
+    try:
+        from emailer import _send_with_status
+        result=_send_with_status(alert_message(rid,row["items"]))
+        provider_id=result.get("provider_message_id") if result.get("accepted") else None
+    except Exception:
+        provider_id=None
+    with get_db() as conn:
+        conn.cursor().execute("""UPDATE verifyd_shop_alerts SET state=%s,provider_message_id=%s,updated_at=NOW()
+            WHERE request_id=%s AND state='sending'""",("sent" if provider_id else "uncertain",provider_id,rid))
+
 
 
 def normalize(items):
@@ -508,8 +649,12 @@ def normalize(items):
     return dict(sorted(lines.items()))
 
 
-def fingerprint(lines):
-    return hashlib.sha256(json.dumps(lines,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+def fingerprint(lines,shipping=None):
+    raw=json.dumps(lines,sort_keys=True,separators=(",",":")).encode()
+    if shipping is None:return hashlib.sha256(raw).hexdigest()
+    # Keyed digest, not a plaintext/guessable hash of a delivery address.
+    key=hmac.digest(os.environ[SHIPPING_KEY].encode(),b"verifyd-shop-fingerprint-v1","sha256")
+    return hmac.new(key,raw+b"\0"+shipping_bytes(shipping),"sha256").hexdigest()
 
 
 def _event(cur, rid, actor, state):
@@ -555,7 +700,8 @@ def catalog(response: Response, authorization: str | None = Header(None)):
                                            img and row.get("landed_cents") and
                                            (sku not in PREMIUM_SKUS or champion["ready"]))))
         return dict(products=products, balance=wallet, champion=champion, cart_max=CART_MAX,
-                    request_only=True, fulfillment="manual_review", guardian_review_required=bool(enrollment))
+                    request_only=True, fulfillment="manual_review", guardian_review_required=bool(enrollment),
+                    shipping_available=shipping_cipher() is not None, shipping_country="US")
 
 
 @router.get("/me")
@@ -574,17 +720,21 @@ def me(response: Response, authorization: str | None = Header(None),
 
 
 @router.post("/requests",status_code=202)
-def submit(payload: Cart, response: Response, authorization: str | None = Header(None)):
+def submit(payload: Cart, response: Response, background_tasks: BackgroundTasks, authorization: str | None = Header(None)):
     user = _owner(authorization)
     response.headers["Cache-Control"] = "no-store"
     lines = normalize(payload.items)
-    key, fp = str(payload.request_key), fingerprint(lines)
+    box=require_fulfillment()
+    key=str(payload.request_key)
     with get_db() as conn:
         cur = conn.cursor()
         # Serialize every movement of this user's points; concurrent earn operations
         # only increase them. Sorted inventory locks avoid multi-SKU deadlocks.
         _lock_user(cur,user)
         enrollment=_access(cur,user)
+        if enrollment and payload.shipping is not None:fail(422,"guardian_shipping_only")
+        if not enrollment and payload.shipping is None:fail(422,"shipping_required")
+        fp=fingerprint(lines,payload.shipping)
         if any(not _grade_ok(sku,enrollment) for sku in lines):fail(403,"grade_unavailable")
         cur.execute("SELECT * FROM verifyd_shop_requests WHERE identity_id=%s AND idempotency_key=%s",(user,key))
         existing = cur.fetchone()
@@ -599,6 +749,12 @@ def submit(payload: Cart, response: Response, authorization: str | None = Header
                 fail(409,"champion_milestone_locked")
         if total > wallet["points_available"]:
             fail(409,"insufficient_points")
+        # Rate-limit even cancelled requests; otherwise a learner could repeatedly
+        # reserve/cancel, hoard inventory and generate support mail. Safe replay
+        # returned above, so it does not consume a new allowance.
+        cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests
+            WHERE identity_id=%s AND created_at >= NOW()-INTERVAL '24 hours'""",(user,))
+        if cur.fetchone()["n"]>=3:fail(409,"daily_request_limit")
         # Limit outstanding requests, including approved, to avoid hoarding stock.
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests WHERE identity_id=%s
                        AND status IN ('requested','approved')""",(user,))
@@ -619,6 +775,10 @@ def submit(payload: Cart, response: Response, authorization: str | None = Header
                     (rid,user,key,fp,json.dumps(snapshots),total,bool(enrollment)))
         rec=cur.fetchone()
         _event(cur,rid,user,"requested")
+        if not enrollment:
+            save_shipping(cur,rid,user,payload.shipping,box)
+            queue_alert(cur,rid)
+            background_tasks.add_task(deliver_alert,rid)
         return dict(request=_receipt(rec),balance=balance(cur,user),replayed=False)
 
 
@@ -643,6 +803,12 @@ def transition(cur, rid, actor, target, owner_only):
         _access(cur,user)
         if row["k12_guardian_required"] and not row["guardian_approved_at"]:
             fail(409,"guardian_request_approval_required")
+        # Identical fulfilled replay returns its receipt even though the address
+        # has been purged; no new shipment or state transition.
+        if row["status"] != target:
+            require_fulfillment()
+            cur.execute("SELECT 1 FROM verifyd_shop_shipping WHERE request_id=%s",(rid,))
+            if not cur.fetchone():fail(409,"shipping_required")
     if row["status"] == target:
         return row
     allowed={"requested":{"cancelled"} if owner_only else {"approved","declined"},
@@ -656,6 +822,9 @@ def transition(cur, rid, actor, target, owner_only):
     cur.execute("UPDATE verifyd_shop_requests SET status=%s,updated_at=NOW() WHERE request_id=%s RETURNING *",(target,rid))
     row=cur.fetchone()
     _event(cur,rid,actor,target)
+    if target in {"cancelled","declined","fulfilled"}:
+        cur.execute("DELETE FROM verifyd_shop_shipping WHERE request_id=%s",(rid,))
+        cur.execute("UPDATE verifyd_shop_alerts SET state='cancelled',updated_at=NOW() WHERE request_id=%s AND state='pending'",(rid,))
     return row
 
 
@@ -673,6 +842,13 @@ class Review(Strict):
     status: Literal["approved","fulfilled","declined"]
 
 
+@router.get("/operator/access")
+def operator_access(response: Response,authorization: str | None = Header(None)):
+    actor=_owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    return {"identity_id":actor,"role":"operator"}
+
+
 @router.get("/operator/requests")
 def operator_requests(response: Response, authorization: str | None = Header(None),
                       status: Literal["requested","approved","fulfilled","declined","cancelled"]="requested",
@@ -681,8 +857,16 @@ def operator_requests(response: Response, authorization: str | None = Header(Non
     response.headers["Cache-Control"]="no-store"
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT request_id,identity_id,items,points,status,created_at,updated_at
-                    FROM verifyd_shop_requests WHERE status=%s ORDER BY created_at,request_id LIMIT %s OFFSET %s""",
+        cur.execute("""SELECT r.request_id,r.items,r.points,r.status,r.created_at,r.updated_at,
+                    (NOT r.k12_guardian_required OR r.guardian_approved_at IS NOT NULL) AS guardian_approved,
+                    EXISTS(SELECT 1 FROM verifyd_shop_shipping s WHERE s.request_id=r.request_id) AS shipping_ready,
+                    COALESCE(a.state,'not_ready') AS alert_state,
+                    (SELECT COUNT(*) FROM verifyd_circle_rank_awards v WHERE v.identity_id=r.identity_id
+                        AND v.created_at>=r.created_at-INTERVAL '24 hours' AND v.created_at<=r.created_at) AS recent_awards,
+                    (SELECT COUNT(*) FROM verifyd_shop_requests q WHERE q.identity_id=r.identity_id
+                        AND q.created_at>=r.created_at-INTERVAL '24 hours' AND q.created_at<=r.created_at) AS recent_requests
+                    FROM verifyd_shop_requests r LEFT JOIN verifyd_shop_alerts a ON a.request_id=r.request_id
+                    WHERE r.status=%s ORDER BY r.created_at,r.request_id LIMIT %s OFFSET %s""",
                     (status,limit,offset))
         return {"requests":[dict(r) for r in cur.fetchall()]}
 
@@ -693,6 +877,44 @@ def review(rid: uuid.UUID,payload: Review,response: Response,authorization: str 
     response.headers["Cache-Control"]="no-store"
     with get_db() as conn:
         return {"request":_receipt(transition(conn.cursor(),str(rid),actor,payload.status,False))}
+
+
+@router.get("/operator/requests/{rid}/shipping")
+def operator_shipping(rid: uuid.UUID,response: Response,authorization: str | None = Header(None)):
+    actor=_owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    box=require_fulfillment()
+    with get_db() as conn:
+        cur=conn.cursor()
+        # Owner lock first, then read the address in the same transaction. A
+        # concurrent cancellation cannot leave an already-purged address visible.
+        cur.execute("SELECT identity_id FROM verifyd_shop_requests WHERE request_id=%s",(str(rid),))
+        info=cur.fetchone()
+        if not info:fail(404,"shipping_not_available")
+        _lock_user(cur,info["identity_id"]);_access(cur,info["identity_id"])
+        cur.execute("""SELECT s.sealed,r.identity_id FROM verifyd_shop_shipping s JOIN verifyd_shop_requests r USING(request_id)
+            WHERE r.request_id=%s AND r.status IN ('requested','approved')
+            AND (NOT r.k12_guardian_required OR r.guardian_approved_at IS NOT NULL)""",(str(rid),))
+        row=cur.fetchone()
+        if not row:fail(404,"shipping_not_available")
+        try: shipping=Shipping.model_validate_json(box.decrypt(row["sealed"].encode()))
+        except Exception:fail(503,"shipping_unavailable")
+        _event(cur,str(rid),actor,"shipping_viewed")
+        return {"shipping":shipping.model_dump()}
+
+
+@router.post("/operator/requests/{rid}/alert")
+def operator_alert(rid: uuid.UUID,response: Response,background_tasks: BackgroundTasks,authorization: str | None = Header(None)):
+    _owner(authorization,admin=True)
+    response.headers["Cache-Control"]="no-store"
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SELECT state FROM verifyd_shop_alerts WHERE request_id=%s",(str(rid),))
+        row=cur.fetchone()
+        if not row:fail(404,"alert_not_ready")
+        if row["state"]!="pending":fail(409,"alert_not_pending")
+    background_tasks.add_task(deliver_alert,str(rid))
+    return {"state":"pending"}
 
 
 class Enrollment(Strict):
@@ -769,9 +991,10 @@ def guardian_requests(learner: str,response: Response,authorization: str | None 
 
 
 @router.post("/guardian/{learner}/requests/{rid}/approve")
-def guardian_approve(learner: str,rid: uuid.UUID,response: Response,authorization: str | None = Header(None)):
+def guardian_approve(learner: str,rid: uuid.UUID,payload: GuardianShipping,response: Response,background_tasks: BackgroundTasks,authorization: str | None = Header(None)):
     guardian=_owner(authorization,guardian=True)
     response.headers["Cache-Control"]="no-store"
+    box=require_fulfillment()
     with get_db() as conn:
         cur=conn.cursor();_guardian_enrollment(cur,learner,guardian);_access(cur,learner)
         cur.execute("SELECT * FROM verifyd_shop_requests WHERE identity_id=%s AND request_id=%s AND k12_guardian_required FOR UPDATE",(learner,str(rid)))
@@ -781,6 +1004,17 @@ def guardian_approve(learner: str,rid: uuid.UUID,response: Response,authorizatio
         if not row["guardian_approved_at"]:
             cur.execute("UPDATE verifyd_shop_requests SET guardian_approved_at=NOW(),updated_at=NOW() WHERE request_id=%s RETURNING *",(str(rid),))
             row=cur.fetchone();_event(cur,str(rid),guardian,"guardian_approved")
+            save_shipping(cur,str(rid),guardian,payload.shipping,box)
+            queue_alert(cur,str(rid))
+            background_tasks.add_task(deliver_alert,str(rid))
+        else:
+            # An identical retry is safe; do not silently replace delivery data.
+            cur.execute("SELECT sealed FROM verifyd_shop_shipping WHERE request_id=%s",(str(rid),))
+            saved=cur.fetchone()
+            try: matches=bool(saved and hmac.compare_digest(box.decrypt(saved["sealed"].encode()),shipping_bytes(payload.shipping)))
+            except Exception:fail(503,"shipping_unavailable")
+            if not matches:
+                fail(409,"shipping_already_submitted")
         return {"request":_receipt(row)}
 
 
