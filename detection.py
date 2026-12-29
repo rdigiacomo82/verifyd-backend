@@ -1323,11 +1323,18 @@ def run_detection_multiclip(video_path: str, *, overlap_review=False, review=Non
     # Join both before blending. Never retry a submitted audio request.
     review_options = {"review": review} if review is not None else {}
 
+    audio_options = {}
+    if overlap_review and optimize_visual and review is not None:
+        from video_probe import audio_hint
+        hint = audio_hint(video_path)
+        if hint is not None:
+            audio_options["source_hint"] = hint
+
     def _read_audio_once(on_review=None):
         analyze, contribution = _get_audio_analyzer()
         if analyze and contribution:
             if on_review:
-                data = analyze(video_path, on_review=on_review, **review_options)
+                data = analyze(video_path, on_review=on_review, **review_options, **audio_options)
             else:
                 data = analyze(video_path, **review_options)
             return data, contribution

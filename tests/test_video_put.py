@@ -14,6 +14,7 @@ HOST = "https://" + ACCOUNT + ".r2.cloudflarestorage.com"
 BUCKET = "verifyd-videos"
 SCAN = "verifyd-upload-quarantine-production"
 PAYLOAD = "mailbox-v1/payload/" + "b"*32
+REQUEST = PAYLOAD.replace("/payload/", "/request/")
 JOB = "f3cd8eb8-6989-42a3-ab0e-1e25dd011f1e"
 
 
@@ -23,10 +24,10 @@ class ImmediateTransfer(unittest.TestCase):
                                      VERIFYD_VIDEO_TRANSFER_FAST="1"))
 
     def apply(self, key=PAYLOAD, bucket=SCAN, method="PUT", host=HOST,
-              size="29256398", condition="*", quarantine=True):
+              size="29256398", condition="*", quarantine=True, manifest=False):
         client = Mock()
         client.meta.endpoint_url = HOST
-        configure_video_put(client, ACCOUNT, bucket, quarantine=quarantine)
+        configure_video_put(client, ACCOUNT, bucket, quarantine=quarantine, request_manifest=manifest)
         headers = {"Content-Length": size, "Expect":"100-continue", "If-None-Match":condition}
         if client.meta.events.register.called:
             callback = client.meta.events.register.call_args.args[1]
@@ -48,6 +49,17 @@ class ImmediateTransfer(unittest.TestCase):
             self.assertFalse(self.apply(**bad))
         with patch.dict(os.environ,VERIFYD_VIDEO_DIRECT_PUT="0"):
             self.assertFalse(self.apply())
+
+    def test_small_manifest_scope(self):
+        options = dict(key=REQUEST, size="4096", manifest=True)
+        self.assertTrue(self.apply(**options))
+        for bad in (dict(size="4097"),dict(condition=""),dict(method="GET"),
+                    dict(key=REQUEST.replace("/request/", "/result/")),
+                    dict(key=REQUEST+"/other"),dict(bucket="other"),dict(manifest=False)):
+            self.assertFalse(self.apply(**{**options, **bad}))
+        with patch.dict(os.environ,VERIFYD_VIDEO_MANIFEST_PUT="0"):
+            self.assertFalse(self.apply(**options))
+            self.assertTrue(self.apply())
 
     def test_signed_requests_only_expect_changes_and_final_error_propagates(self):
         try:

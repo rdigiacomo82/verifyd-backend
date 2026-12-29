@@ -30,6 +30,10 @@ VIDEO_LATER_READ_TIMES=(3.3,4.7,5.35,6.0)
 # Larger videos can finish just after the 5.35s read. Shift that existing
 # read slightly later without adding polls or reducing the 0.5s minimum gap.
 VIDEO_UPPER_READ_TIMES=(3.3,4.7,5.5,6.0)
+# Full scans in the 24–32 MiB band have taken at least 5.454s to report.
+# Remove two speculative GETs and place the first one just after that
+# observed completion. The minimum post-response gap and backoff still apply.
+VIDEO_UPPER_QUIET_TIMES=(5.46,6.0)
 # Reuse the first three reads for small media. An immediate request
 # normally precedes pickup. Preserve the 4s and subsequent retry schedule.
 VIDEO_SMALL_READ_TIMES=(1.55,2.65,4.0)
@@ -80,6 +84,8 @@ def inspect(path, *, mailbox_factory=None, clock=time.monotonic, sleep=time.slee
         times=VIDEO_LATER_READ_TIMES if later else VIDEO_READ_TIMES
         if later and job.size >= 24*MIB and os.getenv("VERIFYD_VIDEO_UPPER_POLL","1")=="1":
             times=VIDEO_UPPER_READ_TIMES
+            if os.getenv("VERIFYD_VIDEO_SCAN_QUIET_START","1")=="1":
+                times=VIDEO_UPPER_QUIET_TIMES
         slots=tuple(submitted+t for t in times)
         sleep(max(0,slots[0]-clock()))
     elif (fast and 64*1024 <= job.size <= 2*MIB
