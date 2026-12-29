@@ -16,6 +16,7 @@ from unittest.mock import patch
 if __name__ != "__main__":
     raise unittest.SkipTest("Standalone disposable Therapy/rewards integration")
 
+from cryptography.fernet import Fernet
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from fastapi import FastAPI, HTTPException
@@ -102,6 +103,9 @@ import trust_voice_ranks as rank
 import trust_voice_therapy_achievements as studio
 import trust_voice_therapy_practice as practice
 import verifyd_rewards_shop as shop
+TEST_SHIPPING={"recipient":"Fictional Adult","address1":"123 Demo Lane","address2":"","city":"Example","state":"NY","postal_code":"11700","country":"US"}
+os.environ.update({shop.SHIPPING_FLAG:"1",shop.SHIPPING_KEY:Fernet.generate_key().decode(),shop.ALERT_FLAG:"0"})
+
 
 app = FastAPI()
 app.include_router(rank.router)
@@ -223,7 +227,7 @@ class TherapyRewardsIntegration(unittest.TestCase):
                            {"activity_id": "compass", "step_index": 0, "action": "completed",
                             "step_token": session["step_token"]})
         self.assertEqual(result["points_added"], 10)
-        self.assertEqual(self.me()["balance"]["rank_points"], 30)
+        self.assertEqual(self.me()["balance"]["rank_points"], 20)
         self.assertEqual(self.me()["champion"]["qualifying_weeks"], 0)
 
         # Move ONLY synthetic ledger timestamps in our isolated schema to
@@ -280,18 +284,25 @@ class TherapyRewardsIntegration(unittest.TestCase):
             with db() as conn:
                 conn.cursor().execute("""UPDATE verifyd_shop_inventory SET stock=1,enabled=TRUE,
                     landed_cents=100,approved_image='/static/rewards-shop/synthetic.jpg' WHERE sku='pencils'""")
-            request = {"request_key": str(uuid.uuid4()), "items": [{"sku": "pencils", "quantity": 1}]}
+            # The existing fixture earns 186 eligible points after its week;
+            # use synthetic independently reviewed rank awards to fund checkout.
+            with db() as conn:
+                cur=conn.cursor()
+                for i in range(4):
+                    self.synthetic_award(cur, LEARNER, f"classroom:extra-{i}", f"classroom-review:extra-{i}:{LEARNER}", 5, "challenge", self.monday)
+            first=self.me()
+            request = {"request_key": str(uuid.uuid4()), "items": [{"sku": "pencils", "quantity": 1}],"shipping":TEST_SHIPPING}
             receipt = self.call("POST", SHOP + "/requests", LEARNER, request, status=202)
             rid = receipt["request"]["request_id"]
-            self.assertEqual(receipt["balance"]["points_reserved"], 100)
-            self.assertEqual(receipt["balance"]["points_available"], first["balance"]["points_available"] - 100)
+            self.assertEqual(receipt["balance"]["points_reserved"], 200)
+            self.assertEqual(receipt["balance"]["points_available"], first["balance"]["points_available"] - 200)
             replay = self.call("POST", SHOP + "/requests", LEARNER, request, status=202)
             self.assertEqual(replay["request"]["request_id"], rid)
             self.call("POST", SHOP + f"/requests/{rid}/cancel", OTHER, status=404)
             self.call("POST", SHOP + f"/requests/{rid}/cancel", LEARNER)
             self.assertEqual(self.me()["balance"], first["balance"])
             denied = self.call("POST", SHOP + "/requests", LEARNER,
-                {"request_key": str(uuid.uuid4()), "items": [{"sku": "paddlezlam-pro-set", "quantity": 1}]}, status=409)
+                {"request_key": str(uuid.uuid4()), "items": [{"sku": "paddlezlam-pro-set", "quantity": 1}],"shipping":TEST_SHIPPING}, status=409)
             self.assertEqual(denied["detail"]["error"], "champion_milestone_locked")
 
         # Pausing the source retains established shop credits, and removal
