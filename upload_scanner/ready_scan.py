@@ -58,7 +58,7 @@ class ReadyScan:
         ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
            cwd=root, env={'PATH':'/usr/bin:/bin', 'HOME':root, 'TMPDIR':root, 'LANG':'C'})
 
-    def scan(self, path):
+    def scan(self, path, *, idle_fixture=False):
         try:
             info = path.lstat()
             if (not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_BYTES
@@ -70,7 +70,10 @@ class ReadyScan:
             raw = os.fsencode(path)
             if b'\n' in raw or b'\r' in raw:
                 return 'inconclusive'
-            out, _ = self.proc.communicate(raw+b'\n', timeout=SCAN_TIMEOUT_SECONDS)
+            # Idle readiness checks must yield promptly to the polling loop.
+            # No production scan or startup check gets a shorter deadline.
+            timeout = 3 if idle_fixture and path.name == "fixture" else SCAN_TIMEOUT_SECONDS
+            out, _ = self.proc.communicate(raw+b'\n', timeout=timeout)
             if self.proc.returncode == 1:
                 return 'blocked'
             # Empty file lists and skipped files must never count as scanned.
