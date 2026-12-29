@@ -15,6 +15,9 @@ from trust_voice_school_safety_consents import _school_accepted, POLICY_VERSION
 from trust_voice_school_principal_alerts import _schema as _staff_schema, _auto_ready, _readiness
 from trust_voice_push import notify_identity_push
 from safety_attention_policy import attention_schools, attention_enabled
+from safety_delivery_logging import delivery_logger
+
+log = delivery_logger(__name__)
 
 router=APIRouter(prefix="/trust-voice/school-safety",tags=["School operational broadcasts"])
 _ready=False
@@ -630,6 +633,7 @@ def student_reply(alert:str,payload:Reply,session:Optional[str]=Header(default=N
     return reply_for(ctx["school_id"],ctx["student_id"],alert,payload)
 
 def _deliver(job):
+    stage="eligibility"
     try:
         district_test=bool(job.get("district_origin_id"))
         with get_db() as conn:
@@ -685,6 +689,7 @@ def _deliver(job):
                     (job["recipient_id"],job["school_id"],job["alert_id"]))
                 if not cur.fetchone() or recipient not in COMMAND_ROLES:return 0
         # Existing high-urgency notification type; details fetched only after authentication.
+        stage="notify"
         result=notify_identity_push(job["recipient_id"],notification_type="school_safety_principal_alert",
             title=("VeriFYD Safety — DISTRICT DRILL" if district_test else "VeriFYD Safety — ALL-CLEAR" if job["category"]=="all_clear" else
                 "VeriFYD Safety — designated backup response required" if job.get("backup") else
@@ -697,6 +702,7 @@ def _deliver(job):
             ttl=30 if job.get("enhanced") and job.get("attempts",0)>1 else 120,
             **({"student_school_id":job["school_id"]} if job["role_kind"]=="student" else {}))
         if int(result.get("sent") or 0)>0:
+            stage="record"
             with get_db() as conn:
                 conn.cursor().execute("""UPDATE verifyd_safety_broadcast_recipients
                     SET provider_accepted_at=COALESCE(provider_accepted_at,NOW()),
@@ -704,8 +710,9 @@ def _deliver(job):
                     WHERE alert_id=%s AND recipient_id=%s""",
                     (bool(job.get("backup")),job["alert_id"],job["recipient_id"]))
             return 1
-    except Exception:
-        # Claimed retry remains durable; no private content logged.
+    except Exception as exc:
+        # Claimed retry remains durable. Never log job data or exception messages.
+        log.warning("School broadcast delivery failed stage=%s error=%s",stage,type(exc).__name__)
         return 0
     return 0
 
@@ -795,6 +802,9 @@ def dispatch_pending(alert_id=None,limit=100):
         jobs=backups+[dict(x) for x in cur.fetchall()]
     with ThreadPoolExecutor(max_workers=8) as pool:
         delivered=sum(pool.map(_deliver,jobs))
+    if jobs or alert_id:
+        log.info("School broadcast dispatch source=%s jobs=%d recipients_with_provider_acceptance=%d",
+                 "immediate" if alert_id else "scheduler",len(jobs),delivered)
     return {"jobs":len(jobs),"provider_accepted":delivered}
 
 

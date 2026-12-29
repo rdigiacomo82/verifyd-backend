@@ -2,7 +2,7 @@
 import hashlib
 import secrets
 from fastapi.responses import JSONResponse
-import logging
+from safety_delivery_logging import delivery_logger
 import android_delivery_timing as delivery_timing
 import os
 import re
@@ -17,7 +17,7 @@ from database import get_db
 from safety_notification_policy import native_payloads
 
 router = APIRouter(prefix="/safety-native")
-log = logging.getLogger(__name__)
+log = delivery_logger(__name__)
 
 
 class Registration(BaseModel):
@@ -29,6 +29,24 @@ class Registration(BaseModel):
 
 def enabled():
     return os.getenv("VERIFYD_SAFETY_NATIVE_PUSH_ENABLED", "").lower() == "true"
+
+
+def _apple_match_code(transport, installation):
+    """Daily UTC diagnostic only. Never use for authorization or routing."""
+    if transport not in ("apns-production", "apns-sandbox"):
+        return ""
+    try:
+        day = int(time.time()) // 86400
+        value = f"verifyd-safety-diag-v1:{day}:{str(UUID(str(installation))).lower()}"
+        return hashlib.sha256(value.encode("ascii")).hexdigest()[:8].upper()
+    except (TypeError, ValueError, AttributeError):
+        return ""
+
+
+def _log_apple_registration(body):
+    code = _apple_match_code(body.transport, body.installation)
+    if code:
+        log.info("Safety native registered transport=%s match=%s", body.transport, code)
 
 
 def schema(cur):
@@ -214,6 +232,7 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
             return _receipt(cur,body,identity["id"],session["session_id"],None,digest)
         if body.transport=="fcm":
             _clear_renewal(cur,body.installation)
+    _log_apple_registration(body)
     return {"registered": True}
 
 
@@ -260,6 +279,7 @@ def register_student(body: Registration, session: Optional[str]=Header(None,alia
             return _receipt(cur,body,ctx["student_id"],session_hash,ctx["school_id"],digest)
         if body.transport=="fcm":
             _clear_renewal(cur,body.installation)
+    _log_apple_registration(body)
     return {"registered":True}
 
 @router.delete("/student-devices/{installation}")
@@ -334,9 +354,14 @@ def has_active_registration(identity_id):
 
 
 def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_id=None):
+    urgent = category in ("urgent", "all_clear")
     if not enabled():
+        if urgent:
+            log.info("Safety native skipped category=%s reason=disabled", category)
         return 0, 0
     accepted = attempted = 0
+    apple_attempted = apple_accepted = 0
+    started = time.monotonic()
     try:
         import httpx
         from trust_voice_native_calls import _provider_token, _token_cipher
@@ -345,6 +370,8 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
             cur = conn.cursor()
             cur.execute("SELECT to_regclass('verifyd_safety_native_devices') AS devices")
             if not cur.fetchone()["devices"]:
+                if urgent:
+                    log.info("Safety native skipped category=%s reason=registry_missing", category)
                 return 0, 0
             cur.execute("""SELECT d.* FROM verifyd_safety_native_devices d
                 JOIN verifyd_voice_sessions s USING (session_id,identity_id)
@@ -356,6 +383,9 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                                if not apns_only or d["transport"].startswith("apns-"))
             except Exception:
                 log.warning("Supervised native alert lookup unavailable")
+        if not devices and urgent:
+            log.info("Safety native skipped category=%s reason=no_matching_devices", category)
+            return 0, 0
         ttl = max(0, min(int(ttl), 86400))
         expires = int(time.time()) + ttl
         apns, android = native_payloads(category, tag, ttl, expires)
@@ -363,10 +393,15 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
         devices.sort(key=lambda d: d["transport"] != "fcm")
         with httpx.Client(http2=True, timeout=3) as client:
             for device in devices:
+                code = _apple_match_code(device["transport"], device.get("installation"))
+                match = f" match={code}" if code else ""
                 if not _current_device(device,identity_id,student_school_id):
-                    log.warning("Safety native skipped transport=%s reason=binding_not_current", device["transport"])
+                    log.warning("Safety native skipped transport=%s reason=binding_not_current%s", device["transport"], match)
                     continue
                 attempted += 1
+                apple = device["transport"] != "fcm"
+                apple_attempted += int(apple)
+                wait_ms = int((time.monotonic() - started) * 1000)
                 stage = "device"
                 try:
                     token = _token_cipher().decrypt(device["ciphertext"].encode()).decode()
@@ -390,28 +425,32 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                         if category in {"urgent", "all_clear"}:
                             headers["apns-priority"] = "10"
                         response = client.post(f"https://{host}/3/device/{token}", headers=headers, json=apns)
-                        if category in {"urgent", "all_clear"}:
-                            log.info("Safety native APNs category=%s status=%d result=%s", category,
-                                     response.status_code, "accepted" if response.is_success else "rejected")
+                        if urgent:
+                            log.info("Safety native APNs category=%s status=%d result=%s transport=%s wait_ms=%d elapsed_ms=%d%s",
+                                     category, response.status_code, "accepted" if response.is_success else "rejected",
+                                     device["transport"], wait_ms, int((time.monotonic() - started) * 1000), match)
                         invalid = response.status_code == 410
                     if stage == "fcm":
                         log.info("Safety native FCM category=%s status=%d result=%s", category, response.status_code,
                                  "accepted" if response.is_success else _fcm_error_code(response))
                     if not response.is_success:
-                        log.warning("Safety native provider rejection stage=%s status=%s", stage, response.status_code)
+                        log.warning("Safety native provider rejection stage=%s status=%s%s", stage, response.status_code, match)
                     accepted += int(response.is_success)
+                    apple_accepted += int(apple and response.is_success)
                     if invalid:
-                        log.info("Safety native provider rejected obsolete registration transport=%s", device["transport"])
+                        log.info("Safety native provider rejected obsolete registration transport=%s%s", device["transport"], match)
                         table="verifyd_safety_student_native_devices" if "session_hash" in device else "verifyd_safety_native_devices"
                         with get_db() as conn:
                             conn.cursor().execute("DELETE FROM "+table+" WHERE installation=%s AND transport=%s AND ciphertext=%s",
                                 (device["installation"],device["transport"],device["ciphertext"]))
                 except Exception as exc:
-                    log.warning("Safety native delivery failed (%s) stage=%s", type(exc).__name__, stage)
+                    log.warning("Safety native delivery failed (%s) stage=%s transport=%s category=%s%s",
+                                type(exc).__name__, stage, device["transport"], category, match)
     except Exception as exc:
         log.warning("Safety native dispatch unavailable (%s)", type(exc).__name__)
     if attempted:
-        log.info("Safety native provider summary category=%s attempted=%d accepted=%d",category,attempted,accepted)
+        log.info("Safety native provider summary category=%s attempted=%d accepted=%d apns_attempted=%d apns_accepted=%d fcm_attempted=%d fcm_accepted=%d",
+                 category, attempted, accepted, apple_attempted, apple_accepted, attempted-apple_attempted, accepted-apple_accepted)
     return attempted, accepted
 
 
