@@ -1,5 +1,7 @@
 """No network, production auth or database; focused arithmetic/validation checks."""
-import sys, types, unittest, uuid
+import sys, types, unittest, uuid, os
+from datetime import datetime, timezone
+from cryptography.fernet import Fernet
 from pathlib import Path
 from unittest.mock import patch
 from fastapi import HTTPException
@@ -57,7 +59,45 @@ class Tests(unittest.TestCase):
     def test_source_caps(self):
         self.assertTrue(all(max(d["cost_range_cents"]) < 1000 and d["moq"] <= 10 for sku,d in shop.CATALOG.items() if sku not in shop.PREMIUM_SKUS))
         self.assertEqual(set(shop.PREMIUM_SKUS),{"paddlezlam-pro-set","spikeball-standard-kit"})
-        self.assertTrue(all(shop.CATALOG[s]["points"]==5000 for s in shop.PREMIUM_SKUS))
+        self.assertTrue(all(shop.CATALOG[s]["points"]==10000 for s in shop.PREMIUM_SKUS))
+    def test_strict_shipping_fingerprint_and_no_address_in_email(self):
+        shipping=shop.Shipping(recipient="Fictional Adult",address1="123 Demo Lane",city="Example",state="NY",postal_code="11700")
+        with patch.dict(os.environ,{shop.SHIPPING_FLAG:"1",shop.SHIPPING_KEY:Fernet.generate_key().decode()}):
+            box=shop.require_fulfillment()
+            self.assertEqual(box.decrypt(box.encrypt(shop.shipping_bytes(shipping))),shop.shipping_bytes(shipping))
+            first=shop.fingerprint({"notebook":1},shipping)
+            self.assertEqual(first,shop.fingerprint({"notebook":1},shipping))
+            self.assertNotEqual(first,shop.fingerprint({"notebook":1},shipping.model_copy(update={"city":"Another"})))
+            email=shop.alert_message("synthetic-order",[{"name":"Notebook","quantity":1}])
+            self.assertEqual(email["to"],["support@vfvid.com"])
+            self.assertIn("Notebook",email["text"]);self.assertNotIn("Demo Lane",str(email));self.assertIn("https://vfvid.com/admin",email["text"])
+        with patch.dict(os.environ,{shop.SHIPPING_FLAG:"0"}):
+            with self.assertRaises(HTTPException):shop.require_fulfillment()
+        with self.assertRaises(ValidationError):
+            shop.Shipping(recipient="Bad\nHeader",address1="123 Demo Lane",city="Example",state="NY",postal_code="11700")
+    def test_verified_awards_deduplicate_and_block_bad_sources(self):
+        game_id=str(uuid.uuid4()); assignment="fictional-task"
+        def row(challenge,points,kind,evidence):
+            return dict(challenge_id=challenge,points=points,kind=kind,evidence_ref=evidence,created_at=datetime.now(timezone.utc))
+        data=[
+            row("arcade-pattern-beginner",10,"game","arcade-session:"+game_id),
+            row("arcade-pattern-beginner",10,"game","arcade-session:"+str(uuid.uuid4())),
+            row("arcade-route-beginner",10,"game","arcade-session:"+game_id),
+            row("arcade-logic-expert",1000,"game","arcade-session:"+str(uuid.uuid4())),
+            row("classroom:"+assignment,5,"challenge","classroom-review:"+assignment+":learner"),
+            row("classroom:"+assignment,5,"challenge","classroom-review:"+assignment+":learner"),
+            row("classroom:bad",1000,"challenge","classroom-review:bad:learner"),
+            row("classroom:wrong",5,"challenge","classroom-review:wrong:other"),
+            row("therapy:studio:compass:gentle",10,"challenge","therapy-session:foo:compass"),
+            row("homework:k2-math-add",60,"challenge","verified-homework:learner:k2-math-add"),
+            row("homework:k2-math-add",60,"challenge","verified-homework:learner:k2-math-add"),
+        ]
+        class Cursor:
+            def execute(self,*args):pass
+            def fetchall(self):return data
+        result=shop.verified_awards(Cursor(),"learner",None)
+        self.assertEqual([r["challenge_id"] for r in result],["arcade-pattern-beginner","classroom:fictional-task","homework:k2-math-add"])
+        self.assertEqual(sum(r["points"] for r in result),75)
     def test_therapy_qualification_is_pilot_only(self):
         with patch.dict("os.environ",{shop.THERAPY_CHAMPION_PILOT_FLAG:"0",shop.PUBLIC:"0",
                                      "VERIFYD_REWARDS_SHOP_PILOT_IDS":"adult-test"}):
@@ -75,11 +115,11 @@ class Tests(unittest.TestCase):
         self.assertEqual(shop.week_qualification(0,100,100),(False,False))
         self.assertFalse(shop.champion_goals(27,12,0,50000,True)["ready"])
         self.assertFalse(shop.champion_goals(28,11,0,50000,True)["ready"])
-        self.assertFalse(shop.champion_goals(28,12,0,4999,True)["ready"])
-        self.assertFalse(shop.champion_goals(28,12,0,5000,False)["ready"])
-        self.assertTrue(shop.champion_goals(28,12,0,5000,True)["ready"])
+        self.assertFalse(shop.champion_goals(28,12,0,9999,True)["ready"])
+        self.assertFalse(shop.champion_goals(28,12,0,10000,False)["ready"])
+        self.assertTrue(shop.champion_goals(28,12,0,10000,True)["ready"])
         self.assertFalse(shop.champion_goals(28,12,1,50000,True)["ready"])
-        self.assertTrue(shop.champion_goals(56,24,1,5000,True)["ready"])
+        self.assertTrue(shop.champion_goals(56,24,1,10000,True)["ready"])
         for lines in [[shop.Line(sku="paddlezlam-pro-set",quantity=2)],
                       [shop.Line(sku="spikeball-standard-kit",quantity=1),shop.Line(sku="pencils",quantity=1)]]:
             with self.assertRaises(HTTPException):shop.normalize(lines)
