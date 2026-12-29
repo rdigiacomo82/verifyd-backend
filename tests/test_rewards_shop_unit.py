@@ -1,0 +1,60 @@
+"""No network, production auth or database; focused arithmetic/validation checks."""
+import sys, types, unittest, uuid
+from pathlib import Path
+from unittest.mock import patch
+from fastapi import HTTPException
+from pydantic import ValidationError
+if __name__ != "__main__": raise unittest.SkipTest("Standalone rewards shop unit tests")
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+db=types.ModuleType("database")
+db.get_db=lambda: (_ for _ in ()).throw(AssertionError("Unexpected DB connection"))
+sys.modules["database"]=db
+import verifyd_rewards_shop as shop
+
+class Tests(unittest.TestCase):
+    def test_balance(self):
+        self.assertEqual(shop.summarize(500,125,100), dict(points_earned=500,points_reserved=125,
+                         points_spent=100,points_used=225,points_available=275))
+        self.assertEqual(shop.summarize(550,125,100)["points_available"],325)
+        self.assertEqual(shop.summarize(550,0,100)["points_available"],450)
+        self.assertEqual(shop.summarize(10,0,100)["points_available"],0)
+    def test_price_is_server_defined(self):
+        for bad in ({"sku":"notebook","quantity":1,"points":1},{"sku":"notebook","quantity":True},
+                    {"sku":"notebook","quantity":0},{"sku":"notebook","quantity":4}):
+            with self.assertRaises(ValidationError): shop.Line(**bad)
+    def test_normalization(self):
+        a=shop.Line(sku="notebook",quantity=1)
+        b=shop.Line(sku="pencils",quantity=2)
+        self.assertEqual(shop.fingerprint(shop.normalize([a,b])),shop.fingerprint(shop.normalize([b,a])))
+        self.assertNotEqual(shop.fingerprint(shop.normalize([a,b])),shop.fingerprint(shop.normalize([a])))
+        for lines in ([a,a],[shop.Line(sku="fake",quantity=1)],[shop.Line(sku="notebook",quantity=3),shop.Line(sku="pencils",quantity=3)]):
+            with self.assertRaises(HTTPException): shop.normalize(lines)
+    def test_disabled(self):
+        with patch.dict("os.environ",{shop.FLAG:"0"}):
+            ranking=types.ModuleType("trust_voice_ranks"); ranking.enabled=lambda: True
+            signaling=types.ModuleType("trust_voice_signaling"); signaling._verify_token=lambda _: self.fail("Auth should not run")
+            signaling._identity_by_id=lambda _: None
+            with patch.dict(sys.modules,{"trust_voice_ranks":ranking,"trust_voice_signaling":signaling}):
+                with self.assertRaises(HTTPException) as e: shop._owner(None)
+                self.assertEqual(e.exception.status_code,404)
+    def test_isolation(self):
+        ranking=types.ModuleType("trust_voice_ranks"); ranking.enabled=lambda: True
+        signaling=types.ModuleType("trust_voice_signaling")
+        signaling._identity_by_id=lambda _: dict(status="active",email_verified=True)
+        with patch.dict("os.environ",{shop.FLAG:"1",shop.PUBLIC:"0","VERIFYD_REWARDS_SHOP_PILOT_IDS":"pilot",
+                                      "VERIFYD_REWARDS_SHOP_ADMIN_IDS":"operator"}), patch.dict(
+                sys.modules,{"trust_voice_ranks":ranking,"trust_voice_signaling":signaling}), patch.object(shop,"schema"):
+            for p,code in [(dict(purpose="safety_apple_review_v1",session_id="s",identity_id="pilot"),403),
+                           (dict(purpose="trust_voice_session",identity_id="pilot"),403),
+                           (dict(purpose="trust_voice_session",identity_id="other",session_id="s"),403),
+                           (dict(purpose="trust_voice_session",identity_id="pilot",session_id="s",demo=True),403)]:
+                signaling._verify_token=lambda _:p
+                with self.assertRaises(HTTPException) as e: shop._owner("Bearer fake")
+                self.assertEqual(e.exception.status_code,code)
+            signaling._verify_token=lambda _:dict(purpose="trust_voice_session",identity_id="pilot",session_id="s")
+            self.assertEqual(shop._owner("Bearer fake"),"pilot")
+            with self.assertRaises(HTTPException): shop._owner("Bearer fake",admin=True)
+    def test_source_caps(self):
+        self.assertTrue(all(max(d["cost_range_cents"]) < 1000 and d["moq"] <= 10 for d in shop.CATALOG.values()))
+
+if __name__=="__main__": unittest.main(verbosity=2)
