@@ -853,11 +853,22 @@ def clip_first_6_seconds(input_path: str) -> str:
 
 def stamp_preview(input_path: str, output_path: str, cert_id: str) -> None:
     """Encode only the certified six-second excerpt, retaining the old compatibility path."""
+    import time
+    from video_cert import preview_packet_status
+
     if os.getenv("VERIFYD_FAST_PREVIEW", "1") == "1":
         try:
             stamp_video(input_path, output_path, cert_id, preview=True)
-            if os.path.getsize(output_path) > 0 and is_valid_video(output_path):
-                return
+            if os.path.getsize(output_path) > 0:
+                started = time.monotonic()
+                valid = preview_packet_status(output_path)
+                if valid is None:
+                    valid = is_valid_video(output_path)
+                else:
+                    log.info("Video preview packet check valid=%s duration_ms=%d",
+                             valid, 1000 * (time.monotonic() - started))
+                if valid:
+                    return
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             pass
         log.warning("Single-pass preview unavailable, using compatibility encoder")
@@ -1082,18 +1093,29 @@ def _shared_clip_plan(video_path, info, second_start):
         return None
 
     stream, fmt = info["streams"][0], info["format"]
-    if (not 0 < os.path.getsize(video_path) <= 128 * 1024 * 1024 or
-            stream["codec_tag_string"] != "avc1" or stream["codec_name"] != "h264" or
-            stream["pix_fmt"] != "yuv420p" or stream["field_order"] != "progressive" or
-            stream["start_pts"] != 0 or
-            "mp4" not in fmt["format_name"].split(",") or float(fmt["start_time"]) != 0 or
-            not 640 <= stream["width"] <= 4096 or
+    extended = os.getenv("VERIFYD_VIDEO_EXTENDED_CLIPS", "1") == "1"
+    phone = extended and os.getenv("VERIFYD_VIDEO_PHONE_STREAMS", "1") == "1"
+    hevc = stream.get("codec_name") == "hevc"
+    if not 0 < os.path.getsize(video_path) <= 128 * 1024 * 1024:
+        return decline("size")
+    if hevc:
+        if not phone or stream.get("codec_tag_string") not in ("hvc1", "hev1"):
+            return decline("hevc_tag")
+    elif stream.get("codec_tag_string") != "avc1" or stream.get("codec_name") != "h264":
+        return decline("codec")
+    if stream.get("pix_fmt") != "yuv420p" and not (
+            phone and stream.get("pix_fmt") == ("yuv420p10le" if hevc else "yuvj420p")):
+        return decline("pixel_format")
+    if stream.get("field_order") != "progressive":
+        return decline("field_order")
+    if "mp4" not in fmt["format_name"].split(",") or float(fmt["start_time"]) != 0:
+        return decline("container")
+    if (not 640 <= stream["width"] <= 4096 or
             not 360 <= stream["height"] <= min(4096, 2 * stream["width"])):
-        return decline("stream")
+        return decline("dimensions")
 
     # FFmpeg applies the same display transform before either scale filter.
     # Restrict the extension to pure phone quarter-turns, never flips or crops.
-    extended = os.getenv("VERIFYD_VIDEO_EXTENDED_CLIPS", "1") == "1"
     side = stream.get("side_data_list")
     lang = stream.get("tags", {}).get("language", "und")
     if lang != "und" and not (extended and lang == "eng"):
@@ -1117,6 +1139,14 @@ def _shared_clip_plan(video_path, info, second_start):
         return decline("rate")
     step = 1 / (rate * tb)
     seek = Fraction(second_start) / tb
+    # Audio can start at zero a fraction of a second before the video.
+    # Preserve that phase in both windows. Reject negative preroll, half-tick
+    # rounding ties and starts that could trigger video frame duplication.
+    origin = stream.get("start_pts")
+    if origin != 0 and (not phone or not isinstance(origin, int) or
+                        not 0 < origin * tb * 30 < Fraction(3, 2) or
+                        (origin * tb * 30).denominator == 2):
+        return decline("video_start")
     fixed = (rate in (24, 25, 30, Fraction(30000, 1001), Fraction(24000, 1001)) and
              rate == Fraction(stream["r_frame_rate"]) and step.denominator == 1)
     if (seek.denominator == 2 or count * step != stream["duration_ts"] or
@@ -1135,39 +1165,42 @@ def _shared_clip_plan(video_path, info, second_start):
         "-of", "json", video_path,
     ], capture_output=True, text=True, timeout=5, check=True)
     packets = json.loads(probe.stdout)["packets"]
-    if (probe.stderr or len(packets) != count or packets[0]["pts"] != 0 or
-            packets[0]["dts"] > 0 or packets[0]["dts"] < -16 * step or
+    if (probe.stderr or len(packets) != count or packets[0]["pts"] != origin or
+            not origin - 16 * step <= packets[0]["dts"] <= origin or
             "K" not in packets[0]["flags"] or any(p["flags"].strip("K_") for p in packets)):
         return decline("packets")
     pts = [p["pts"] for p in packets]
     if fixed:
-        if (sorted(pts) != list(range(0, count * int(step), int(step))) or
+        if (sorted(pts) != list(range(origin, origin + count * int(step), int(step))) or
                 any(p["duration"] != step or p["dts"] != packets[0]["dts"] + i * step
                     for i, p in enumerate(packets))):
             return decline("cadence")
     else:
         # Irregular phone timing is safe only with an exact integer seek and
         # strictly contiguous, unreordered packets at normal capture intervals.
-        end = 0
+        end = origin
         for packet in packets:
             if (packet["pts"] != end or packet["dts"] != end or
                     not 20 <= packet.get("duration", 0) * tb * 1000 <= 50):
                 return decline("irregular")
             end += packet["duration"]
-        if end != stream["duration_ts"] or pts[-1] * tb < Fraction(second_start) + 8:
+        if end != origin + stream["duration_ts"] or pts[-1] * tb < Fraction(second_start) + 8:
             return decline("duration")
     if any(((t - shift) * tb * 30).denominator == 2 for t in pts):
         return decline("rounding")
 
     later_key = any("K" in p["flags"] and min(p["pts"], p["dts"]) <= shift
                     for p in packets[1:])
-    if later_key or not fixed:
+    if later_key or not fixed or hevc or origin or stream["pix_fmt"] == "yuvj420p":
         # A decoder that seeks by DTS must not land on a future picture.
         if any(p["dts"] <= shift < p["pts"] for p in packets if "K" in p["flags"]):
             return decline("reordering")
-        if (not extended or stream.get("is_avc") != "true" or
-                stream.get("nal_length_size") != "4" or
-                not _independent_avc(video_path, packets)):
+        if hevc:
+            if not _independent_avc(video_path, packets, hevc=True):
+                return decline("hevc_seek")
+        elif (not extended or stream.get("is_avc") != "true" or
+              stream.get("nal_length_size") != "4" or
+              not _independent_avc(video_path, packets)):
             return decline("seek")
     # Preserve the first frame's fractional phase. A nonzero seek may
     # therefore produce 239 frames instead of 240 on the second output.
@@ -1175,7 +1208,7 @@ def _shared_clip_plan(video_path, info, second_start):
     return shift, 240 - round(first_pts * tb * 30)
 
 
-def _independent_avc(video_path, packets):
+def _independent_avc(video_path, packets, *, hevc=False):
     """Verify actual closed IDR boundaries, not just the MP4 sync flag.
 
     Inspect only the length and header of each NAL unit in a bounded local
@@ -1191,24 +1224,37 @@ def _independent_avc(video_path, packets):
         if not stat.S_ISREG(source.st_mode) or not 0 < source.st_size <= 128 * 1024 * 1024:
             return False
         last_end = 0
+        needed = 7 if hevc else 5
         for packet in packets:
             if packet.get("side_data_list"):
                 return False
             offset, size = int(packet["pos"]), int(packet["size"])
             end = offset + size
-            if offset < last_end or size < 6 or end > source.st_size:
+            if offset < last_end or size < max(6, needed) or end > source.st_size:
                 return False
             last_end = end
             # Four-byte length prefixes. Require a single complete picture
             # and allow only an optional leading delimiter and SEI.
             for _ in range(3):
-                header = os.pread(fd, 5, offset)
-                if len(header) != 5 or header[4] & 0x80:
+                if end - offset < needed:
+                    return False
+                header = os.pread(fd, needed, offset)
+                if len(header) != needed or header[4] & 0x80:
                     return False
                 length = int.from_bytes(header[:4], "big")
                 offset += 4 + length
                 if length < 2 or offset > end:
                     return False
+                if hevc:
+                    # HEVC base layer, one complete slice per picture.
+                    # Closed IDR only. Never seek to a CRA, a leading picture
+                    # or an in-band parameter set. Keep original decode on doubt.
+                    kind = header[4] >> 1
+                    if (length < 3 or header[4] & 1 or not 1 <= header[5] <= 7
+                            or not header[6] & 0x80 or offset != end
+                            or kind not in ((19, 20) if "K" in packet["flags"] else (0, 1))):
+                        return False
+                    break
                 kind = header[4] & 31
                 if offset == end:
                     if kind != (5 if "K" in packet["flags"] else 1):
@@ -1272,7 +1318,12 @@ def _shared_upload_clips(video_path, info, second_start, offsets, encoder):
         result = subprocess.run(cmd, capture_output=True, timeout=60, check=True)
         if result.stderr:
             return None
-        for path, expected in zip(paths, (240, second_frames)):
+        first_frames = 240
+        stream = info["streams"][0]
+        if stream.get("start_pts"):
+            from fractions import Fraction
+            first_frames -= round(stream["start_pts"] * Fraction(stream["time_base"]) * 30)
+        for path, expected in zip(paths, (first_frames, second_frames)):
             verified = packet_count_ok(path, expected)
             if verified is False:
                 return None
@@ -1326,20 +1377,27 @@ def extract_clips_for_detection(video_path: str) -> list:
         from video_cert import probe_key, remember_offset
         preview_key = probe_key(video_path)
         try:
-            probe = subprocess.run([
-                FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
-                "-show_entries", "stream=codec_type,codec_name,avg_frame_rate,field_order,"
-                "r_frame_rate,codec_tag_string,pix_fmt,width,height,start_pts,nb_frames,"
-                "time_base,duration_ts,is_avc,nal_length_size:"
-                "stream_side_data=rotation,displaymatrix,side_data_type:stream_tags=language:"
-                "format=duration,start_time,format_name",
-                "-of", "json", video_path
-            ], capture_output=True, text=True, timeout=10, check=True)
-            info = json.loads(probe.stdout)
+            from video_probe import report
+            info = report(video_path, FFPROBE_BIN)
+            if info is None:
+                probe = subprocess.run([
+                    FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_type,codec_name,avg_frame_rate,field_order,"
+                    "r_frame_rate,codec_tag_string,pix_fmt,width,height,start_pts,nb_frames,"
+                    "time_base,duration_ts,is_avc,nal_length_size:"
+                    "stream_side_data=rotation,displaymatrix,side_data_type:stream_tags=language:"
+                    "format=duration,start_time,format_name",
+                    "-of", "json", video_path
+                ], capture_output=True, text=True, timeout=10, check=True)
+                info = json.loads(probe.stdout)
+                clean_probe = not probe.stderr
+            else:
+                clean_probe = True
+                log.info("Video source probe reused for clip extraction")
             stream = info["streams"][0]
             if stream["codec_type"] == "video":
                 duration = float(info["format"]["duration"])
-                if not probe.stderr:
+                if clean_probe:
                     remember_offset(video_path, preview_key, duration)
                 # Only scale frames retained by the existing 30 fps sampler.
                 early_fps = (stream.get("field_order") == "progressive" and
@@ -1347,6 +1405,37 @@ def extract_clips_for_detection(video_path: str) -> list:
                 tune_clip = (stream.get("codec_name") in ("h264", "hevc") and
                              stream.get("field_order") in ("progressive", "unknown", None) and
                              tune_upload("CLIP"))
+                if tune_clip:
+                    # Only fixed enums and bounded numbers from the probe.
+                    # Never emit filenames, arbitrary tags, side data or probe text.
+                    def enum(value, choices):
+                        return value if value in choices else "other"
+
+                    def number(value):
+                        return value if type(value) is int and abs(value) <= 2**31 else "unknown"
+
+                    def ratio(value):
+                        try:
+                            value = Fraction(value)
+                            if abs(value.numerator) <= 2**31 and value.denominator <= 2**31:
+                                return str(value)
+                        except (TypeError, ValueError, ArithmeticError):
+                            pass
+                        return "unknown"
+
+                    side = stream.get("side_data_list")
+                    rotation = "other" if side else 0
+                    if isinstance(side, list) and len(side) == 1 and isinstance(side[0], dict):
+                        rotation = enum(side[0].get("rotation"), (-180, -90, 0, 90, 180))
+                    log.info("Video stream codec=%s tag=%s pixel=%s dimensions=%sx%s "
+                             "fps=%s field=%s rotation=%s start_pts=%s time_base=%s",
+                             stream["codec_name"],
+                             enum(stream.get("codec_tag_string"), ("avc1", "avc3", "hvc1", "hev1")),
+                             enum(stream.get("pix_fmt"), ("yuv420p", "yuvj420p", "yuv420p10le")),
+                             number(stream.get("width")), number(stream.get("height")),
+                             ratio(stream.get("avg_frame_rate")),
+                             enum(stream.get("field_order"), ("progressive", "unknown")),
+                             rotation, number(stream.get("start_pts")), ratio(stream.get("time_base")))
         except (subprocess.SubprocessError, LookupError, ValueError, TypeError, ZeroDivisionError):
             duration = None
     if duration is None:

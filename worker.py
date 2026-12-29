@@ -332,7 +332,8 @@ def process_upload_job(file_key: str, filename: str, email: str, suppress_email:
         started = time.monotonic()
         overlap = os.getenv("VERIFYD_VIDEO_REVIEW_OVERLAP", "1") == "1"
         from video_review import upload_review
-        with upload_review() as review:
+        from video_probe import upload_probe
+        with upload_review() as review, upload_probe(tmp_path):
             authenticity, label, detail = run_detection_multiclip(
                 tmp_path, overlap_review=overlap, review=review)
         content_credentials_report = _content_credentials_report_for_path(tmp_path, filename, "video")

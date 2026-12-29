@@ -119,7 +119,7 @@ def _gradient_orientation_entropy(gray: np.ndarray) -> float:
     return float(entropy)
 
 
-def _local_texture_entropy(gray: np.ndarray, patch_size: int = 16) -> float:
+def _local_texture_entropy(gray: np.ndarray, patch_size: int = 16, *, compact=False) -> float:
     h, w = gray.shape
     # Preserve the exclusive upper bounds and reflect each patch independently.
     n = patch_size
@@ -128,11 +128,20 @@ def _local_texture_entropy(gray: np.ndarray, patch_size: int = 16) -> float:
         return 0.0
     crop = gray[:rows*n, :cols*n].astype(np.uint8, copy=False)
     patches = crop.reshape(rows, n, cols, n).transpose(0, 2, 1, 3).reshape(-1, n, n)
-    patches = patches.astype(np.float64)
+    compact = compact and n == 16 and gray.dtype == np.uint8
+    patches = patches.astype(np.int16 if compact else np.float64)
     p = np.pad(patches, ((0, 0), (1, 1), (1, 1)), mode="reflect")
     lap = (p[:, :-2, 1:-1] + p[:, 2:, 1:-1] + p[:, 1:-1, :-2]
            + p[:, 1:-1, 2:] - 4 * patches)
-    variances = lap.var(axis=(1, 2))
+    if compact:
+        # Each 8-bit Laplacian is in [-1020,1020]. Even 256 * 1020**2
+        # fits int32. Division by 256, squaring the mean and subtracting
+        # are exact in float64, as is the original variance reduction.
+        means = lap.sum(axis=(1, 2), dtype=np.int32) / 256
+        squares = np.square(lap, dtype=np.int32).sum(axis=(1, 2), dtype=np.int32)
+        variances = squares / 256 - means * means
+    else:
+        variances = lap.var(axis=(1, 2))
     return float(np.std(variances))
 
 
@@ -627,7 +636,7 @@ def _omni_flow_entropy(frames_gray: List[np.ndarray], *, optimize_visual=False) 
 
 
 # ── v9: Edge temporal coherence ──────────────────────────────
-def _edge_temporal_coherence(frames_gray: List[np.ndarray]) -> tuple:
+def _edge_temporal_coherence(frames_gray: List[np.ndarray], *, sampled_edges=None) -> tuple:
     """
     Measures how stable object boundaries (edges) are across frames.
 
@@ -657,11 +666,10 @@ def _edge_temporal_coherence(frames_gray: List[np.ndarray]) -> tuple:
     """
     if len(frames_gray) < 4:
         return 0.1, 1.0
-    edge_maps = []
-    for g in frames_gray[:20]:
-        edges = cv2.Canny(g, 50, 150).astype(np.float32) / 255.0
-        edge_maps.append(edges)
-    stack = np.stack(edge_maps, axis=0)
+    if sampled_edges is None or len(sampled_edges) != len(frames_gray[:20]):
+        sampled_edges = [cv2.Canny(g, 50, 150) for g in frames_gray[:20]]
+    stack = np.stack(sampled_edges, axis=0).astype(np.float32)
+    stack /= 255.0
     per_pixel_var = np.var(stack, axis=0)
     mean_var = float(per_pixel_var.mean())
     cov_var  = float(np.std(per_pixel_var) / (mean_var + 1e-10))
@@ -730,7 +738,7 @@ def _temporal_color_variance(frames_bgr: List[np.ndarray]) -> float:
 
 # ── Main detection function ──────────────────────────────────
 
-def _audio_ai_signals(video_path: str) -> dict:
+def _audio_ai_signals(video_path: str, *, streams=None) -> dict:
     """
     Analyze audio track for AI-generation signatures.
 
@@ -755,12 +763,13 @@ def _audio_ai_signals(video_path: str) -> dict:
     }
     try:
         # Get audio/video duration from ffprobe
-        probe = subprocess.run([
-            "ffprobe", "-v", "quiet", "-print_format", "json",
-            "-show_streams", video_path
-        ], capture_output=True, text=True, timeout=15)
-        import json as _json
-        streams = _json.loads(probe.stdout).get("streams", [])
+        if streams is None:
+            probe = subprocess.run([
+                "ffprobe", "-v", "quiet", "-print_format", "json",
+                "-show_streams", video_path
+            ], capture_output=True, text=True, timeout=15)
+            import json as _json
+            streams = _json.loads(probe.stdout).get("streams", [])
 
         video_dur = 0.0
         audio_dur = 0.0
@@ -834,6 +843,26 @@ def _audio_ai_signals(video_path: str) -> dict:
     return result
 
 
+def _hf_measurement(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    lap_var = cv2.Laplacian(gray, cv2.CV_32F).var()
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    hf = (gray - blur).ravel()
+    l2 = float(np.mean(hf ** 2))
+    l4 = float(np.mean(hf ** 4))
+    return lap_var, l4 / (l2 ** 2) if l2 > 1e-6 else None
+
+
+def _hf_result(measurements):
+    kurtvals = [v for _, v in measurements if v is not None]
+    if not kurtvals:
+        return 0.0
+    # Blurry samples still contribute to the sharpness guard.
+    if float(np.mean([v for v, _ in measurements])) < 50.0:
+        return -1.0
+    return float(np.mean(kurtvals))
+
+
 def _hf_laplacian_kurtosis(video_path: str, n_frames: int = 15) -> float:
     """
     Measure kurtosis of high-frequency Laplacian noise residual.
@@ -858,8 +887,7 @@ def _hf_laplacian_kurtosis(video_path: str, n_frames: int = 15) -> float:
             return 0.0
 
         step = max(1, total // n_frames)
-        kurtvals = []
-        sharpvals = []
+        measurements = []
 
         for i in range(0, min(total, n_frames * step), step):
             # For nearby samples, advance without repeatedly seeking to a keyframe.
@@ -869,28 +897,10 @@ def _hf_laplacian_kurtosis(video_path: str, n_frames: int = 15) -> float:
             ret, frame = cap.read()
             if not ret:
                 break
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            # Sharpness check — skip if blurry (Laplacian variance < 50)
-            lap_var = cv2.Laplacian(gray, cv2.CV_32F).var()
-            sharpvals.append(lap_var)
-            # HF extraction via Gaussian blur subtraction
-            blur = cv2.GaussianBlur(gray, (5, 5), 0)
-            hf = (gray - blur).ravel()
-            l2 = float(np.mean(hf ** 2))
-            l4 = float(np.mean(hf ** 4))
-            if l2 > 1e-6:
-                kurtvals.append(l4 / (l2 ** 2))
+            measurements.append(_hf_measurement(frame))
 
         cap.release()
-        if not kurtvals:
-            return 0.0
-
-        # If video is very blurry overall, this signal is unreliable
-        avg_sharp = float(np.mean(sharpvals))
-        if avg_sharp < 50.0:
-            return -1.0  # sentinel: blurry, skip scoring
-
-        return float(np.mean(kurtvals))
+        return _hf_result(measurements)
     except Exception:
         return 0.0
 
@@ -968,6 +978,23 @@ def _color_channel_correlation(video_path: str, n_frames: int = 20) -> float:
         return 0.0
 
 
+def _silent_clip_streams(video_path):
+    """Inspect every stream once in an upload clip. Never infer silence from extension."""
+    import json
+    try:
+        probe = subprocess.run([
+            "ffprobe", "-v", "error", "-print_format", "json",
+            "-show_entries", "stream=codec_type,codec_name,duration", video_path
+        ], capture_output=True, text=True, timeout=10, check=True)
+        streams = json.loads(probe.stdout)["streams"]
+        if (not probe.stderr and isinstance(streams, list) and len(streams) == 1
+                and streams[0]["codec_type"] == "video" and streams[0]["codec_name"] == "h264"):
+            return streams
+    except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     """
     Analyze video for AI-generation signals.
@@ -994,15 +1021,24 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     _is_short_clip = video_duration < 4.0   # guard: unreliable temporal signals on short clips
 
     # Get codec name via ffprobe for codec-aware signal guards
+    # Restrict these savings to locally generated upload clips. Any deviation
+    # from the canonical format keeps both original probes and decoder path.
+    local = (optimize_visual and os.getenv("VERIFYD_VIDEO_LOCAL_REUSE", "1") == "1"
+             and cap_w == 320 and 0 < cap_h <= 640 and 1 <= total_frames <= 240 and fps == 30)
+    clip_streams = _silent_clip_streams(video_path) if local else None
+    reuse = clip_streams is not None
     video_codec = "unknown"
     try:
-        _probe = subprocess.run(
-            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
-             "-show_entries", "stream=codec_name",
-             "-of", "csv=p=0", video_path],
-            capture_output=True, text=True, timeout=10
-        )
-        video_codec = _probe.stdout.strip().lower() or "unknown"
+        if reuse:
+            video_codec = clip_streams[0]["codec_name"]
+        else:
+            _probe = subprocess.run(
+                ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+                 "-show_entries", "stream=codec_name",
+                 "-of", "csv=p=0", video_path],
+                capture_output=True, text=True, timeout=10
+            )
+            video_codec = _probe.stdout.strip().lower() or "unknown"
     except Exception:
         pass
 
@@ -1029,6 +1065,7 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     flow_dir_scores:         List[float] = []       # flow direction entropy (crowd behavior)
     vert_flow_scores:        List[float] = []       # mean vertical flow per frame (< 0 = upward)
     v9_all_gray_frames:      List[np.ndarray] = []  # all sampled gray frames for v9 signals
+    v9_edges = [] if reuse else None
 
     prev_gray  = None
     prev_hist  = None
@@ -1039,6 +1076,11 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     # For high-fps videos (60fps), sample every 10th frame instead of 5th
     # This keeps ~same number of samples but reads half as many frames
     _sample_every = 10 if fps > 45 else 5
+    # Same zero-based positions as the independent kurtosis pass. All
+    # canonical steps are <=16, so that pass never seeks on a valid clip.
+    hf_step = max(1, total_frames // 15)
+    hf_indices = range(0, min(total_frames, 15 * hf_step), hf_step)
+    hf_values = [] if reuse and total_frames >= 5 else None
     log.info("Frame sampling: every %dth frame (fps=%.0f)", _sample_every, fps)
 
     while True:
@@ -1046,6 +1088,16 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
         if not ret:
             break
         frame_count += 1
+        if hf_values is not None and frame_count - 1 in hf_indices:
+            # Use the untouched decoder frame before the primary resize.
+            try:
+                if (cap.get(cv2.CAP_PROP_POS_FRAMES) != frame_count
+                        or frame.shape != (cap_h, cap_w, 3)):
+                    hf_values = None
+                else:
+                    hf_values.append(_hf_measurement(frame))
+            except Exception:
+                hf_values = None
         if frame_count % _sample_every != 0:
             continue
         if samples >= 60:
@@ -1068,7 +1120,7 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
         edge_scores.append(float(edge_pixels / edges_raw.size * 100))
         dct_grid_scores.append(_dct_grid_artifact(gray, optimize_visual=optimize_visual))
         grad_entropy_scores.append(_gradient_orientation_entropy(gray))
-        texture_entropy_scores.append(_local_texture_entropy(gray))
+        texture_entropy_scores.append(_local_texture_entropy(gray, compact=reuse))
         color_corr_scores.append(_color_channel_noise_correlation(frame))
         saturation_scores.append(_saturation_mean(frame))
         sharpness_scores.append(noise_scores[-1])
@@ -1109,6 +1161,8 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
         # v9: keep every 3rd frame (max 40) for temporal coherence signals
         if samples % 3 == 0 and len(v9_all_gray_frames) < 40:
             v9_all_gray_frames.append(gray)
+            if v9_edges is not None and len(v9_edges) < 20:
+                v9_edges.append(edges_raw)
 
     cap.release()
 
@@ -1171,7 +1225,8 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     noise_floor     = _flat_region_noise_floor(v9_all_gray_frames, optimize_visual=optimize_visual)
     shadow_drift    = _shadow_direction_drift(v9_all_gray_frames)
     omni_flow_ent   = _omni_flow_entropy(v9_all_gray_frames, optimize_visual=optimize_visual)
-    edge_mean_var, edge_cov_var = _edge_temporal_coherence(v9_all_gray_frames)
+    edge_mean_var, edge_cov_var = _edge_temporal_coherence(v9_all_gray_frames, sampled_edges=v9_edges)
+    del v9_edges
     tcv             = _temporal_color_variance(v5_bgr_frames)   # reuse BGR sample set
 
     log.info(
@@ -1518,7 +1573,10 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     # distribution (higher kurtosis) than real camera sensor noise.
     # Validated: Real=4-45 (avg 31), AI=29-135 (avg 75).
     # Guard: returns -1.0 if video is too blurry to score reliably.
-    _hf_kurt = _hf_laplacian_kurtosis(video_path)
+    if hf_values is not None and frame_count == total_frames and len(hf_values) == len(hf_indices):
+        _hf_kurt = _hf_result(hf_values)
+    else:
+        _hf_kurt = _hf_laplacian_kurtosis(video_path)
     log.info("HF_KURTOSIS: %.2f", _hf_kurt)
     if _hf_kurt < 0:
         log.info("HF_KURTOSIS: skipped (blurry video guard)")
@@ -1545,7 +1603,7 @@ def detect_ai(video_path: str, *, optimize_visual=False) -> int:
     # Check audio track for stock-music and added-audio signatures.
     # AI generators add stock audio separately → duration mismatch + high stereo correlation.
     # Only runs when video has an audio track.
-    _audio = _audio_ai_signals(video_path)
+    _audio = _audio_ai_signals(video_path, streams=clip_streams)
     if _audio["has_audio"]:
         if _audio["ai_score_contribution"] > 0:
             ai_score += _audio["ai_score_contribution"]
