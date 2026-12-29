@@ -107,3 +107,10 @@ class PreloadRecovery:
         # Close a child warming up for a fixture before a standard or large
         # scan. No concurrent ClamAV processes, even during recovery.
         self.engine.close()
+
+    def after_scan(self):
+        # The poller has already published its results. Use its normal sleep
+        # to start loading the next single-use child. Never start two children
+        # and never advance the fixture recovery or retry schedule here.
+        if self.enabled and self.verified and self.engine.proc is None:
+            self.replenish()

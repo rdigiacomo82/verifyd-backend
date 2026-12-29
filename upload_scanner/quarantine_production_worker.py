@@ -19,6 +19,7 @@ from upload_scanner.quarantine_worker_candidate import _fixed_r2_poller
 from upload_scanner.service import scan_file, scan_file_large
 from upload_scanner.staging_runtime import BENIGN, EICAR
 from upload_scanner.start import refresh, refresh_loop
+from upload_scanner.scan_timing import measured_scan
 
 OTHER_BUCKETS = ("verifyd-docs-private","verifyd-trust-voice-private",
                  "verifyd-videos","verifyd-upload-quarantine-validation")
@@ -100,12 +101,10 @@ def main():
             return scan_file_large(path) if large_mode == "1" else "inconclusive"
         if preload.available():
             path.chmod(0o600)
-            start = time.monotonic()
             try:
-                result = ready.scan(path)
+                result = measured_scan(ready, path)
             except (OSError, subprocess.SubprocessError):
                 return "inconclusive"
-            print("VERIFYD_ISOLATED_SCAN_MS", int((time.monotonic()-start)*1000), flush=True)
             if result in ("blocked", "no_detection"):
                 return result
             # Stale preloads must pass a fresh full scan. Never reinterpret
@@ -142,6 +141,8 @@ def main():
             counts=poller.tick()
             if counts["scanned"] or counts["failed"]:
                 print("VERIFYD_PRODUCTION_MAILBOX_TICK",counts,flush=True)
+            if counts["scanned"] and os.getenv("VERIFYD_PRELOAD_BEFORE_SLEEP", "1") == "1":
+                preload.after_scan()
             backoff=1
         except Exception:
             print("VERIFYD_PRODUCTION_MAILBOX_UNAVAILABLE",flush=True)
