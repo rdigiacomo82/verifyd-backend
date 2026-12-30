@@ -47,6 +47,8 @@ class AppleDeviceTest(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
+        # The Build 14 fixture is a phone with no optional ActivityKit enrollment.
+        self.db.create_function("to_regclass", 1, lambda _: None)
         self.db.executescript("""
             CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY, handle_lower TEXT, status TEXT);
             INSERT INTO verifyd_identities VALUES ('user-a','testing','active');

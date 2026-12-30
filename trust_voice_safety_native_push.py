@@ -5,6 +5,7 @@ import secrets
 from fastapi.responses import JSONResponse
 from safety_delivery_logging import delivery_logger
 import android_delivery_timing as delivery_timing
+import safety_live_activity as live_activity
 import os
 import re
 import time
@@ -19,6 +20,7 @@ from database import get_db
 from safety_notification_policy import native_payloads
 
 router = APIRouter(prefix="/safety-native")
+router.include_router(live_activity.router)
 log = delivery_logger(__name__)
 
 
@@ -370,6 +372,8 @@ def _send_apple_test(body, owner, test_id, queued_at):
             response = client.post(f"https://api.push.apple.com/3/device/{token}", headers=headers, json=payload)
             log.info("Safety private Apple test APNs id=%s kind=%s status=%d result=%s",
                      test_id, body.kind, response.status_code, "accepted" if response.is_success else "rejected")
+            if response.is_success:
+                live_activity.after_alert(body.installation, *owner, body.token_digest, body.kind, tag, private=True)
     except Exception as exc:
         # No URLs, tokens, APNs response body, handles or school data in logs.
         log.warning("Safety private Apple test failed id=%s error=%s", test_id, type(exc).__name__)
@@ -576,6 +580,12 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                                      category, response.status_code, "accepted" if response.is_success else "rejected",
                                      device["transport"], wait_ms, int((time.monotonic() - started) * 1000), match)
                         invalid = response.status_code == 410
+                        if response.is_success and urgent and device["transport"] == "apns-production" and "session_hash" not in device:
+                            try:
+                                live_activity.after_alert(device["installation"], identity_id, device["session_id"],
+                                                          device["digest"], category, tag)
+                            except (IndexError, KeyError, TypeError):
+                                pass
                     if stage == "fcm":
                         log.info("Safety native FCM category=%s status=%d result=%s", category, response.status_code,
                                  "accepted" if response.is_success else _fcm_error_code(response))
