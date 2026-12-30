@@ -26,6 +26,7 @@ from fastapi import HTTPException
 def signed_transaction(**overrides):
     data = {
       "bundleId": "com.verifyd.circle",
+      "environment": "Production",
       "productId": "com.verifyd.circle.monthly",
       "originalTransactionId": "orig-1",
       "transactionId": "tx-1",
@@ -39,6 +40,9 @@ def signed_transaction(**overrides):
 class AppleIAPTests(unittest.TestCase):
     def setUp(self):
         iap._verifiers.clear()
+        env = patch.dict(os.environ, {"VERIFYD_CIRCLE_APPLE_IAP_ENABLED": "1"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_feature_flags_default_closed(self):
         with patch.dict(os.environ, {}, clear=True):
@@ -137,15 +141,17 @@ class AppleIAPTests(unittest.TestCase):
         signed_event=SimpleNamespace(
             notificationUUID="uuid-refund",
             notificationType="NotificationTypeV2.REFUND",
-            data=SimpleNamespace(signedTransactionInfo="signed-jws",signedRenewalInfo=None))
+            signedDate=1700000000000,
+            data=SimpleNamespace(signedTransactionInfo="signed-jws",signedRenewalInfo=None,
+                                 bundleId=iap.BUNDLE, appAppleId=iap.APPLE_APP_ID, environment="Production"))
         fake=MagicMock()
         fake.verify_and_decode_notification.return_value=signed_event
         tx={"environment":"Production","original":"orig-1","transaction_id":"tx-1",
             "expires":datetime.now(timezone.utc)+timedelta(days=1),
             "revoked":False,"ownership":"PURCHASED"}
         cur=MagicMock()
-        # New UUID insertion returns row, no existing Apple owner.
-        cur.fetchone.side_effect=[{"notification_uuid":"uuid-refund"},None]
+        # New UUID insertion returns row, no prior event or Apple owner.
+        cur.fetchone.side_effect=[{"notification_uuid":"uuid-refund"},None,None]
         conn=MagicMock();conn.cursor.return_value=cur
         cm=MagicMock();cm.__enter__.return_value=conn
         with patch.object(iap,"_require_ready"), \

@@ -2,12 +2,15 @@
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from types import ModuleType, SimpleNamespace as Obj
 import unittest
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
+# Import real root validation before the SDK-only module patch.
+from cryptography import x509
 
 # The existing contract suite likewise isolates this router from DB/ML imports.
 db = ModuleType("database")
@@ -53,14 +56,15 @@ class TestCircleReviewSandbox(unittest.TestCase):
         self.cur = self.db.return_value.__enter__.return_value.cursor.return_value
         self.cur.rowcount = 1
         self.expires = datetime.now(timezone.utc) + timedelta(minutes=30)
-        self.tx = Obj(bundleId=iap.BUNDLE, productId=iap.PRODUCT,
+        self.tx = Obj(bundleId=iap.BUNDLE, productId=iap.PRODUCT, environment="Sandbox",
                       originalTransactionId="original", transactionId="transaction",
                       expiresDate=int(self.expires.timestamp() * 1000),
                       revocationDate=None, inAppOwnershipType="PURCHASED")
         self.sdk = MagicMock()
         self.sdk.verify_and_decode_signed_transaction.return_value = self.tx
-        self.event = Obj(notificationUUID="event", notificationType="REFUND",
-                         data=Obj(signedTransactionInfo="signed-tx", signedRenewalInfo=None))
+        self.event = Obj(notificationUUID="event", notificationType="REFUND", signedDate=1700000000000,
+                         data=Obj(signedTransactionInfo="signed-tx", signedRenewalInfo=None,
+                                  environment="Sandbox", bundleId=iap.BUNDLE, appAppleId=None))
         self.sdk.verify_and_decode_notification.return_value = self.event
         self.factory = MagicMock(return_value=self.sdk)
         modules = patch.dict(sys.modules, {
@@ -189,7 +193,7 @@ class TestCircleReviewSandbox(unittest.TestCase):
         self.assertIn("other_account", self.rejected(409, iap.verify, CLAIM, AUTH))
 
     def test_review_notification_refund_and_replay(self):
-        self.cur.fetchone.side_effect = [{"notification_uuid": "event"}, None, None]
+        self.cur.fetchone.side_effect = [{"notification_uuid": "event"}, None, None, None]
         self.assertFalse(iap.signed_notification(EVENT)["duplicate"])
         self.assertTrue(iap.signed_notification(EVENT)["duplicate"])
         calls = self.cur.execute.call_args_list
@@ -217,6 +221,186 @@ class TestCircleReviewSandbox(unittest.TestCase):
         self.assertTrue(iap._sandbox_allowed("review-id", APP_REVIEW))
         self.assertFalse(iap._sandbox_allowed("other-id", ORDINARY))
         self.assertEqual(iap._verification_environments(), ("Production", "Sandbox"))
+
+    def test_production_initialization_required_before_checkout(self):
+        self.flags.remove("VERIFYD_CIRCLE_APPLE_REVIEW_SANDBOX_ENABLED")
+        self.flags.add("VERIFYD_CIRCLE_APPLE_IAP_ENABLED")
+        self.actor.return_value = ORDINARY
+        self.factory.side_effect = ValueError("offline")
+        self.assertFalse(iap.config(AUTH)["verification_ready"])
+        self.assertEqual(self.factory.call_args.args[1:],
+                         (True, "Production", iap.BUNDLE, iap.APPLE_APP_ID))
+        self.rejected(503, iap.verify, CLAIM, AUTH)
+        self.db.assert_not_called()
+        self.factory.side_effect = None
+        with patch.object(Path, "read_bytes", return_value=b"invalid DER"):
+            self.assertFalse(iap.config(AUTH)["verification_ready"])
+        self.assertTrue(iap.config(AUTH)["verification_ready"])
+        self.assertEqual(iap._verification_environments(), ("Production",))
+        for invalid in ("Sandbox", "Xcode", "LocalTesting", "", "production"):
+            with self.assertRaises(ValueError):
+                iap._load_verifier(invalid)
+
+    def test_apple_environment_is_mandatory_and_matches_verifier(self):
+        for env in (None, "LocalTesting", "Xcode", "Production"):
+            with self.subTest(env=env), patch.object(self.tx, "environment", env):
+                self.rejected(400, iap.verify, CLAIM, AUTH)
+        self.event.data.environment = "Production"
+        self.rejected(400, iap.signed_notification, EVENT)
+        self.db.assert_not_called()
+
+    def test_production_claim_cannot_be_satisfied_by_sandbox(self):
+        self.flags.add("VERIFYD_CIRCLE_APPLE_IAP_ENABLED")
+        self.tx.environment = Obj(value="Production")
+        self.cur.fetchone.side_effect = [None, {"circle_identity_id": "review-id"},
+                                         {"environment": "Sandbox", "expires_at": self.expires}]
+        result = iap.verify(CLAIM, AUTH)
+        self.assertFalse(result["entitlement_active"])
+        self.assertEqual(self.cur.execute.call_args.args[1], ("review-id", True, False))
+
+    def test_non_allowlisted_sandbox_purchase_in_mixed_mode_denied(self):
+        self.flags.add("VERIFYD_CIRCLE_APPLE_IAP_ENABLED")
+        self.actor.return_value = ORDINARY
+        self.sdk.verify_and_decode_signed_transaction.side_effect = [ValueError(), self.tx]
+        self.rejected(403, iap.verify, CLAIM, AUTH)
+        self.db.assert_not_called()
+        self.cur.fetchone.return_value = {"environment": "Sandbox", "expires_at": self.expires}
+        self.assertFalse(iap.status(AUTH)["entitlement_active"])
+
+    def test_allowlisted_sandbox_restore_retains_its_own_environment(self):
+        self.flags.add("VERIFYD_CIRCLE_APPLE_IAP_ENABLED")
+        self.sdk.verify_and_decode_signed_transaction.side_effect = [ValueError(), self.tx] * 2
+        self.cur.fetchone.side_effect = [None, {"circle_identity_id": "review-id"},
+                                         {"environment": "Sandbox", "expires_at": self.expires}] * 2
+        for _ in range(2):
+            result = iap.verify(CLAIM, AUTH)
+            self.assertTrue(result["entitlement_active"])
+            self.assertEqual(result["environment"], "Sandbox")
+            self.assertEqual(self.cur.execute.call_args.args[1], ("review-id", False, True))
+
+    def test_verified_delivery_probe_never_modifies_entitlements(self):
+        self.event.notificationType = Obj(value="TEST")
+        self.event.data.signedTransactionInfo = None
+        self.assertTrue(iap.signed_notification(EVENT)["test"])
+        self.flags.remove("VERIFYD_CIRCLE_APPLE_REVIEW_SANDBOX_ENABLED")
+        self.assertEqual(iap._verification_environments(), ())
+        self.assertFalse(iap.config(AUTH)["verification_ready"])
+        self.event.data.environment = "Production"
+        self.event.data.appAppleId = iap.APPLE_APP_ID
+        self.assertEqual(iap.signed_notification(EVENT),
+                         {"accepted": True, "test": True, "environment": "Production"})
+        self.event.notificationType = "SUBSCRIBED"
+        self.rejected(503, iap.signed_notification, EVENT)
+        self.rejected(503, iap.verify, CLAIM, AUTH)
+        self.sdk.verify_and_decode_notification.side_effect = ValueError("untrusted")
+        self.rejected(400, iap.signed_notification, EVENT)
+        self.flags.clear()
+        self.rejected(503, iap.signed_notification, EVENT)
+        self.db.assert_not_called()
+        self.schema.assert_not_called()
+
+    def test_production_delivery_probe_during_review_never_opens_checkout(self):
+        self.event.data.environment = "Production"
+        self.event.data.appAppleId = iap.APPLE_APP_ID
+        self.event.notificationType = "TEST"
+        mismatch = ValueError("signed environment mismatch")
+        mismatch.status = Obj(name="INVALID_ENVIRONMENT")
+        self.sdk.verify_and_decode_notification.side_effect = [mismatch, self.event] * 2
+        self.assertTrue(iap.signed_notification(EVENT)["test"])
+        self.event.notificationType = "DID_RENEW"
+        self.rejected(503, iap.signed_notification, EVENT)
+        self.assertEqual(iap._verification_environments(), ("Sandbox",))
+        self.db.assert_not_called()
+
+    def test_renewal_binding_and_refund_require_valid_transaction(self):
+        self.event.data.signedRenewalInfo = "signed"
+        self.sdk.verify_and_decode_renewal_info.return_value = Obj(
+            environment="Sandbox", productId=iap.PRODUCT, originalTransactionId="different")
+        self.rejected(400, iap.signed_notification, EVENT)
+        self.event.data.signedRenewalInfo = None
+        self.event.data.signedTransactionInfo = None
+        self.rejected(400, iap.signed_notification, EVENT)
+        self.db.assert_not_called()
+
+
+class _LocalLedger(sqlite3.Cursor):
+    """Run the single-writer ledger SQL locally. PostgreSQL locking needs staging."""
+    def execute(self, sql, args=()):
+        return super().execute(sql.replace("%s", "?").replace(" FOR UPDATE", "")
+                               .replace("NOW()", "CURRENT_TIMESTAMP"), args)
+
+
+class TestVerifiedLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.addCleanup(self.conn.close)
+        self.conn.row_factory = sqlite3.Row
+        self.cur = self.conn.cursor(factory=_LocalLedger)
+        with patch.object(iap, "get_db") as db:
+            db.return_value.__enter__.return_value.cursor.return_value = self.cur
+            iap._schema()
+        self.tx = dict(environment="Sandbox", transaction_id="txn", original="orig",
+                       expires="2029-12-01", revoked=False, ownership="PURCHASED")
+
+    def apply(self, event, date, owned=True):
+        applied = iap._apply_lifecycle(self.cur, self.tx, event, date, "event-" + str(date))
+        if applied and owned:
+            iap._record(self.cur, "owner", self.tx, revoked_override=event in ("REFUND", "REVOKE"))
+        return applied
+
+    def revoked(self):
+        return self.cur.execute("SELECT revoked FROM circle_apple_subscription_transactions").fetchone()[0]
+
+    def blocked(self):
+        return bool(self.cur.execute("SELECT 1 FROM circle_apple_subscription_revocations").fetchone())
+
+    def test_only_strictly_newer_reversal_clears_known_refund(self):
+        self.assertTrue(self.apply("REFUND", 100))
+        self.assertTrue(self.blocked())
+        self.assertTrue(self.revoked())
+        self.assertFalse(self.apply("REFUND_REVERSED", 99))
+        self.assertFalse(self.apply("REFUND_REVERSED", 100))
+        self.assertFalse(self.apply("DID_RENEW", 101))
+        self.assertTrue(self.revoked())
+        self.assertTrue(self.apply("REFUND_REVERSED", 102))
+        self.assertFalse(self.blocked())
+        self.assertFalse(self.revoked())
+        self.assertFalse(self.apply("REFUND", 101))
+        self.assertFalse(self.revoked())
+        self.assertTrue(self.apply("REFUND", 103))
+        self.assertTrue(self.revoked())
+
+    def test_reversal_before_original_claim_blocks_late_refund(self):
+        self.assertTrue(self.apply("REFUND_REVERSED", 200, owned=False))
+        self.assertFalse(self.apply("REFUND", 100, owned=False))
+        self.assertFalse(self.blocked())
+        self.assertIsNone(self.cur.execute("SELECT 1 FROM circle_apple_subscription_transactions").fetchone())
+        self.assertTrue(self.apply("REFUND", 300, owned=False))
+        self.assertTrue(self.blocked())
+        self.assertTrue(self.apply("REFUND_REVERSED", 400, owned=False))
+        self.assertFalse(self.blocked())
+
+    def test_revoke_or_still_revoked_transaction_cannot_be_reversed(self):
+        self.assertTrue(self.apply("REVOKE", 10))
+        self.assertFalse(self.apply("REFUND_REVERSED", 20))
+        self.assertTrue(self.blocked())
+        self.assertTrue(self.revoked())
+        self.tx["transaction_id"] = "other"
+        self.tx["revoked"] = True
+        self.assertFalse(self.apply("REFUND_REVERSED", 30))
+        self.tx.update(ownership="FAMILY_SHARED", revoked=False)
+        self.assertFalse(self.apply("REFUND_REVERSED", 40))
+
+    def test_legacy_tombstone_and_malformed_event_are_fail_closed(self):
+        self.cur.execute("INSERT INTO circle_apple_subscription_revocations "
+                         "(environment,transaction_id,original_transaction_id,notification_uuid) "
+                         "VALUES ('Sandbox','txn','orig','old')")
+        self.assertFalse(self.apply("REFUND_REVERSED", 1))
+        self.assertTrue(self.blocked())
+        for date in (None, -1, True, "100"):
+            with self.assertRaises(HTTPException):
+                self.apply("REFUND_REVERSED", date)
+        self.assertTrue(self.blocked())
 
 
 if __name__ == "__main__":
