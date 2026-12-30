@@ -15,7 +15,8 @@ from uuid import UUID
 import httpx
 
 _SCHOOLS = ("ccs-school", "demo-school", "ptg-school", "schoolfront-school", "novus-school", "clg-school", "pstech-school",
-            "vivacity-school", "edana-school", "ondatasuite-school", "mcci-school", "captech-school")
+            "vivacity-school", "edana-school", "ondatasuite-school", "mcci-school", "captech-school",
+            "cpsi-school", "docunav-school", "resultant-school", "veracity-school", "learn-school")
 _ROLES = ("principal", "admin", "guardian", "student")
 _VOIP = {"voip-production": "api.push.apple.com",
          "voip-sandbox": "api.sandbox.push.apple.com"}
