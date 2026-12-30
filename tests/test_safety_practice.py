@@ -27,6 +27,11 @@ EDA = BASE + "/schools/edana-school"
 ODS = BASE + "/schools/ondatasuite-school"
 MCI = BASE + "/schools/mcci-school"
 CTS = BASE + "/schools/captech-school"
+CPS = BASE + "/schools/cpsi-school"
+DNV = BASE + "/schools/docunav-school"
+RSL = BASE + "/schools/resultant-school"
+VRC = BASE + "/schools/veracity-school"
+LRN = BASE + "/schools/learn-school"
 CLG = BASE + "/schools/clg-school"
 PST = BASE + "/schools/pstech-school"
 
@@ -83,6 +88,11 @@ class PracticeTests(unittest.TestCase):
                                              ODS: "@ondatasuite.test",
                                              MCI: "@mcci.test",
                                              CTS: "@captech.test",
+                                             CPS: "@cpsi.test",
+                                             DNV: "@docunav.test",
+                                             RSL: "@resultant.test",
+                                             VRC: "@veracity.test",
+                                             LRN: "@learn.test",
                                              PST: "@pstech.test"}[base]
         service.ALLOWED[sid][role] = service._digest(alias)
         token = service.SITES[sid][1] + uuid4().hex + uuid4().hex
@@ -258,6 +268,11 @@ class PracticeTests(unittest.TestCase):
                                      (ODS, "OnDataSuite", "ODS"),
                                      (MCI, "MCCi", "MCI"),
                                      (CTS, "Capitol Tech Solutions", "CTS"),
+                                     (CPS, "CPSI", "CPS"),
+                                     (DNV, "DocuNav Solutions", "DNV"),
+                                     (RSL, "Resultant", "RSL"),
+                                     (VRC, "Veracity", "VRC"),
+                                     (LRN, "Learn21", "LRN"),
                                      (PST, "PSTechGroup", "PST")]:
             for src, dst, mode in [("principal", "admin", "video"), ("guardian", "student", "audio")]:
                 with self.subTest(school=base, role=src):
@@ -266,12 +281,12 @@ class PracticeTests(unittest.TestCase):
                     handle = prefix + dst.title()
                     ready = self.client.get(base + "/calls/readiness", headers=sender).json()
                     self.assertEqual([v["handle"] for v in ready["contacts"]], [handle])
-                    for other in (CCS, DEMO, PTG, SF, NI, CLG, PST, VIV, EDA, ODS, MCI, CTS):
+                    for other in (CCS, DEMO, PTG, SF, NI, CLG, PST, VIV, EDA, ODS, MCI, CTS, CPS, DNV, RSL, VRC, LRN):
                         if other != base:
                             for auth in (sender, receiver):
                                 result = self.client.get(other + "/calls/incoming", headers=auth)
                                 self.assertEqual(result.status_code, 401)
-                    for wrong in ("CCS", "Demo", "PTG", "SF", "NI", "CLG", "PST", "VIV", "EDA", "ODS", "MCI", "CTS"):
+                    for wrong in ("CCS", "Demo", "PTG", "SF", "NI", "CLG", "PST", "VIV", "EDA", "ODS", "MCI", "CTS", "CPS", "DNV", "RSL", "VRC", "LRN"):
                         if wrong != prefix:
                             self.assertEqual(self.call(sender, "@" + wrong + dst.title(), base).status_code, 403)
                     invite = self.call(sender, "@" + handle, base, mode).json()
@@ -283,25 +298,26 @@ class PracticeTests(unittest.TestCase):
                     for auth in (sender, recipient):
                         self.assertEqual(self.client.post(BASE + "/practice/logout", headers=auth).status_code, 200)
                     self.assertEqual(self.client.get(path, headers=receiver).status_code, 401)
-        self.assertEqual(self.media.push.call_count, 18)
+        self.assertEqual(self.media.push.call_count, 28)
 
     def test_partner_login_wrong_domain_and_cutoff(self):
         path = BASE + "/practice/app-entry"
-        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech"):
+        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech", "cpsi", "docunav", "resultant", "veracity", "learn"):
             address = "student." + "d"*26 + "@" + name + ".test"
             service.ALLOWED[name + "-school"]["student"] = service._digest(address)
-        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech"):
+        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech", "cpsi", "docunav", "resultant", "veracity", "learn"):
             address = "student." + "b"*26 + "@" + name + ".test"
             self.assertEqual(self.client.post(path, json={"email": address}).status_code, 401)
         self.now = service.CUTOFF
-        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech"):
+        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech", "cpsi", "docunav", "resultant", "veracity", "learn"):
             address = "student." + "d"*26 + "@" + name + ".test"
             self.assertEqual(self.client.post(path, json={"email": address}).status_code, 401)
         self.post.assert_not_called()
 
     def test_partner_address_is_bound_to_assigned_school(self):
         for source, other in (("clg", "pstech"), ("pstech", "clg"),
-                              ("vivacity", "edana"), ("edana", "ondatasuite"), ("ondatasuite", "mcci"), ("mcci", "captech"), ("captech", "vivacity")):
+                              ("vivacity", "edana"), ("edana", "ondatasuite"), ("ondatasuite", "mcci"), ("mcci", "captech"), ("captech", "vivacity"),
+                              ("cpsi", "docunav"), ("docunav", "resultant"), ("resultant", "veracity"), ("veracity", "learn"), ("learn", "cpsi")):
             first = "guardian." + "a"*26 + "@" + source + ".test"
             second = "guardian." + "b"*26 + "@" + other + ".test"
             service.ALLOWED[source + "-school"]["guardian"] = service._digest(first)
