@@ -9,7 +9,7 @@ from database import get_db
 
 _ALLOWED = frozenset({
     "keepalive", "voice-push", "school-mail", "school-incident",
-    "school-escalation", "principal-alert", "school-broadcast", "school-test-live-media",
+    "school-escalation", "principal-alert", "school-broadcast", "school-test-live-media", "school-family-line",
 })
 
 def _key(name):

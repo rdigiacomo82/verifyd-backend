@@ -16,6 +16,7 @@ RING_SECONDS = 30
 
 
 class CallRequest(BaseModel, extra="forbid"):
+    family_call: bool = Field(default=False, strict=True)
     request_id: UUID
     recipient_id: str = Field(min_length=1, max_length=128)
     media: Literal["audio", "video"]
@@ -51,7 +52,10 @@ def native_call_enabled(school: str) -> bool:
 
 
 def actor(school: str, authorization: Optional[str] = Header(None),
-          device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session")):
+          device: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session"),
+          credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
+    if isinstance(credential, str) and credential:
+        fail(400, "ambiguous_session")
     if not native_call_enabled(school):
         fail(404, "not_found")
     if device:
@@ -133,12 +137,23 @@ def check_participants(cur, school, caller, recipient, room):
             fail(403, "response_room_membership_required")
 
 
+def check_row(cur, school, row):
+    if row.get("family_revision") is not None:
+        from trust_voice_family_line import verify
+        verify(cur, school, row)
+    else:
+        check_participants(cur, school, row["caller"], row["recipient"], row["response_room_id"])
+
+
 def public(row):
-    return {k: row[k] for k in ("id","media","response_room_id","state","expires_at")}
+    base = {k: row[k] for k in ("id","media","response_room_id","state","expires_at")}
+    if row.get("family_revision") is not None:
+        base["family_call"] = True
+    return base
 
 
 @router.get("/schools/{school}/calls/readiness")
-def direct_call_readiness(school: str, caller: str = Depends(actor)):
+def direct_call_readiness(school: str, caller: str = Depends(actor), family: bool = False):
     """Current authorization and registered destinations, not physical delivery proof."""
     from database import get_db
     from fastapi.responses import JSONResponse
@@ -147,6 +162,10 @@ def direct_call_readiness(school: str, caller: str = Depends(actor)):
     contacts = []
     with get_db() as conn:
         cur = conn.cursor()
+        if family:
+            from trust_voice_family_line import directory
+            from fastapi.encoders import jsonable_encoder
+            return JSONResponse(jsonable_encoder(directory(cur,school,caller)),headers={"Cache-Control":"no-store"})
         kind, _ = authorized_call_role(cur, school, caller)
         if kind != "admin":
             fail(403, "school_administrator_calling_required")
@@ -200,7 +219,11 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
     with get_db() as conn:
         cur = conn.cursor()
         recipient = body.recipient_id
-        if recipient.startswith("network:"):
+        family_ctx = None
+        if body.family_call:
+            from trust_voice_family_line import prepare
+            family_ctx = prepare(cur, school, caller, recipient, body)
+        elif recipient.startswith("network:"):
             from trust_voice_school_call_network import resolve
             recipient = resolve(cur,school,caller,recipient,body.response_room_id)
         elif recipient.startswith("@"):
@@ -211,7 +234,8 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
             if not result:
                 fail(403,"school_call_forbidden")
             recipient = str(result["id"])
-        check_participants(cur, school, caller, recipient, body.response_room_id)
+        if not body.family_call:
+            check_participants(cur, school, caller, recipient, body.response_room_id)
         schema(cur)
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (school + "/" + caller,))
         cur.execute("""SELECT count(*) AS n FROM verifyd_school_call_invites
@@ -230,6 +254,11 @@ def invite(school: str, body: CallRequest, tasks: BackgroundTasks, caller: str =
         row = cur.fetchone()
         if (row["recipient"],row["media"],row["response_room_id"]) != (
                 recipient,body.media,body.response_room_id):
+            fail(409, "request_id_conflict")
+        if created and family_ctx:
+            from trust_voice_family_line import attach
+            row = attach(cur,school,family_ctx,caller,body,row["id"])
+        elif (row.get("family_revision") is not None) != body.family_call:
             fail(409, "request_id_conflict")
         if created:
             from trust_voice_school_call_delivery import deliver
@@ -257,13 +286,20 @@ def respond(school: str, call_id: UUID, action: Literal["accept","decline","end"
             fail(403, "callee_required")
         state = {"accept":"accepted","decline":"declined","end":"ended"}[action]
         if action == "accept":
-            check_participants(cur, school, row["caller"],row["recipient"],row["response_room_id"])
+            check_row(cur,school,row)
         if row["state"] == state:
             return public(row)
         if action != "end" and (row["state"] != "ringing" or not row["fresh"]):
             fail(409, "invite_unavailable")
-        cur.execute("UPDATE verifyd_school_call_invites SET state=%s WHERE id=%s RETURNING *",
-                    (state,str(call_id)))
+        if row.get("family_revision") is not None:
+            cur.execute("""UPDATE verifyd_school_call_invites SET state=%s,
+                family_answered=CASE WHEN %s='accepted' THEN TRUE ELSE family_answered END,
+                family_until=CASE WHEN %s='ended' THEN clock_timestamp() ELSE family_until END,
+                family_cleanup=CASE WHEN %s='ended' AND state='accepted' THEN now() ELSE family_cleanup END
+                WHERE id=%s RETURNING *""",(state,state,state,state,str(call_id)))
+        else:
+            cur.execute("UPDATE verifyd_school_call_invites SET state=%s WHERE id=%s RETURNING *",
+                        (state,str(call_id)))
         updated = cur.fetchone()
         if action == "end" and row["state"] == "accepted":
             name = media_room_name(school, call_id, row["response_room_id"])
@@ -293,7 +329,9 @@ async def remove_participant(room, identity):
 
 @router.post("/schools/{school}/calls/{call_id}/media/connection")
 def media_connection(school: str, call_id: UUID, identity: str = Depends(call_actor),
-                     screen_share: bool = False):
+                     screen_share: bool = False,
+                     device_key: Optional[str] = Header(None,alias="X-VeriFYD-Call-Device"),
+                     capability: Optional[str] = Header(None,alias="X-VeriFYD-Family-Media")):
     from database import get_db
     from fastapi.responses import JSONResponse
     from livekit import api
@@ -309,7 +347,10 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
         row = cur.fetchone()
         if not row:
             fail(404, "active_school_call_required")
-        check_participants(cur, school, row["caller"], row["recipient"], row["response_room_id"])
+        check_row(cur,school,row)
+        family = row.get("family_revision") is not None
+        if family and row["media"]=="video" and isinstance(device_key,str) and device_key and capability!="1":
+            fail(403, "family_camera_update_required")
         if not _configured():
             fail(503, "school_call_media_unavailable")
         room_name = media_room_name(school,call_id,row["response_room_id"])
@@ -319,7 +360,7 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
         # administrators and any block before issuing this room-bound grant.
         # Only direct video clients may request the additional video source.
         # Keep legacy clients, audio, emergency rooms and screen audio unchanged.
-        if screen_share and row["media"] == "video" and row["response_room_id"] is None:
+        if not family and screen_share and row["media"] == "video" and row["response_room_id"] is None:
             sources.append("screen_share")
         grants = api.VideoGrants(room_join=True, room=room_name, can_subscribe=True,
                                  can_publish=True, can_publish_data=False, can_publish_sources=sources)
@@ -327,6 +368,8 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
                  .with_identity(participant).with_grants(grants)
                  .with_ttl(timedelta(seconds=30)).to_jwt())
         result = {"server_url": _livekit_url(), "participant_token": token}
+        if family:
+            result["family_call"] = True
         if screen_share:
             result["permissions"] = {"can_publish": True, "can_publish_sources": sources,
                                      "can_subscribe": True, "can_publish_data": False}
@@ -334,7 +377,7 @@ def media_connection(school: str, call_id: UUID, identity: str = Depends(call_ac
 
 
 @router.get("/schools/{school}/calls/incoming")
-def incoming_calls(school: str, identity: str = Depends(actor)):
+def incoming_calls(school: str, identity: str = Depends(actor), family: bool = False):
     """Read-only foreground browser discovery; not a push delivery receipt."""
     from database import get_db
     from fastapi.responses import JSONResponse
@@ -343,7 +386,10 @@ def incoming_calls(school: str, identity: str = Depends(actor)):
     with get_db() as conn:
         cur = conn.cursor()
         kind, _ = authorized_call_role(cur, school, identity)
-        if kind != "admin":
+        if family and kind in ("student","guardian"):
+            from trust_voice_family_line import require_test_school
+            require_test_school(cur,school)
+        elif family or kind != "admin":
             fail(403, "school_administrator_calling_required")
         cur.execute("SELECT to_regclass('verifyd_school_call_invites') AS registry")
         if (cur.fetchone() or {}).get("registry"):
@@ -353,7 +399,12 @@ def incoming_calls(school: str, identity: str = Depends(actor)):
                 ORDER BY expires_at ASC LIMIT 20""", (school, identity))
             for row in cur.fetchall():
                 try:
-                    check_participants(cur, school, row["caller"], identity, None)
+                    if family != (row.get("family_revision") is not None):
+                        continue
+                    if family:
+                        check_row(cur,school,row)
+                    else:
+                        check_participants(cur, school, row["caller"], identity, None)
                 except HTTPException as exc:
                     if exc.status_code == 403:
                         continue
@@ -377,10 +428,11 @@ def status(school: str, call_id: UUID, identity: str = Depends(call_actor), resp
         row = cur.fetchone()
         if not row:
             fail(404,"not_found")
-        check_participants(cur,school,row["caller"],row["recipient"],row["response_room_id"])
+        if row.get("family_revision") is None or row["state"] not in ("declined","ended"):
+            check_row(cur,school,row)
         result = public(row)
         # Optional display data must never break the existing call status contract.
-        if str(identity) == str(row["recipient"]) and row["state"] == "ringing" and row["response_room_id"] is None:
+        if not result.get("family_call") and str(identity) == str(row["recipient"]) and row["state"] == "ringing" and row["response_room_id"] is None:
             cur.execute("SAVEPOINT safety_caller_display")
             try:
                 cur.execute("""SELECT i.handle,i.display_name,m.role,s.school_name
