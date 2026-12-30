@@ -12,6 +12,7 @@ import re
 import threading
 import uuid
 from datetime import date
+from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Response
@@ -151,6 +152,26 @@ CATALOG = {
 # Every product starts disabled. Prices are versioned in immutable request lines.
 CART_MAX = 5
 IMAGE_RE = re.compile(r"^/static/rewards-shop/[a-zA-Z0-9_-]+\.(?:webp|png|jpg|jpeg)$")
+_APPROVED_IMAGE_DIR = Path(__file__).resolve().parent / "static" / "rewards-shop"
+
+
+def _approved_image_exists(image: str) -> bool:
+    """Only compare a request value to trusted directory entries; never use it as a path.
+
+    The operator reviews the photo and its rights separately. Reject directories,
+    symlinks (including links pointing inside the directory), and missing assets.
+    The directory is fixed by deployment, not selected by the request.
+    """
+    if not IMAGE_RE.fullmatch(image):
+        return False
+    try:
+        with os.scandir(_APPROVED_IMAGE_DIR) as entries:
+            for entry in entries:
+                if "/static/rewards-shop/" + entry.name == image:
+                    return entry.is_file(follow_symlinks=False)
+    except OSError:
+        return False
+    return False
 
 
 def _flag(name):
@@ -1093,8 +1114,7 @@ def inventory(sku: str,payload: Inventory,response: Response,authorization: str 
             fail(422,"premium_budget_review_required")
     elif payload.landed_cents>999:
         fail(422,"ordinary_reward_cost_cap")
-    from pathlib import Path
-    if not (Path(__file__).parent / payload.approved_image.lstrip("/")).is_file():
+    if not _approved_image_exists(payload.approved_image):
         fail(422,"approved_image_missing")
     with get_db() as conn:
         cur=conn.cursor()

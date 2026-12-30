@@ -1,5 +1,6 @@
 """No network, production auth or database; focused arithmetic/validation checks."""
 import sys, types, unittest, uuid, os
+from tempfile import TemporaryDirectory
 from datetime import datetime, timezone
 from cryptography.fernet import Fernet
 from pathlib import Path
@@ -60,6 +61,28 @@ class Tests(unittest.TestCase):
         self.assertTrue(all(max(d["cost_range_cents"]) < 1000 and d["moq"] <= 10 for sku,d in shop.CATALOG.items() if sku not in shop.PREMIUM_SKUS))
         self.assertEqual(set(shop.PREMIUM_SKUS),{"paddlezlam-pro-set","spikeball-standard-kit"})
         self.assertTrue(all(shop.CATALOG[s]["points"]==10000 for s in shop.PREMIUM_SKUS))
+    def test_approved_product_image_uses_fixed_directory_only(self):
+        with TemporaryDirectory() as root:
+            directory=Path(root)/"rewards-shop"
+            directory.mkdir()
+            (directory/"approved.jpg").write_bytes(b"fictional test asset")
+            (directory/"folder.png").mkdir()
+            (directory/"bad.txt").write_bytes(b"not a permitted image name")
+            external=Path(root)/"outside.jpg"
+            external.write_bytes(b"not in approved images")
+            (directory/"external.jpg").symlink_to(external)
+            (directory/"internal.jpg").symlink_to(directory/"approved.jpg")
+            with patch.object(shop,"_APPROVED_IMAGE_DIR",directory):
+                self.assertTrue(shop._approved_image_exists("/static/rewards-shop/approved.jpg"))
+                for image in ("/static/rewards-shop/absent.jpg", "/static/rewards-shop/folder.png",
+                    "/static/rewards-shop/external.jpg", "/static/rewards-shop/internal.jpg",
+                    "/static/rewards-shop/bad.txt", "/static/rewards-shop/../outside.jpg",
+                    "/static/rewards-shop/%2e%2e/outside.jpg", str(external), "approved.jpg",
+                    "/static/rewards-shop/approved.jpg?x=1"):
+                    with self.subTest(image=image):
+                        self.assertFalse(shop._approved_image_exists(image))
+            with patch.object(shop,"_APPROVED_IMAGE_DIR",Path(root)/"missing"):
+                self.assertFalse(shop._approved_image_exists("/static/rewards-shop/approved.jpg"))
     def test_strict_shipping_fingerprint_and_no_address_in_email(self):
         shipping=shop.Shipping(recipient="Fictional Adult",address1="123 Demo Lane",city="Example",state="NY",postal_code="11700")
         with patch.dict(os.environ,{shop.SHIPPING_FLAG:"1",shop.SHIPPING_KEY:Fernet.generate_key().decode()}):
