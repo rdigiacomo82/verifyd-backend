@@ -27,12 +27,18 @@ router=APIRouter(prefix="/trust-voice/school-safety",tags=["Supervised Child Ide
 _ready=False
 _lock=threading.Lock()
 
+def _pilot_enabled():
+    return os.getenv("VERIFYD_SAFETY_CHILD_ACTIVATION_ENABLED","0").strip().lower() in ("1","true","yes","on")
+
+def _activation_schools():
+    return {x.strip() for x in os.getenv("VERIFYD_SAFETY_CHILD_ACTIVATION_SCHOOL_IDS","").split(",") if x.strip()}
+
 def _require_pilot():
-    if os.getenv("VERIFYD_SAFETY_CHILD_ACTIVATION_ENABLED","0").strip().lower() not in ("1","true","yes","on"):
+    if not _pilot_enabled():
         raise HTTPException(503,detail={"error":"supervised_child_activation_not_enabled"})
 
 def _allowed_school(school_id: str):
-    allowed={x.strip() for x in os.getenv("VERIFYD_SAFETY_CHILD_ACTIVATION_SCHOOL_IDS","").split(",") if x.strip()}
+    allowed=_activation_schools()
     if not allowed or school_id not in allowed:
         raise HTTPException(403,detail={"error":"child_activation_school_not_authorized"})
 
@@ -63,6 +69,12 @@ def _schema():
             conn.cursor().execute("""ALTER TABLE verifyd_safety_child_activation ADD COLUMN IF NOT EXISTS approval_email_status TEXT NOT NULL DEFAULT 'pending'""")
             conn.cursor().execute("""ALTER TABLE verifyd_safety_child_activation ADD COLUMN IF NOT EXISTS approval_email_sent_at TIMESTAMPTZ""")
             conn.cursor().execute("""ALTER TABLE verifyd_safety_child_activation ADD COLUMN IF NOT EXISTS approval_email_attempts INTEGER NOT NULL DEFAULT 0""")
+            # NULL means a pre-existing activation. Never replay historical receipts.
+            conn.cursor().execute("""ALTER TABLE verifyd_safety_child_activation
+                ADD COLUMN IF NOT EXISTS completion_email_status TEXT,
+                ADD COLUMN IF NOT EXISTS completion_email_attempts INTEGER NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS completion_email_attempted_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS completion_email_sent_at TIMESTAMPTZ""")
         _ready=True
 
 def _digest(salt: str, code: str) -> str:
@@ -80,7 +92,7 @@ def _auto_activate_after_school_approval(school_id:str, request_ids:list[str]):
     if not request_ids:return {"activated":[],"confirmation_required":[]}
     completed=[];fallback=[]
     for rid in request_ids:
-        created=None;parent_email=None
+        created=None
         with get_db() as conn:
             cur=conn.cursor()
             cur.execute("""SELECT r.request_id,r.school_id,r.guardian_id,r.status,r.suggested_handle,
@@ -135,23 +147,66 @@ def _auto_activate_after_school_approval(school_id:str, request_ids:list[str]):
                 (school_id,child_id,guardian_id,verified_by) VALUES(%s,%s,%s,%s)""",
                 (school_id,child_id,gid,row["verified_by"]))
             cur.execute("""UPDATE verifyd_safety_child_activation
-                SET child_identity_id=%s,activated_at=NOW()
+                SET child_identity_id=%s,activated_at=NOW(),completion_email_status='pending'
                 WHERE request_id=%s AND activated_at IS NULL""",(child_id,rid))
             _audit(cur,school_id,str(row["verified_by"]),"supervised_child_created_with_prior_parent_consent",rid)
             created={"request_id":rid,"handle":"@"+row["suggested_handle"],
                      "identity_status":"supervised_child"}
-            parent_email=row["email_lower"]
         if created:
             completed.append(created)
-            _send({"from":f"{FROM_NAME} <{FROM_ADDRESS}>","to":[parent_email],
-                   "subject":"VeriFYD Safety — supervised child registration completed",
-                   "html":"<p>Following verified school approval and your original supervised-account consent, "
-                   "the requested child handle "+html.escape(created["handle"])+
-                   " has been created as a restricted supervised identity.</p>"
-                   "<p>Sign in to VeriFYD Safety to view your family dashboard. "
-                   "This account cannot independently sign in, call, or message. "
-                   "Emergency alert delivery is not enabled.</p>"})
     return {"activated":completed,"confirmation_required":fallback}
+
+
+def _notify_completion(school_id, request_ids):
+    """Send one receipt per guardian batch. A retry never creates accounts."""
+    if not request_ids:
+        return {"status":"not_needed","sent":False}
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT a.request_id,a.guardian_id,g.email_lower,
+                a.completion_email_status,a.completion_email_attempts,
+                (a.completion_email_attempted_at>NOW()-INTERVAL '10 minutes') AS recent
+            FROM verifyd_safety_child_activation a
+            JOIN verifyd_identities g ON g.id=a.guardian_id AND g.email_verified AND g.status='active'
+            JOIN verifyd_safety_training_guardians t ON t.school_id=a.school_id
+              AND t.child_id=a.child_identity_id AND t.guardian_id=a.guardian_id
+            WHERE a.school_id=%s AND a.request_id=ANY(%s)
+              AND a.activated_at IS NOT NULL AND a.completion_email_status IS NOT NULL
+            ORDER BY a.request_id FOR UPDATE OF a""",(school_id,request_ids))
+        rows=cur.fetchall()
+        if len(rows)!=len(request_ids) or len({r["guardian_id"] for r in rows})!=1:
+            return {"status":"unavailable","sent":False}
+        pending=[r for r in rows if r["completion_email_status"]!="sent"]
+        if not pending:
+            return {"status":"already_sent","sent":True}
+        if any(r["completion_email_status"]=="sending" and r["recent"] for r in pending):
+            return {"status":"sending","sent":False}
+        if any(r["completion_email_attempts"]>=5 for r in pending):
+            return {"status":"retry_limit","sent":False}
+        ids=[r["request_id"] for r in pending]
+        cur.execute("""UPDATE verifyd_safety_child_activation
+            SET completion_email_status='sending', completion_email_attempted_at=NOW(),
+                completion_email_attempts=completion_email_attempts+1
+            WHERE school_id=%s AND request_id=ANY(%s)
+            RETURNING completion_email_attempted_at""",(school_id,ids))
+        attempt=cur.fetchone()["completion_email_attempted_at"]
+    sent=_send({"from":f"{FROM_NAME} <{FROM_ADDRESS}>","to":[pending[0]["email_lower"]],
+        "subject":"VeriFYD Safety — supervised child registration completed",
+        "html":'<p>Your school approved the supervised account registration. '
+               'Sign in to <a href="https://vfvid.com/Safety">VeriFYD Safety</a> '
+               'with your verified guardian account to review your family dashboard.</p>'
+               '<p>Supervised accounts cannot independently sign in, call, or message. '
+               'Emergency delivery is not enabled.</p>'})
+    status="sent" if sent else "failed"
+    with get_db() as conn:
+        conn.cursor().execute("""UPDATE verifyd_safety_child_activation
+            SET completion_email_status=%s,
+                completion_email_sent_at=CASE WHEN %s THEN NOW() ELSE NULL END
+            WHERE school_id=%s AND request_id=ANY(%s)
+              AND completion_email_attempted_at=%s AND completion_email_status='sending'""",
+            (status,sent,school_id,ids,attempt))
+    return {"status":status,"sent":bool(sent),"requested_children":len(ids)}
+
 
 def _notify_parent_after_approval(school_id:str, request_ids:list[str]):
     """Send one informational guardian email after a committed school approval."""
@@ -236,12 +291,13 @@ def verify_child(school_id:str,request_id:str,payload:SchoolVerify,
             WHERE request_id=%s""",(aid,request_id))
         _audit(cur,school_id,aid,"child_identity_independently_verified",request_id)
     automatic=_auto_activate_after_school_approval(school_id,[request_id])
-    delivery=_notify_parent_after_approval(school_id,automatic["confirmation_required"]) if automatic["confirmation_required"] else {"status":"not_needed","sent":False}
+    completion=_notify_completion(school_id,[x["request_id"] for x in automatic["activated"]])
+    delivery=_notify_parent_after_approval(school_id,automatic["confirmation_required"]) if automatic["confirmation_required"] else completion
     return {"ok":True,"verified":True,
             "activated":bool(automatic["activated"]),
             "automatic_activation":automatic,
             "guardian_confirmation_required":bool(automatic["confirmation_required"]),
-            "parent_approval_email":delivery}
+            "parent_completion_email":completion,"parent_approval_email":delivery}
 
 
 class FamilyBatchItem(BaseModel):
@@ -297,12 +353,13 @@ def verify_family_batch(school_id:str,payload:FamilyBatchVerify,
                 WHERE request_id=%s""",(aid,item.request_id))
             _audit(cur,school_id,aid,"child_identity_independently_verified",item.request_id)
     automatic=_auto_activate_after_school_approval(school_id,request_ids)
-    delivery=_notify_parent_after_approval(school_id,automatic["confirmation_required"]) if automatic["confirmation_required"] else {"status":"not_needed","sent":False}
+    completion=_notify_completion(school_id,[x["request_id"] for x in automatic["activated"]])
+    delivery=_notify_parent_after_approval(school_id,automatic["confirmation_required"]) if automatic["confirmation_required"] else completion
     return {"ok":True,"verified_request_ids":request_ids,
             "verified_count":len(request_ids),"activated_count":len(automatic["activated"]),
             "automatic_activation":automatic,
             "guardian_email_confirmation_required":bool(automatic["confirmation_required"]),
-            "parent_approval_email":delivery,
+            "parent_completion_email":completion,"parent_approval_email":delivery,
             "emergency_delivery_active":False}
 
 class ApprovalEmailRetry(BaseModel):
@@ -317,7 +374,18 @@ def retry_parent_approval_email(school_id:str,payload:ApprovalEmailRetry,
         _school_admin(cur,school_id,str(actor["id"]))
     if len(set(payload.request_ids))!=len(payload.request_ids):
         raise HTTPException(422,detail={"error":"duplicate_request_ids"})
-    return {"ok":True,"parent_approval_email":_notify_parent_after_approval(school_id,payload.request_ids)}
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT request_id,guardian_id,activated_at FROM verifyd_safety_child_activation
+            WHERE school_id=%s AND request_id=ANY(%s)""",(school_id,payload.request_ids))
+        rows=cur.fetchall()
+    if len(rows)!=len(payload.request_ids) or len({r["guardian_id"] for r in rows})!=1:
+        raise HTTPException(404,detail={"error":"activation_requests_unavailable"})
+    activated=[r["request_id"] for r in rows if r["activated_at"]]
+    waiting=[r["request_id"] for r in rows if not r["activated_at"]]
+    completion=_notify_completion(school_id,activated)
+    approval=_notify_parent_after_approval(school_id,waiting) if waiting else completion
+    return {"ok":True,"parent_approval_email":approval,"parent_completion_email":completion}
 
 @router.get("/family/child-activation/status")
 def my_activation_status(authorization:Optional[str]=Header(default=None)):
@@ -348,7 +416,7 @@ def request_activation_code(authorization:Optional[str]=Header(default=None)):
             raise HTTPException(403,detail={"error":"active_verified_guardian_required"})
         cur.execute("""SELECT 1 FROM verifyd_safety_child_activation a
             JOIN verifyd_safety_family_intake r ON r.request_id=a.request_id
-            WHERE r.guardian_id=%s AND r.status='reviewed' AND a.activated_at IS NULL AND r.school_id=ANY(%s) LIMIT 1""",(gid, list({x.strip() for x in os.getenv("VERIFYD_SAFETY_CHILD_ACTIVATION_SCHOOL_IDS","").split(",") if x.strip()})))
+            WHERE r.guardian_id=%s AND r.status='reviewed' AND a.activated_at IS NULL AND r.school_id=ANY(%s) LIMIT 1""",(gid, list(_activation_schools())))
         if not cur.fetchone():
             raise HTTPException(409,detail={"error":"no_verified_child_ready"})
         cur.execute("SELECT sent_at FROM verifyd_safety_child_activation_codes WHERE guardian_id=%s FOR UPDATE",(gid,))
@@ -460,21 +528,19 @@ def activate_children(payload:ActivateChildren,authorization:Optional[str]=Heade
                (school_id,child_id,guardian_id,verified_by) VALUES(%s,%s,%s,%s)""",
                (req["school_id"],child_id,gid,req["verified_by"]))
             cur.execute("""UPDATE verifyd_safety_child_activation
-               SET child_identity_id=%s,activated_at=NOW()
+               SET child_identity_id=%s,activated_at=NOW(),completion_email_status='pending'
                WHERE request_id=%s""",(child_id,req["request_id"]))
             _audit(cur,req["school_id"],gid,"supervised_child_identity_created",req["request_id"])
             created.append({"request_id":req["request_id"],"handle":"@"+req["suggested_handle"],
                             "identity_status":"supervised_child"})
     # Send informational receipts after commit, never child credentials.
     delivery=[]
-    for item in created:
-        sent=_send({"from":f"{FROM_NAME} <{FROM_ADDRESS}>","to":[email],
-                    "subject":"VeriFYD Safety — supervised child account created",
-                    "html":"<p>A supervised child account for "+html.escape(item["handle"])+
-                           " was created following school verification and your confirmation.</p>"+
-                           "<p>The child cannot independently sign in, receive calls, send messages or appear in public lookup. "+
-                           "School access and policy acknowledgments remain separately controlled.</p>"})
-        delivery.append({"handle":item["handle"],"confirmation_email_sent":sent})
+    for school_id in sorted({r["school_id"] for r in requests}):
+        ids=[r["request_id"] for r in requests if r["school_id"]==school_id]
+        receipt=_notify_completion(school_id,ids)
+        for item in created:
+            if item["request_id"] in ids:
+                delivery.append({"handle":item["handle"],"confirmation_email_sent":receipt["sent"]})
     return {"ok":True,"children":created,"confirmations":delivery,
             "global_handles_reserved":True,
             "school_memberships_created":True,
@@ -491,6 +557,7 @@ def school_activation_status(school_id:str,authorization:Optional[str]=Header(de
         cur.execute("""SELECT r.request_id,r.suggested_handle,r.child_label,
             guardian.handle AS guardian_handle,a.verified_at,a.activated_at,
             a.approval_email_status,a.approval_email_sent_at,a.approval_email_attempts,
+            a.completion_email_status,a.completion_email_sent_at,a.completion_email_attempts,
             child.handle AS global_child_handle,child.status AS identity_status
             FROM verifyd_safety_family_intake r
             JOIN verifyd_identities guardian ON guardian.id=r.guardian_id
@@ -524,8 +591,8 @@ def activation_readiness(school_id:str,authorization:Optional[str]=Header(defaul
             WHERE a.school_id=%s AND a.guardian_id=%s AND a.activated_at IS NOT NULL""",(school_id,gid))
         activated=int(cur.fetchone()["n"])
         school_ack=_school_accepted(cur,school_id) if approved else False
-    enabled=os.getenv("VERIFYD_SAFETY_CHILD_ACTIVATION_ENABLED","0").lower().strip() in ("1","true","yes","on")
-    allowed={x.strip() for x in os.getenv("VERIFYD_SAFETY_CHILD_ACTIVATION_SCHOOL_IDS","").split(",") if x.strip()}
+    enabled=_pilot_enabled()
+    allowed=_activation_schools()
     return {"ok":True,"pilot_enabled_for_school":bool(enabled and school_id in allowed),
             "approved_school":approved,"school_acknowledgment_recorded":school_ack,
             "guardian_email_verified":bool(identity and identity["email_verified"]),

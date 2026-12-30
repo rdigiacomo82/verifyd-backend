@@ -289,15 +289,12 @@ def retry_owner_notifications(authorization: Optional[str] = Header(default=None
     _application_schema()
     with get_db() as conn:
         cur = conn.cursor()
-        # Includes pending applications from before the email feature was added.
-        cur.execute("""INSERT INTO verifyd_safety_school_application_notifications (application_id)
-            SELECT a.application_id FROM verifyd_safety_school_applications a
-            WHERE a.status='pending'
-            ON CONFLICT(application_id) DO NOTHING""")
+        # Only recover explicit outbox entries. No historical application backfill.
         cur.execute("""SELECT n.application_id
             FROM verifyd_safety_school_application_notifications n
             JOIN verifyd_safety_school_applications a USING(application_id)
-            WHERE a.status='pending' AND n.status IN ('pending','failed')
+            WHERE a.status='pending' AND (n.status IN ('pending','failed')
+                OR (n.status='sending' AND n.last_attempt_at<NOW()-INTERVAL '10 minutes'))
             ORDER BY a.submitted_at LIMIT 20""")
         ids = [row["application_id"] for row in cur.fetchall()]
     counts = {"accepted_by_provider": 0, "failed": 0, "already_sent_or_in_progress": 0}
@@ -396,12 +393,9 @@ def retry_principal_decision_notifications(authorization: Optional[str] = Header
     _application_schema()
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""INSERT INTO verifyd_safety_school_decision_notifications (application_id,decision)
-            SELECT application_id,status FROM verifyd_safety_school_applications
-            WHERE status IN ('approved','rejected')
-            ON CONFLICT(application_id) DO NOTHING""")
         cur.execute("""SELECT application_id FROM verifyd_safety_school_decision_notifications
             WHERE status IN ('pending','failed')
+               OR (status='sending' AND last_attempt_at<NOW()-INTERVAL '10 minutes')
             ORDER BY application_id LIMIT 20""")
         ids = [row["application_id"] for row in cur.fetchall()]
     results = {"accepted_by_provider":0,"failed":0,"already_sent_or_in_progress":0}
@@ -423,6 +417,25 @@ def submit_school_application(payload: SchoolApplication, authorization: Optiona
         raise HTTPException(422, detail={"error": "valid_official_email_required"})
     with get_db() as conn:
         cur = conn.cursor()
+        # Serialize lookup and creation per applicant. A retry after a lost
+        # response should return the first receipt, even at the pending limit.
+        fields = (applicant_id,school_name,payload.district_name.strip(),
+                  payload.school_address.strip(),payload.school_website.strip(),
+                  payload.official_email.strip().lower(),payload.principal_name.strip(),
+                  payload.backup_handle.strip().lstrip("@"),payload.reason.strip(),callback)
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
+                    ("safety_application:"+applicant_id,))
+        cur.execute("""SELECT application_id FROM verifyd_safety_school_applications
+           WHERE status='pending' AND applicant_id=%s AND school_name=%s
+             AND district_name=%s AND school_address=%s AND school_website=%s
+             AND official_email=%s AND principal_name=%s AND requested_backup_handle=%s
+             AND application_reason=%s AND emergency_callback IS NOT DISTINCT FROM %s
+           ORDER BY submitted_at LIMIT 1""", fields)
+        existing = cur.fetchone()
+        if existing:
+            return {"ok":True, "application_id":existing["application_id"],
+                    "status":"pending_owner_review", "duplicate":True,
+                    "school_access_granted":False, "emergency_alerts_active":False}
         cur.execute("""SELECT COUNT(*) AS pending FROM verifyd_safety_school_applications
             WHERE applicant_id=%s AND status='pending'""", (applicant_id,))
         if int(cur.fetchone()["pending"]) >= 2:
@@ -436,10 +449,7 @@ def submit_school_application(payload: SchoolApplication, authorization: Optiona
            (application_id,applicant_id,school_name,district_name,school_address,
             school_website,official_email,principal_name,requested_backup_handle,application_reason,emergency_callback)
            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-           (application_id,applicant_id,school_name,payload.district_name.strip(),
-            payload.school_address.strip(),payload.school_website.strip(),
-            payload.official_email.strip().lower(),payload.principal_name.strip(),
-            payload.backup_handle.strip().lstrip("@"),payload.reason.strip(),callback))
+           (application_id,*fields))
         _audit(cur, "pending_application", applicant_id, "school_application_submitted", application_id)
         cur.execute("""INSERT INTO verifyd_safety_school_application_notifications (application_id)
             VALUES(%s) ON CONFLICT(application_id) DO NOTHING""", (application_id,))

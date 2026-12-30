@@ -18,11 +18,16 @@ class SchoolCommsContracts(unittest.TestCase):
         self.assertIn("_school_admin(cur,school_id",s)
         self.assertIn("_eligible(cur,school_id)",s)
         self.assertIn("push_sent",s)
-        self.assertIn("_BLOCKED",s)
+        self.assertIn("_validate_copy(payload)",s)
+        self.assertIn("_validate_copy(edit)",inspect.getsource(c._mutate_scheduled))
+        for phrase in c._BLOCKED:
+            with self.subTest(phrase=phrase),self.assertRaises(HTTPException) as raised:
+                c._validate_copy(c.PostInput(title="Friday",body="Update "+phrase.upper()))
+            self.assertEqual(raised.exception.status_code,422)
         self.assertNotIn("send_push",s)
 
     def test_every_staff_operation_checks_school_auth(self):
-        for fn in (c.create_post,c.staff_posts,c.set_student_group,c.attach,c.staff_download):
+        for fn in (c.create_post,c._mutate_scheduled,c.staff_posts,c.set_student_group,c.attach,c.staff_download):
             self.assertIn("_school_admin(cur,school_id",inspect.getsource(fn))
 
     def test_guardian_access_filters_current_authority(self):

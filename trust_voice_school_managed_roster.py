@@ -565,6 +565,7 @@ def approve_managed_school_enrollment(
         if len(pending) != len(refs):
             raise HTTPException(404, detail={"error": "one_or_more_students_not_staged"})
         electronic_claims = {}
+        ready_notices = []
         for item in payload.approvals:
             row = pending[item.local_ref.strip().lower()]
             if row["student_identity_id"] or row["enrollment_status"] != "staged":
@@ -669,6 +670,7 @@ def approve_managed_school_enrollment(
                     (str(actor["id"]),guardian_id,school_id,row["local_ref"]))
                 from trust_voice_school_auto_routing import sync_approved_guardian_route
                 sync_approved_guardian_route(cur,school_id,student_id,str(actor["id"]))
+                ready_notices.append((guardian_id,ack["guardian_email"],student_id))
                 _audit(cur,school_id,str(actor["id"]),"electronic_guardian_school_approved",row["local_ref"])
             _audit(cur,school_id,str(actor["id"]),"managed_student_enrollment_approved",
                    row["local_ref"]+":"+item.method)
@@ -677,7 +679,10 @@ def approve_managed_school_enrollment(
                             "status":"school_approved"})
         _audit(cur,school_id,str(actor["id"]),
                "managed_school_roster_group_approved",str(len(created)))
+        from trust_voice_school_guardian_ready import queue_approvals
+        notices=queue_approvals(cur,school_id,ready_notices)
     return {"ok":True,"school_managed_enrollment":True,"approved":len(created),
+            "guardian_ready_emails_queued":notices,
             "students":created,"ordinary_voice_login_enabled":False,
             "guardian_accounts_created":guardian_accounts_created,
             "electronically_verified_guardian_links_approved":len(electronic_claims),

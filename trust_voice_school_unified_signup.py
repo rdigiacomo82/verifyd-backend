@@ -16,6 +16,8 @@ from trust_voice_identity import (_require_enabled as _voice_enabled,
     _validate_handle,_validate_display_name,_ensure_identity_schema,_now_iso)
 from trust_voice_school_family_onboarding import (_schema as _family_schema,
     _availability)
+from trust_voice_school_child_activation import _pilot_enabled, _activation_schools
+from trust_voice_school_safety_consents import _consent_schema, _school_accepted, POLICY_VERSION
 from trust_voice_school_safety_training import _enabled as _school_enabled, _audit
 
 router=APIRouter(prefix="/trust-voice/school-safety",tags=["Unified Family Registration"])
@@ -39,14 +41,23 @@ class UnifiedFamilyApplication(BaseModel):
 def open_schools():
     if not _school_enabled():
         raise HTTPException(503,detail={"error":"school_registration_not_enabled"})
+    schools = sorted(_activation_schools()) if _pilot_enabled() else []
+    if not schools:
+        return {"ok":True,"schools":[],"student_accounts_not_activated":True}
     _family_schema()
+    _consent_schema()
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT DISTINCT s.school_id,s.school_name
             FROM verifyd_safety_training_schools s
             JOIN verifyd_safety_school_applications a
               ON a.school_id=s.school_id AND a.status='approved'
-            ORDER BY s.school_name LIMIT 100""")
+            JOIN verifyd_safety_training_signoffs x ON x.school_id=s.school_id
+            JOIN verifyd_safety_training_members m ON m.school_id=x.school_id
+              AND m.identity_id=x.actor_id AND m.role='principal'
+            WHERE s.school_id=ANY(%s) AND x.kind='school' AND x.subject_id=''
+              AND x.policy_version=%s AND x.revoked_at IS NULL
+            ORDER BY s.school_name LIMIT 100""",(schools,POLICY_VERSION))
         rows=[dict(x) for x in cur.fetchall()]
     return {"ok":True,"schools":rows,"student_accounts_not_activated":True}
 
@@ -58,6 +69,8 @@ def register_family(payload:UnifiedFamilyApplication):
         raise HTTPException(503,detail={"error":"school_registration_not_enabled"})
     if not payload.parental_authority_acknowledged:
         raise HTTPException(422,detail={"error":"parental_authority_confirmation_required"})
+    if not _pilot_enabled() or payload.school_id not in _activation_schools():
+        raise HTTPException(404,detail={"error":"school_not_accepting_applications"})
     email=payload.email.strip().lower()
     if not is_valid_email(email):
         raise HTTPException(400,detail={"error":"invalid_email"})
@@ -78,13 +91,14 @@ def register_family(payload:UnifiedFamilyApplication):
         raise HTTPException(403,detail={"error":"invalid_parent_email_code"})
     _ensure_identity_schema()
     _family_schema()
+    _consent_schema()
     identity_id="vfyd_usr_"+uuid.uuid4().hex
     ids=[]
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("""SELECT 1 FROM verifyd_safety_school_applications
             WHERE school_id=%s AND status='approved' LIMIT 1""",(payload.school_id,))
-        if not cur.fetchone():
+        if not cur.fetchone() or not _school_accepted(cur,payload.school_id):
             raise HTTPException(404,detail={"error":"school_not_accepting_applications"})
         # Serialize family handles against other unified school applications.
         # Database unique constraints also protect all global /voice identities.
