@@ -21,6 +21,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
+import trust_point_credits as credits
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 from trust_voice_ranks import _schema as ensure_rank_schema, enabled as rank_enabled
@@ -213,9 +214,7 @@ def start(payload: Start, authorization: Optional[str] = Header(default=None)):
     required = max(GAMES[payload.game]["unlock"], LEVEL_MINIMUMS[payload.level])
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT COALESCE(SUM(points),0) AS points FROM verifyd_circle_rank_awards
-            WHERE identity_id=%s""", (user,))
-        points = int(cur.fetchone()["points"])
+        points = credits.score(cur, user)
         if points < required:
             raise HTTPException(403, detail={"error": "mission_locked", "required_points": required})
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_circle_ranked_mission_sessions
@@ -267,7 +266,7 @@ def answer(session_id: str, payload: Answer, authorization: Optional[str] = Head
                 step=%s,correct_count=%s,step_token=%s,
                 completed_at=CASE WHEN %s THEN NOW() ELSE NULL END
                 WHERE session_id=%s""",(index+1,score,next_token,done,session_id))
-        awarded = 0
+        awarded = pending = 0
         already_earned = False
         passed = done and score >= 3
         if passed:
@@ -278,12 +277,13 @@ def answer(session_id: str, payload: Answer, authorization: Optional[str] = Head
                 ON CONFLICT DO NOTHING RETURNING award_id""",
                 (str(uuid.uuid4()),user,challenge,LEVEL_POINTS[row["level"]],
                  f"ranked-mission-session:{session_id}"))
-            awarded = LEVEL_POINTS[row["level"]] if cur.fetchone() else 0
-            already_earned = awarded == 0
+            already_earned = cur.fetchone() is None
+            if not already_earned:
+                awarded, pending = credits.schedule(cur, user, 'rank', challenge, LEVEL_POINTS[row["level"]])
     return {"correct": is_correct, "explanation": current["explanation"],
             "completed": done, "passed": bool(passed), "correct_count": score,
             "total_steps": 4, "next_step_token": None if done else next_token,
             "next_question": None if done else _public_question(questions[index+1],index+1),
-            "points_added": awarded, "already_earned": already_earned,
-            "rank_updated": bool(awarded),
+            "points_added": awarded, "points_pending": pending, "already_earned": already_earned,
+            "rank_updated": bool(awarded or pending),
             "note": "Rank points reward an educational challenge, not medical or identity verification."}
