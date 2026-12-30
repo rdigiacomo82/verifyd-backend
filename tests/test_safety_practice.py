@@ -20,6 +20,8 @@ BASE = "/trust-voice/school-safety"
 DEMO = BASE + "/schools/demo-school"
 CCS = BASE + "/schools/ccs-school"
 PTG = BASE + "/schools/ptg-school"
+SF = BASE + "/schools/schoolfront-school"
+NI = BASE + "/schools/novus-school"
 
 
 class LocalDB:
@@ -67,7 +69,8 @@ class PracticeTests(unittest.TestCase):
 
     def login(self, role, base=DEMO):
         sid = base.rsplit("/", 1)[-1]
-        alias = role + "." + "a"*26 + {DEMO: "@school-demo.test", CCS: "@ccs.test", PTG: "@ptg.test"}[base]
+        alias = role + "." + "a"*26 + {DEMO: "@school-demo.test", CCS: "@ccs.test", PTG: "@ptg.test",
+                                             SF: "@schoolfront.test", NI: "@novus.test"}[base]
         service.ALLOWED[sid][role] = service._digest(alias)
         token = service.SITES[sid][1] + uuid4().hex + uuid4().hex
         self.post.return_value = Mock(status_code=200)
@@ -233,4 +236,46 @@ class PracticeTests(unittest.TestCase):
             self.assertEqual(self.client.post(endpoint, json={"email": email}).status_code, 401)
         self.now = service.CUTOFF
         self.assertEqual(self.client.post(endpoint, json={"email": address}).status_code, 401)
+        self.post.assert_not_called()
+
+    def test_partner_calls_and_school_isolation(self):
+        for base, label, prefix in [(SF, "SchoolFront", "SF"), (NI, "Novus Insight", "NI")]:
+            for src, dst, mode in [("principal", "admin", "video"), ("guardian", "student", "audio")]:
+                with self.subTest(school=base, role=src):
+                    sender, caller, _, _ = self.bind(src, base, "voip-production")
+                    recipient, receiver, _, _ = self.bind(dst, base)
+                    handle = prefix + dst.title()
+                    ready = self.client.get(base + "/calls/readiness", headers=sender).json()
+                    self.assertEqual([v["handle"] for v in ready["contacts"]], [handle])
+                    for other in (CCS, DEMO, PTG, SF, NI):
+                        if other != base:
+                            for auth in (sender, receiver):
+                                result = self.client.get(other + "/calls/incoming", headers=auth)
+                                self.assertEqual(result.status_code, 401)
+                    for wrong in ("CCS", "Demo", "PTG", "SF", "NI"):
+                        if wrong != prefix:
+                            self.assertEqual(self.call(sender, "@" + wrong + dst.title(), base).status_code, 403)
+                    invite = self.call(sender, "@" + handle, base, mode).json()
+                    self.assertEqual(invite["caller_school"], label + " Practice School")
+                    path = base + "/calls/" + invite["id"]
+                    self.assertEqual(self.client.post(path + "/accept", headers=receiver).status_code, 200)
+                    self.assertEqual(self.client.post(path + "/media/connection", headers=caller).status_code, 200)
+                    self.assertEqual(self.client.post(path + "/end", headers=caller).status_code, 200)
+                    for auth in (sender, recipient):
+                        self.assertEqual(self.client.post(BASE + "/practice/logout", headers=auth).status_code, 200)
+                    self.assertEqual(self.client.get(path, headers=receiver).status_code, 401)
+        self.assertEqual(self.media.push.call_count, 4)
+
+    def test_partner_login_wrong_domain_and_cutoff(self):
+        path = BASE + "/practice/app-entry"
+        for name in ("schoolfront", "novus"):
+            address = "student." + "d"*26 + "@" + name + ".test"
+            service.ALLOWED[name + "-school"]["student"] = service._digest(address)
+        for name in ("schoolfront", "novus"):
+            address = "student." + "b"*26 + "@" + name + ".test"
+            self.assertEqual(self.client.post(path, json={"email": address}).status_code, 401)
+        self.now = service.CUTOFF
+        for name in ("schoolfront", "novus"):
+            address = "student." + "d"*26 + "@" + name + ".test"
+            self.assertEqual(self.client.post(path, json={"email": address}).status_code, 401)
         self.post.assert_not_called()

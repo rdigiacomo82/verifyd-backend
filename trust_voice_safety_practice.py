@@ -1,4 +1,4 @@
-"""Time-limited direct calls between paired devices in three synthetic Safety schools.
+"""Time-limited direct calls between paired devices in synthetic Safety schools.
 
 Mount before school_live_comms_router. Every school path is literal. No ordinary
 identity, school, enrollment, delivery, messaging or alert table is consulted.
@@ -22,13 +22,23 @@ import trust_voice_practice_media as media
 router = APIRouter(prefix="/trust-voice/school-safety", include_in_schema=False)
 CUTOFF = int(datetime(2027, 1, 21, 5, tzinfo=timezone.utc).timestamp())
 SITES = {
+    "schoolfront-school": ("https://schoolfront-safety.vfvid.com", "schoolfront_", "SF", "SchoolFront Practice School"),
+    "novus-school": ("https://novus-safety.vfvid.com", "novus_", "NI", "Novus Insight Practice School"),
     "ptg-school": ("https://ptg-safety.vfvid.com", "ptg_", "PTG", "PTG Practice School"),
     "demo-school": ("https://school-demo.vfvid.com", "schooldemo_", "Demo", "VeriFYD Practice School"),
     "ccs-school": ("https://ccs-safety.vfvid.com", "ccs_", "CCS", "CCS Practice School"),
 }
-# SHA-256 of the twelve randomly generated high-entropy access addresses.
+# SHA-256 of the randomly generated high-entropy access addresses.
 # The corresponding site's active account and expiry are also mandatory.
-ALLOWED = {'ptg-school': {'admin': '2f60cfdf7115d7efb75913adeb1206f2cac90c3ace9bcdc4bce96bff441a1a0a',
+ALLOWED = {'schoolfront-school': {'admin': '6ec9f44250aceae668a63f1e43af3346ab34fc9e76237805ee5ce940d68aca84',
+                      'guardian': '0c62ea8f5c743bf477996ea0be5e1148c73521c663341d7633355313f7803c43',
+                      'principal': '86b086e08c31eac4d0513c0809f53e4647e64b25936f56bb09b90b87b56e9971',
+                      'student': 'dae09fc72600ff7b3e5832b4b22838a412e50cdf86583300febfe9211edb1ce2'},
+ 'novus-school': {'admin': 'c88fbb2a24460aabfdf29259d50c10fd4e6b716c97312c2fe6dcdc83bf719e09',
+                      'guardian': '75654c47666fcc6554eeb7ef7c7d2ab1ab0eb46264d3c2c54d1b1164cecb3f18',
+                      'principal': 'c67943d7fa989dc5576fae270b23c8f5368a9d4bd7646ecee8fd66d95d4c338d',
+                      'student': 'f2c41f2561f642c766638fde04048af04b8cd41611e50f1920feb526505d51d2'},
+ 'ptg-school': {'admin': '2f60cfdf7115d7efb75913adeb1206f2cac90c3ace9bcdc4bce96bff441a1a0a',
                 'guardian': '4d11a20f65e8a9caffd770058b292289b2afbc64d55f3955bc4d628eb18b805f',
                 'principal': '23f6533981ac356014bcfde4a3a988dd8f22c46f9c31a1b30b42c0b6117687c2',
                 'student': '5d28c6e3a88d9fc6bb782f498ac51d0047a77c6bded78ca04f7d84e91281fe2c'},
@@ -104,7 +114,7 @@ def _auth(request, school=None, device=False):
         return True, _digest(keys[0])
     if len(values) != 1 or keys:
         _error(401)
-    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_)"
+    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_|schoolfront_|novus_)"
     if not re.fullmatch("Bearer " + prefix + "[a-f0-9]{64}", values[0]):
         _error(401)
     return False, _digest(values[0][7:])
@@ -146,11 +156,11 @@ def app_entry(body: dict, response: Response):
     if not isinstance(address, str) or len(address) > 96 or set(body) != {"email"} or _now() >= CUTOFF:
         _error(401)
     address = address.strip().lower()
-    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg)\.test", address)
+    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg|schoolfront|novus)\.test", address)
     if not match:
         _error(401)
     role = match[1]
-    school = {"school-demo": "demo-school", "ccs": "ccs-school", "ptg": "ptg-school"}[match[2]]
+    school = "demo-school" if match[2] == "school-demo" else match[2] + "-school"
     if not hmac.compare_digest(_digest(address), ALLOWED[school][role]):
         _error(401)
     origin, prefix, _, _ = SITES[school]
