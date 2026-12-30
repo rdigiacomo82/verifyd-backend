@@ -22,6 +22,8 @@ import trust_voice_practice_media as media
 router = APIRouter(prefix="/trust-voice/school-safety", include_in_schema=False)
 CUTOFF = int(datetime(2027, 1, 21, 5, tzinfo=timezone.utc).timestamp())
 SITES = {
+    "pstech-school": ("https://pstech-safety.vfvid.com", "pstech_", "PST", "PSTechGroup Practice School"),
+    "clg-school": ("https://clg-safety.vfvid.com", "clg_", "CLG", "Computer Logic Group Practice School"),
     "schoolfront-school": ("https://schoolfront-safety.vfvid.com", "schoolfront_", "SF", "SchoolFront Practice School"),
     "novus-school": ("https://novus-safety.vfvid.com", "novus_", "NI", "Novus Insight Practice School"),
     "ptg-school": ("https://ptg-safety.vfvid.com", "ptg_", "PTG", "PTG Practice School"),
@@ -30,7 +32,15 @@ SITES = {
 }
 # SHA-256 of the randomly generated high-entropy access addresses.
 # The corresponding site's active account and expiry are also mandatory.
-ALLOWED = {'schoolfront-school': {'admin': '6ec9f44250aceae668a63f1e43af3346ab34fc9e76237805ee5ce940d68aca84',
+ALLOWED = {'pstech-school': {'admin': 'a3fc64f1e500a958e30d2f480a1ceee766043f42af812ad647388d293293e197',
+                      'guardian': '44766a96b7436ff4fed07a2dfde203b035d60614586624a770d3b2aabd866bd9',
+                      'principal': 'da1edb86d1f7c515b09e49ddb069efe8c0481e300f8523adfe8e4cbf22c7aa20',
+                      'student': 'd5463d70fdf36887879cc8bfb96b56774ede8919bb6b71973994818ca89c74fb'},
+ 'clg-school': {'admin': '1e46740838c173be54846b1d2dc90e4048898d0da93b1c38e758d68d4e65b8d2',
+                      'guardian': 'f11510b6e4e6c2167e302ff8579ebca474e12294623569166362c6d79cf2420d',
+                      'principal': 'e48f135c7b6e7318efbd3eabeb2b323ee213a2d5beccdd0591a5b4f35a20c61b',
+                      'student': 'ffd9e2173a5d5d688451e000b6fc32c0859969d80b9660eb6c263925cce4a7f9'},
+ 'schoolfront-school': {'admin': '6ec9f44250aceae668a63f1e43af3346ab34fc9e76237805ee5ce940d68aca84',
                       'guardian': '0c62ea8f5c743bf477996ea0be5e1148c73521c663341d7633355313f7803c43',
                       'principal': '86b086e08c31eac4d0513c0809f53e4647e64b25936f56bb09b90b87b56e9971',
                       'student': 'dae09fc72600ff7b3e5832b4b22838a412e50cdf86583300febfe9211edb1ce2'},
@@ -114,7 +124,7 @@ def _auth(request, school=None, device=False):
         return True, _digest(keys[0])
     if len(values) != 1 or keys:
         _error(401)
-    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_|schoolfront_|novus_)"
+    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_|schoolfront_|novus_|clg_|pstech_)"
     if not re.fullmatch("Bearer " + prefix + "[a-f0-9]{64}", values[0]):
         _error(401)
     return False, _digest(values[0][7:])
@@ -156,7 +166,7 @@ def app_entry(body: dict, response: Response):
     if not isinstance(address, str) or len(address) > 96 or set(body) != {"email"} or _now() >= CUTOFF:
         _error(401)
     address = address.strip().lower()
-    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg|schoolfront|novus)\.test", address)
+    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg|schoolfront|novus|clg|pstech)\.test", address)
     if not match:
         _error(401)
     role = match[1]

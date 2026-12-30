@@ -45,8 +45,8 @@ class PracticeTransportTests(unittest.TestCase):
         self.send.return_value = httpx.Response(200)
 
     def test_practice_rooms_are_school_specific(self):
-        rooms = {media._room(school, CALL) for school in ("demo-school", "ccs-school", "ptg-school", "schoolfront-school", "novus-school")}
-        self.assertEqual(len(rooms), 5)
+        rooms = {media._room(school, CALL) for school in ("demo-school", "ccs-school", "ptg-school", "schoolfront-school", "novus-school", "clg-school", "pstech-school")}
+        self.assertEqual(len(rooms), 7)
         with self.assertRaises(ValueError):
             media._room("ordinary-school", CALL)
 
