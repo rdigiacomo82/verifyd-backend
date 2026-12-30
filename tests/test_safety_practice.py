@@ -22,6 +22,11 @@ CCS = BASE + "/schools/ccs-school"
 PTG = BASE + "/schools/ptg-school"
 SF = BASE + "/schools/schoolfront-school"
 NI = BASE + "/schools/novus-school"
+VIV = BASE + "/schools/vivacity-school"
+EDA = BASE + "/schools/edana-school"
+ODS = BASE + "/schools/ondatasuite-school"
+MCI = BASE + "/schools/mcci-school"
+CTS = BASE + "/schools/captech-school"
 CLG = BASE + "/schools/clg-school"
 PST = BASE + "/schools/pstech-school"
 
@@ -73,7 +78,12 @@ class PracticeTests(unittest.TestCase):
         sid = base.rsplit("/", 1)[-1]
         alias = role + "." + "a"*26 + {DEMO: "@school-demo.test", CCS: "@ccs.test", PTG: "@ptg.test",
                                              SF: "@schoolfront.test", NI: "@novus.test",
-                                             CLG: "@clg.test", PST: "@pstech.test"}[base]
+                                             CLG: "@clg.test", VIV: "@vivacity.test",
+                                             EDA: "@edana.test",
+                                             ODS: "@ondatasuite.test",
+                                             MCI: "@mcci.test",
+                                             CTS: "@captech.test",
+                                             PST: "@pstech.test"}[base]
         service.ALLOWED[sid][role] = service._digest(alias)
         token = service.SITES[sid][1] + uuid4().hex + uuid4().hex
         self.post.return_value = Mock(status_code=200)
@@ -243,7 +253,12 @@ class PracticeTests(unittest.TestCase):
 
     def test_partner_calls_and_school_isolation(self):
         for base, label, prefix in [(SF, "SchoolFront", "SF"), (NI, "Novus Insight", "NI"),
-                                     (CLG, "Computer Logic Group", "CLG"), (PST, "PSTechGroup", "PST")]:
+                                     (CLG, "Computer Logic Group", "CLG"), (VIV, "Vivacity Tech", "VIV"),
+                                     (EDA, "Education Analytics", "EDA"),
+                                     (ODS, "OnDataSuite", "ODS"),
+                                     (MCI, "MCCi", "MCI"),
+                                     (CTS, "Capitol Tech Solutions", "CTS"),
+                                     (PST, "PSTechGroup", "PST")]:
             for src, dst, mode in [("principal", "admin", "video"), ("guardian", "student", "audio")]:
                 with self.subTest(school=base, role=src):
                     sender, caller, _, _ = self.bind(src, base, "voip-production")
@@ -251,12 +266,12 @@ class PracticeTests(unittest.TestCase):
                     handle = prefix + dst.title()
                     ready = self.client.get(base + "/calls/readiness", headers=sender).json()
                     self.assertEqual([v["handle"] for v in ready["contacts"]], [handle])
-                    for other in (CCS, DEMO, PTG, SF, NI, CLG, PST):
+                    for other in (CCS, DEMO, PTG, SF, NI, CLG, PST, VIV, EDA, ODS, MCI, CTS):
                         if other != base:
                             for auth in (sender, receiver):
                                 result = self.client.get(other + "/calls/incoming", headers=auth)
                                 self.assertEqual(result.status_code, 401)
-                    for wrong in ("CCS", "Demo", "PTG", "SF", "NI", "CLG", "PST"):
+                    for wrong in ("CCS", "Demo", "PTG", "SF", "NI", "CLG", "PST", "VIV", "EDA", "ODS", "MCI", "CTS"):
                         if wrong != prefix:
                             self.assertEqual(self.call(sender, "@" + wrong + dst.title(), base).status_code, 403)
                     invite = self.call(sender, "@" + handle, base, mode).json()
@@ -268,24 +283,25 @@ class PracticeTests(unittest.TestCase):
                     for auth in (sender, recipient):
                         self.assertEqual(self.client.post(BASE + "/practice/logout", headers=auth).status_code, 200)
                     self.assertEqual(self.client.get(path, headers=receiver).status_code, 401)
-        self.assertEqual(self.media.push.call_count, 8)
+        self.assertEqual(self.media.push.call_count, 18)
 
     def test_partner_login_wrong_domain_and_cutoff(self):
         path = BASE + "/practice/app-entry"
-        for name in ("schoolfront", "novus", "clg", "pstech"):
+        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech"):
             address = "student." + "d"*26 + "@" + name + ".test"
             service.ALLOWED[name + "-school"]["student"] = service._digest(address)
-        for name in ("schoolfront", "novus", "clg", "pstech"):
+        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech"):
             address = "student." + "b"*26 + "@" + name + ".test"
             self.assertEqual(self.client.post(path, json={"email": address}).status_code, 401)
         self.now = service.CUTOFF
-        for name in ("schoolfront", "novus", "clg", "pstech"):
+        for name in ("schoolfront", "novus", "clg", "pstech", "vivacity", "edana", "ondatasuite", "mcci", "captech"):
             address = "student." + "d"*26 + "@" + name + ".test"
             self.assertEqual(self.client.post(path, json={"email": address}).status_code, 401)
         self.post.assert_not_called()
 
     def test_partner_address_is_bound_to_assigned_school(self):
-        for source, other in (("clg", "pstech"), ("pstech", "clg")):
+        for source, other in (("clg", "pstech"), ("pstech", "clg"),
+                              ("vivacity", "edana"), ("edana", "ondatasuite"), ("ondatasuite", "mcci"), ("mcci", "captech"), ("captech", "vivacity")):
             first = "guardian." + "a"*26 + "@" + source + ".test"
             second = "guardian." + "b"*26 + "@" + other + ".test"
             service.ALLOWED[source + "-school"]["guardian"] = service._digest(first)

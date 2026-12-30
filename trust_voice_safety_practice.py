@@ -22,6 +22,11 @@ import trust_voice_practice_media as media
 router = APIRouter(prefix="/trust-voice/school-safety", include_in_schema=False)
 CUTOFF = int(datetime(2027, 1, 21, 5, tzinfo=timezone.utc).timestamp())
 SITES = {
+    "captech-school": ("https://captech-safety.vfvid.com", "captech_", "CTS", "Capitol Tech Solutions Practice School"),
+    "mcci-school": ("https://mcci-safety.vfvid.com", "mcci_", "MCI", "MCCi Practice School"),
+    "ondatasuite-school": ("https://ondatasuite-safety.vfvid.com", "ondatasuite_", "ODS", "OnDataSuite Practice School"),
+    "edana-school": ("https://edana-safety.vfvid.com", "edana_", "EDA", "Education Analytics Practice School"),
+    "vivacity-school": ("https://vivacity-safety.vfvid.com", "vivacity_", "VIV", "Vivacity Tech Practice School"),
     "pstech-school": ("https://pstech-safety.vfvid.com", "pstech_", "PST", "PSTechGroup Practice School"),
     "clg-school": ("https://clg-safety.vfvid.com", "clg_", "CLG", "Computer Logic Group Practice School"),
     "schoolfront-school": ("https://schoolfront-safety.vfvid.com", "schoolfront_", "SF", "SchoolFront Practice School"),
@@ -32,7 +37,27 @@ SITES = {
 }
 # SHA-256 of the randomly generated high-entropy access addresses.
 # The corresponding site's active account and expiry are also mandatory.
-ALLOWED = {'pstech-school': {'admin': 'a3fc64f1e500a958e30d2f480a1ceee766043f42af812ad647388d293293e197',
+ALLOWED = {'captech-school': {'admin': '42dbaee65917ae3f9f5e100185cd611970cd0dd588f1e93bb44c1f45b7cfbfe3',
+                      'guardian': 'b4b9139c94bac6614e0c0f4b33ee3808a7901d9671129a0044ab3f544e54c18e',
+                      'principal': '2285219ef1088b1ec40ec02e95fe321e506a95b35195ed8e5917dacfb663d31f',
+                      'student': '5110d425ce1253ab7d67cac1c117ba020ce532ea9bfddd9f40ebaeb9c118260b'},
+ 'mcci-school': {'admin': '58e8453ad71ec8ad2a35f7ca41f4b45112d3ef5580a593fbc520f09441eb05b5',
+                      'guardian': '785323f001ecb77c9bcd8c7487d9dc3708b4f4180a9c7a7941d1e289aff6a694',
+                      'principal': '2047a69b2323b37e3f8d4fc81f3b64355f652a077177f8f70ab807daa8a1694f',
+                      'student': '7aa2d739bc5b0743dfe39664d03ebde9aaa3d5175424d459b00b147c7e0a1508'},
+ 'ondatasuite-school': {'admin': '9bb3287f9ed7d9ee7734aaed31bf27c2f8607eafafa5024fe9bf98d10dae19a0',
+                      'guardian': '8d08fd3fd7f3e9978570d6995121f17ad9ec490e9f057c6b445c11eb9947ace8',
+                      'principal': '81286737d5cff7fcb70c4c2e5c404c4ae2267fb365d4789c306ee64d32b990e0',
+                      'student': '9ada6d2687a6a6725fb5aeae2b5be847ccb3daa344f98e6a6b8a4ee30240ecff'},
+ 'edana-school': {'admin': 'ae408deae7afec2a4811db1e2fdccd6e89c359e15c081e4b3f891a8b8c85f95b',
+                      'guardian': '725ed5c626c42bbcf51f633e402bc910dee7dd8f5dce7abe8ddc8423274f4601',
+                      'principal': '274221ae4055f947688670580631335549d1a4b7ec0ff3a4f84601a13fc84d71',
+                      'student': 'd5689e284adc968bb6d87c093e0a4b787d54c316e3092cd7fb2325284c517dee'},
+ 'vivacity-school': {'admin': '69f5ef8ffabd3b1af497e82d2a2854971eaa15a3d04b99df59a90f1f38ff48df',
+                      'guardian': '74a78115ae256e44d1bb7338e58445111053875f7b83af3c5bf511624167af23',
+                      'principal': '50d62614f9e930c53b936c8bb902a4bf83eb8b8e8b6bb3f1658c985e4b0118e6',
+                      'student': '8025e5dc5433349ed63dba7271bf214623b11efd3161ac542423ecaf9bf11ebe'},
+ 'pstech-school': {'admin': 'a3fc64f1e500a958e30d2f480a1ceee766043f42af812ad647388d293293e197',
                       'guardian': '44766a96b7436ff4fed07a2dfde203b035d60614586624a770d3b2aabd866bd9',
                       'principal': 'da1edb86d1f7c515b09e49ddb069efe8c0481e300f8523adfe8e4cbf22c7aa20',
                       'student': 'd5463d70fdf36887879cc8bfb96b56774ede8919bb6b71973994818ca89c74fb'},
@@ -124,7 +149,7 @@ def _auth(request, school=None, device=False):
         return True, _digest(keys[0])
     if len(values) != 1 or keys:
         _error(401)
-    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_|schoolfront_|novus_|clg_|pstech_)"
+    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_|schoolfront_|novus_|clg_|pstech_|vivacity_|edana_|ondatasuite_|mcci_|captech_)"
     if not re.fullmatch("Bearer " + prefix + "[a-f0-9]{64}", values[0]):
         _error(401)
     return False, _digest(values[0][7:])
@@ -166,7 +191,7 @@ def app_entry(body: dict, response: Response):
     if not isinstance(address, str) or len(address) > 96 or set(body) != {"email"} or _now() >= CUTOFF:
         _error(401)
     address = address.strip().lower()
-    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg|schoolfront|novus|clg|pstech)\.test", address)
+    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg|schoolfront|novus|clg|pstech|vivacity|edana|ondatasuite|mcci|captech)\.test", address)
     if not match:
         _error(401)
     role = match[1]
