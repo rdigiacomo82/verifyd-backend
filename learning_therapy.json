@@ -1,0 +1,634 @@
+{
+  "Speech & Language": {
+    "Articulation & Sounds": [
+      ["Bee", "Rhymes with tree"],
+      ["Hat", "Rhymes with cat"],
+      ["Boat", "Rhymes with coat"],
+      ["Train", "Has the same last sound as moon"],
+      ["Brush", "Starts with the same two sounds as brick"],
+      ["Slide", "Change the first sound in glide from g to s"]
+    ],
+    "Articulation · Initial sounds": [
+      ["Moon", "Starts with the same sound as map"],
+      ["Fish", "Starts with the same sound as fan"],
+      ["Sun", "Starts with the same sound as sock"],
+      ["Shell", "Begins with the sound at the end of dish"],
+      ["Chair", "Begins with the sound at the end of lunch"],
+      ["Thumb", "Begins with the sound at the end of bath"]
+    ],
+    "Articulation · Final sounds": [
+      ["Cup", "Ends with the same sound as hop"],
+      ["Dog", "Ends with the same sound as bag"],
+      ["Bus", "Ends with the same sound as kiss"],
+      ["Leaf", "Ends with the first sound of fox"],
+      ["Beach", "Ends with the first sound of cheese"],
+      ["Bridge", "Ends with the first sound of jam"]
+    ],
+    "Articulation · Middle sounds": [
+      ["Cat", "Has the same vowel sound as bat"],
+      ["Pig", "Has the same vowel sound as big"],
+      ["Hen", "Has the same vowel sound as pen"],
+      ["Boat", "Has the middle sound of home but begins with b"],
+      ["Peach", "Has the middle sound of seed but ends like lunch"],
+      ["Cloud", "Has the middle sound of town but ends like road"]
+    ],
+    "Articulation · Sound blends": [
+      ["Star", "Starts like stop"],
+      ["Blue", "Starts like black"],
+      ["Frog", "Starts like fruit"],
+      ["Skate", "Begins with the same two sounds as school"],
+      ["Splash", "Begins with the same three sounds as split"],
+      ["String", "Begins with the same three sounds as street"]
+    ],
+    "Sound awareness · Syllables": [
+      ["Ball", "One beat in a word for a round toy"],
+      ["Rabbit", "Two beats in a word for an animal with long ears"],
+      ["Banana", "Three beats in a word for a yellow fruit"],
+      ["Basket", "Join bas and ket to name a container"],
+      ["Helicopter", "Four beats in a word for an aircraft with rotors"],
+      ["Umbrella", "Three beats in the name of something that keeps rain off"]
+    ],
+    "Language & Vocabulary": [
+      ["Puppy", "A young dog"],
+      ["Nest", "A bird builds this to hold eggs"],
+      ["Feather", "A soft covering on a bird"],
+      ["Burrow", "A tunnel that serves as an animal’s home"],
+      ["Nocturnal", "Describes an animal most active at night"],
+      ["Migration", "A seasonal journey from one region to another"]
+    ],
+    "Receptive language · Positions": [
+      ["In", "The marble rests within the cup instead of outside it"],
+      ["Under", "The cup sits on top of the hidden marble"],
+      ["Beside", "The marble sits next to the cup"],
+      ["Between", "One cup is on each side of the marble"],
+      ["Behind", "The marble is farther from you and hidden by the cup"],
+      ["Across from", "The marble faces the cup from the opposite side of the table"]
+    ],
+    "Receptive language · Directions": [
+      ["Circle", "The shape requested in “Find the round one”"],
+      ["Red", "The color requested in “Pick the car the color of a stop sign”"],
+      ["Two", "The number requested in “Choose a pair of socks”"],
+      ["First", "The position requested in “Find the leader of the line”"],
+      ["Last", "The position requested in “Pick the one after all the others”"],
+      ["Third", "The position requested in “Skip the first two and take the next one”"]
+    ],
+    "Expressive language · Action words": [
+      ["Barks", "The dog makes a loud woof"],
+      ["Drips", "Water falls one drop at a time"],
+      ["Rolls", "A wheel turns as it travels along the road"],
+      ["Whispers", "A character speaks in a very soft voice"],
+      ["Compares", "A character looks for similarities and differences"],
+      ["Predicts", "A character says what might happen next"]
+    ],
+    "Expressive language · Sentence links": [
+      ["And", "Combines two items to make a pair in “bread ___ butter”"],
+      ["Or", "Offers a choice in “tea ___ milk?”"],
+      ["But", "Shows a contrast in “small ___ strong”"],
+      ["Because", "Introduces the reason in “We stayed in ___ it rained”"],
+      ["Before", "Places lunch earlier in “Lunch comes ___ dinner”"],
+      ["Unless", "Means except if in “We will play outside ___ it rains”"]
+    ],
+    "Social Communication": [
+      ["Hello", "A greeting when a conversation begins"],
+      ["Goodbye", "A farewell at the end of a visit"],
+      ["Thank you", "Shows appreciation for a gift"],
+      ["Excuse me", "A polite way to get someone’s attention"],
+      ["I agree", "Shows that two people share an opinion"],
+      ["Could you explain?", "Asks for more detail about an idea"]
+    ],
+    "Conversation · Turn taking": [
+      ["My turn", "The speaker wants to go next"],
+      ["Your turn", "The speaker offers the next move to the listener"],
+      ["Let’s pause", "The speaker wants a short break for everyone"],
+      ["Who goes after Mia?", "Asks for the next person in the order"],
+      ["I’m still thinking", "Signals that a response is in progress"],
+      ["May I add something?", "Asks to contribute to the current discussion"]
+    ],
+    "Conversation · Repair strategies": [
+      ["Say it again", "Asks for the same message a second time"],
+      ["Show me", "Asks for a demonstration"],
+      ["Which one?", "Asks someone to identify one item among several"],
+      ["I meant blue", "Corrects a misunderstanding about color"],
+      ["How do you spell it?", "Asks for the letters in a word"],
+      ["Did you mean Tuesday?", "Checks a possible meaning by naming a day"]
+    ],
+    "Fluency": [
+      ["Pause", "A short gap between words"],
+      ["Fast", "Describes many words in very little time"],
+      ["Slow", "Describes a few words spread over a long time"],
+      ["Rhythm", "The pattern of beats in a phrase"],
+      ["Repetition", "The same word appears more than once in a row"],
+      ["Phrase boundary", "The point where one group of words ends and another starts"]
+    ],
+    "Voice": [
+      ["Loud", "The volume of a cheering crowd"],
+      ["Quiet", "The volume of a distant whisper"],
+      ["High", "The pitch of a tiny bell compared with a bass drum"],
+      ["Low", "The pitch of a bass drum compared with a tiny bell"],
+      ["Rising", "A voice moves from a lower pitch to a higher one"],
+      ["Falling", "A voice moves from a higher pitch to a lower one"]
+    ],
+    "AAC & Communication Boards": [
+      ["Yes", "Confirms the offered choice"],
+      ["No", "Declines the offered choice"],
+      ["More", "Requests another amount of the same thing"],
+      ["All done", "Signals that the activity is finished"],
+      ["Something else", "Requests an option beyond the ones shown"],
+      ["I have a question", "Signals that the speaker wants to ask for information"]
+    ],
+    "AAC · Requests": [
+      ["Water please", "Asks for a drink of water"],
+      ["Help please", "Asks for assistance"],
+      ["A break please", "Asks for a rest from the activity"],
+      ["More time please", "Requests extra minutes to finish"],
+      ["Please open the box", "Requests access to a closed container"],
+      ["Please show both options", "Requests a view of two choices together"]
+    ],
+    "Listening & Comprehension": [
+      ["Kit", "Who found the key in “Kit found a key by the door”?"],
+      ["Key", "What did Kit find in “Kit found a key by the door”?"],
+      ["Door", "What was the key beside in “The key lay by the door”?"],
+      ["Morning", "When did Kit arrive in “Kit arrived just after sunrise”?"],
+      ["Locked gate", "What stopped Kit in “A locked gate blocked the path”?"],
+      ["To let a friend in", "Why did Kit open the gate in “Kit opened it so a friend could enter”?"]
+    ],
+    "Narrative · Story structure": [
+      ["Character", "The person or animal a story follows"],
+      ["Setting", "Where and when a story happens"],
+      ["Problem", "The challenge the character faces"],
+      ["Attempt", "A step the character tries before finding a solution"],
+      ["Outcome", "What happens as a result of the character’s choices"],
+      ["Theme", "An idea that connects the story’s events"]
+    ]
+  },
+  "Occupational Therapy": {
+    "Fine Motor": [
+      ["Button", "A small disk that fits through a hole on a shirt"],
+      ["Zipper", "A sliding fastener with two rows of teeth"],
+      ["Bead", "A small object with a hole for a string"],
+      ["Tweezers", "A tool with two narrow tips for picking up tiny objects"],
+      ["Clothespin", "A spring clip often seen on a laundry line"],
+      ["Thread spool", "A small cylinder with sewing thread wound around it"]
+    ],
+    "Fine motor · Tools and parts": [
+      ["Pencil tip", "The pointed end that leaves a mark"],
+      ["Eraser", "The part that rubs out pencil marks"],
+      ["Brush bristles", "The many hairs that hold paint"],
+      ["Marker cap", "A removable cover that keeps ink from drying out"],
+      ["Glue stick base", "The part that twists to raise the glue"],
+      ["Hole punch lever", "The handle that moves to cut a round opening in paper"]
+    ],
+    "Fine motor · Fasteners": [
+      ["Bow", "A knot with loops on a shoelace"],
+      ["Buckle", "The part that closes a belt"],
+      ["Snap", "Two round halves that click together on a jacket"],
+      ["Drawstring", "A cord that pulls the opening of a bag closed"],
+      ["Hook and loop", "A fastener with one scratchy strip and one soft strip"],
+      ["Carabiner", "A metal clip with a spring gate on a key ring"]
+    ],
+    "Handwriting": [
+      ["Dot", "A tiny mark above a lowercase i"],
+      ["Crossbar", "The short line across a lowercase t"],
+      ["Space", "The gap between written words"],
+      ["Baseline", "The guide line that most letters rest on"],
+      ["Ascender", "The tall part of a lowercase h above the height of an a"],
+      ["Descender", "The part of a lowercase p that extends below the writing line"]
+    ],
+    "Handwriting · Pre-writing strokes": [
+      ["Vertical line", "A straight mark from top to bottom"],
+      ["Horizontal line", "A straight mark from left to right"],
+      ["Circle", "A round closed line with no corners"],
+      ["Diagonal line", "A straight mark from one corner to the opposite corner"],
+      ["Zigzag", "A row of straight slants that change direction at sharp points"],
+      ["Spiral", "A curved line that winds around a center and gets wider"]
+    ],
+    "Handwriting · Letter features": [
+      ["O", "A capital letter shaped like a closed ring"],
+      ["T", "A capital letter with a top bar and one straight stem"],
+      ["L", "A capital letter with a vertical line and a foot pointing right"],
+      ["B", "A capital letter with two rounded bumps on the right"],
+      ["X", "Two straight slanted lines that cross in the middle"],
+      ["M", "A capital letter with two upright sides and a V in the middle"]
+    ],
+    "Sensory Processing": [
+      ["Sight", "Noticing the color of a sign"],
+      ["Hearing", "Noticing the sound of a bell"],
+      ["Smell", "Noticing the scent of a flower"],
+      ["Touch", "Noticing the texture of fabric against a fingertip"],
+      ["Taste", "Noticing a lemon’s sour flavor on the tongue"],
+      ["Body position", "Knowing where an arm is without looking at it"]
+    ],
+    "Sensory choices · Preferences": [
+      ["Dimmer light", "A request for less brightness"],
+      ["Lower volume", "A request for quieter audio"],
+      ["Soft fabric", "A choice of fuzzy cloth over a rough surface"],
+      ["Still image", "A choice of a picture that does not move"],
+      ["Unscented paper", "A choice of paper without added fragrance"],
+      ["Extra space", "A request for more distance between seats"]
+    ],
+    "Visual Motor": [
+      ["Target", "The spot a game token is meant to reach"],
+      ["Path", "A line connecting the start to the finish"],
+      ["Arrow", "A symbol pointing in a direction"],
+      ["Grid", "An arrangement of rows and columns"],
+      ["Intersection", "The place where two paths cross"],
+      ["Mirror image", "A copy flipped as if reflected in a looking glass"]
+    ],
+    "Visual discrimination · Shape details": [
+      ["Triangle", "A shape with three straight sides"],
+      ["Circle", "A round shape with no corners"],
+      ["Square", "Four equal sides and four right angles"],
+      ["Pentagon", "A shape with five straight sides"],
+      ["Hexagon", "A shape with six straight sides"],
+      ["Octagon", "A shape with eight straight sides, like a stop sign"]
+    ],
+    "Visual discrimination · Pattern details": [
+      ["Red red blue", "Two reds followed by one blue"],
+      ["Blue red blue", "One red between two blues"],
+      ["Red blue red", "One blue between two reds"],
+      ["Blue blue red", "Two blues followed by one red"],
+      ["Red blue blue", "The reverse of blue blue red"],
+      ["Blue red red", "A single blue followed by a matching red pair"]
+    ],
+    "Visual memory · Landmarks": [
+      ["Tree", "The leafy landmark beside the park gate"],
+      ["Bench", "The long seat under the tree"],
+      ["Pond", "The small body of water beyond the bench"],
+      ["Bridge", "The crossing that leads over the pond"],
+      ["Fountain", "The landmark that sprays water into the air"],
+      ["Clock tower", "The tallest landmark with hands that show the time"]
+    ],
+    "Daily Living": [
+      ["Cup", "A container for a drink"],
+      ["Sock", "Clothing that fits inside a shoe"],
+      ["Towel", "Fabric used for drying after a wash"],
+      ["Laundry basket", "A container for carrying clothes to the washer"],
+      ["Calendar", "A chart that shows days and dates"],
+      ["Shopping list", "A record of items someone plans to buy"]
+    ],
+    "Daily living · Getting organized": [
+      ["Coat hook", "A place to hang a jacket"],
+      ["Bookshelf", "A row of books stands here"],
+      ["Pencil case", "A small pouch that holds writing tools"],
+      ["Drawer divider", "A partition that separates items in one drawer"],
+      ["Label", "A written tag that identifies what is in a box"],
+      ["Checklist", "A list with a space to mark each completed item"]
+    ],
+    "Sequencing · Daily routines": [
+      ["Wake up", "The moment sleep ends"],
+      ["Breakfast", "A meal at the start of the day"],
+      ["Lunch", "A meal around noon"],
+      ["Afternoon", "The part of the day after noon and before evening"],
+      ["Sunset", "The moment the sun disappears below the horizon"],
+      ["Bedtime", "The planned time for going to sleep"]
+    ],
+    "Bilateral planning · Paired roles": [
+      ["Jar and lid", "One part holds jam and the other twists off"],
+      ["Paper and pencil", "One part stays flat while the other draws a line"],
+      ["Bowl and spoon", "One part holds soup and the other stirs it"],
+      ["Envelope and card", "One part stays open while the other slides inside for mailing"],
+      ["Tape roll and loose end", "One part can turn as the other is pulled to measure a strip"],
+      ["Nut and bolt", "One threaded piece turns around a matching metal shaft"]
+    ],
+    "Executive Function": [
+      ["Goal", "The result someone wants to reach"],
+      ["Plan", "A set of steps for reaching a goal"],
+      ["Reminder", "A note that helps someone remember a task"],
+      ["Priority", "The task chosen as most important"],
+      ["Estimate", "A rough prediction of how much time a task will take"],
+      ["Revision", "A change made to a plan after new information arrives"]
+    ],
+    "Adaptive Equipment": [
+      ["Large print", "Bigger letters on a page"],
+      ["Ramp", "A sloping path between levels"],
+      ["Handle grip", "A cover that makes a thin handle thicker"],
+      ["Button hook", "A tool with a wire loop for pulling a button through a hole"],
+      ["Page holder", "A clip that keeps a book open at a chosen place"],
+      ["Switch interface", "A device that connects an external switch to a computer"]
+    ]
+  },
+  "Physical Therapy": {
+    "Balance & Coordination": [
+      ["Still", "A toy figure that is not moving"],
+      ["Level", "A board with both ends at the same height"],
+      ["Tilted", "A board with one end higher than the other"],
+      ["Center", "The spot halfway between the ends of a line"],
+      ["Base", "The part of a model that rests on the table"],
+      ["Counterweight", "A weight that balances a load on the opposite side of a scale"]
+    ],
+    "Strength & Mobility": [
+      ["Push", "A toy car moves away when nudged from behind"],
+      ["Pull", "A wagon moves closer when its handle is drawn in"],
+      ["Lift", "A toy crane raises a block into the air"],
+      ["Lower", "A crane brings its load from high to low"],
+      ["Resistance", "A force that opposes the motion of an object"],
+      ["Momentum", "The quantity of motion that depends on both mass and speed"]
+    ],
+    "Range of Motion": [
+      ["Open", "Two covers of a book move apart"],
+      ["Close", "Two covers of a book come together"],
+      ["Turn", "A wheel rotates around its center"],
+      ["Hinge", "The joint that lets a door swing"],
+      ["Arc", "The curved path traced by the tip of a clock hand"],
+      ["Full rotation", "A complete turn through 360 degrees"]
+    ],
+    "Posture": [
+      ["Seated", "A figure rests on a chair with feet on the floor"],
+      ["Standing", "A figure is upright on both feet without a seat"],
+      ["Lying down", "A figure rests flat across a bed"],
+      ["Leaning", "A figure angles to one side against a wall"],
+      ["Facing away", "A figure has its back toward the viewer"],
+      ["Side view", "The viewer sees a figure’s profile"]
+    ],
+    "Gait & Walking": [
+      ["Footprint", "A mark a shoe leaves in soft sand"],
+      ["Heel", "The back part of a shoe"],
+      ["Toe box", "The front part of a shoe that covers the toes"],
+      ["Step length", "Distance from one foot’s print to the next print of the opposite foot"],
+      ["Stride length", "Distance between consecutive prints of the same foot"],
+      ["Cadence", "The number of steps in a minute"]
+    ],
+    "Movement Games": [
+      ["Stop", "A moving game token comes to a halt"],
+      ["Forward", "A token moves in the direction it faces"],
+      ["Backward", "A token moves opposite the direction it faces"],
+      ["Turn left", "A north-facing token changes direction to west"],
+      ["Turn right", "A north-facing token changes direction to east"],
+      ["Half turn", "A token changes direction from north to south"]
+    ],
+    "Motor Planning": [
+      ["Start", "The marked place where a maze begins"],
+      ["Finish", "The goal at the end of a maze"],
+      ["Wall", "A solid line that blocks a path"],
+      ["Fork", "A point where one path splits into two"],
+      ["Dead end", "A path that stops without reaching the goal"],
+      ["Detour", "An alternate route around a closed section"]
+    ]
+  },
+  "Behavioral Support": {
+    "Self-Regulation": [
+      ["Pause card", "A symbol that asks for a short break"],
+      ["Help card", "A symbol that asks for assistance"],
+      ["Ready card", "A symbol that says the player wants to begin"],
+      ["Volume control", "A setting that changes how loud a game sounds"],
+      ["Progress bar", "A display that shows how much of an activity is complete"],
+      ["Restart button", "A control that takes a game back to its beginning"]
+    ],
+    "Daily Routines": [
+      ["Morning", "The part of the day just after sunrise"],
+      ["Noon", "Twelve o’clock in the daytime"],
+      ["Night", "The dark part of the day when stars may be visible"],
+      ["Weekday", "Any day from Monday through Friday"],
+      ["Weekend", "Saturday and Sunday together"],
+      ["Fortnight", "A period of exactly two weeks"]
+    ],
+    "Positive Reinforcement": [
+      ["Star", "A five-pointed symbol on a reward chart"],
+      ["Sticker", "A picture with a sticky back"],
+      ["High five", "A celebration where two raised palms meet"],
+      ["Compliment", "Words expressing praise for someone’s work"],
+      ["Milestone", "An important point reached on the way to a goal"],
+      ["Progress record", "A log that tracks completed steps over time"]
+    ],
+    "Social Skills": [
+      ["Greeting", "A friendly hello at the start of a meeting"],
+      ["Invitation", "A question asking someone to join a game"],
+      ["Thanks", "A way to show appreciation for help"],
+      ["Apology", "A message expressing regret about a mistake"],
+      ["Compromise", "A solution in which both sides change part of their plan"],
+      ["Clarification", "An explanation that makes a confusing message easier to understand"]
+    ],
+    "Emotion Recognition": [
+      ["Happy", "“I feel glad about my new book”"],
+      ["Sad", "“I feel unhappy that the story ended”"],
+      ["Angry", "“I feel mad that the rule changed”"],
+      ["Surprised", "“I did not expect that ending at all”"],
+      ["Curious", "“I really want to know what happens next”"],
+      ["Relieved", "“I was worried, and now I know everything worked out”"]
+    ],
+    "Transitions": [
+      ["Now", "The activity happening at this moment"],
+      ["Next", "The activity immediately after the current one"],
+      ["Finished", "A label for an activity that is already complete"],
+      ["Countdown", "Numbers that decrease toward zero before a change"],
+      ["Schedule change", "An update that moves an event from Tuesday to Thursday"],
+      ["Preview", "A short look at an activity before it begins"]
+    ],
+    "Choice Making": [
+      ["Both", "Selecting two of the two choices shown"],
+      ["Neither", "Selecting none of the two choices shown"],
+      ["First", "The option at the start of a list"],
+      ["Alternative", "A different option when the original one is unavailable"],
+      ["Preference", "The choice someone likes more than the other options"],
+      ["Trade-off", "Giving up one advantage to gain another"]
+    ]
+  },
+  "Special Education": {
+    "Literacy": [
+      ["Letter", "One symbol of the alphabet"],
+      ["Word", "A unit like “book” or “sun”"],
+      ["Sentence", "A complete thought such as “The sun shines.”"],
+      ["Paragraph", "Several related sentences grouped together"],
+      ["Heading", "A short title above a section of text"],
+      ["Index", "An alphabetical list of subjects and page numbers at the back of a book"]
+    ],
+    "Numeracy": [
+      ["One", "The number of noses on a typical face"],
+      ["Two", "The number of wheels on a bicycle"],
+      ["Three", "The number of sides on a triangle"],
+      ["Six", "The total number of socks in three pairs"],
+      ["Twelve", "The number of eggs in a dozen"],
+      ["Twenty-four", "The number of items in four groups of six"]
+    ],
+    "Learning Strategies": [
+      ["Picture", "An illustration that shows what a word means"],
+      ["List", "Items written one below another"],
+      ["Example", "A sample that shows how a task works"],
+      ["Summary", "The main ideas retold in fewer words"],
+      ["Prediction", "A guess about what will happen next based on clues"],
+      ["Comparison chart", "A table showing how two or more things are alike or different"]
+    ],
+    "Executive Function": [
+      ["Start", "The first step in a project"],
+      ["Check", "A step for looking for mistakes"],
+      ["Finish", "The point where the project is done"],
+      ["Deadline", "The date by which work is due"],
+      ["Sequence", "The order in which steps happen"],
+      ["Backup plan", "A second approach in case the original approach cannot work"]
+    ],
+    "Communication": [
+      ["Wave", "A hand gesture that can say hello"],
+      ["Nod", "A head movement up and down"],
+      ["Point", "A gesture that identifies a particular object"],
+      ["Caption", "Written words representing speech or sound in a video"],
+      ["Symbol board", "A collection of pictures used to build messages"],
+      ["Speech output", "A device reads a selected message aloud"]
+    ],
+    "Independent Living": [
+      ["Key", "A small object that opens a lock"],
+      ["Wallet", "A small holder for cash and cards"],
+      ["Clock", "An object with hands that tell the time"],
+      ["Receipt", "A record of what was bought and paid for"],
+      ["Timetable", "A list of arrival and departure times for a route"],
+      ["Budget", "A plan for how much money to spend or save"]
+    ],
+    "Sensory-Friendly Learning": [
+      ["Mute", "A setting that turns sound off"],
+      ["Zoom", "A setting that makes the page look larger"],
+      ["Pause", "A control that temporarily stops a video"],
+      ["Contrast", "The difference in brightness between words and their background"],
+      ["Reduced motion", "A setting that limits moving effects on screen"],
+      ["Reading view", "A page layout that hides side panels and extra decorations"]
+    ]
+  },
+  "Mental Wellness": {
+    "Mindfulness": [
+      ["Color", "A feature described by blue or green"],
+      ["Sound", "A detail described by a bell ringing"],
+      ["Shape", "A feature described by round or square"],
+      ["Texture", "A surface quality described by smooth or bumpy"],
+      ["Temperature", "A quality described by warm or cool"],
+      ["Observation", "A description of what is noticed without adding a judgment"]
+    ],
+    "Breathing Exercises": [
+      ["In", "The direction air travels when it enters a balloon"],
+      ["Out", "The direction air travels when it leaves a balloon"],
+      ["Still", "A pinwheel at rest with no moving air"],
+      ["Expand", "What a balloon does as it grows larger"],
+      ["Shrink", "What a balloon does as it becomes smaller"],
+      ["Cycle", "A pattern that returns to its starting point and repeats"]
+    ],
+    "Stress Management": [
+      ["Break", "A short rest between tasks"],
+      ["Helper", "Someone who offers assistance"],
+      ["Quiet place", "A space with very little noise"],
+      ["Workload", "The total amount of work someone has to do"],
+      ["Time pressure", "The feeling that there is little time left to finish"],
+      ["Flexible deadline", "A due date that can be changed by agreement"]
+    ],
+    "Emotion Literacy": [
+      ["Joy", "A word for great happiness"],
+      ["Fear", "The feeling of being afraid"],
+      ["Anger", "The feeling of being mad"],
+      ["Pride", "Feeling pleased about a personal achievement"],
+      ["Disappointment", "The feeling when something hoped for does not happen"],
+      ["Gratitude", "The feeling of being thankful for something"]
+    ],
+    "Positive Habits": [
+      ["Routine", "A familiar set of actions repeated regularly"],
+      ["Reminder", "A note that brings a planned action to mind"],
+      ["Calendar", "A chart with a square for each date"],
+      ["Streak", "Several days in a row with the same activity completed"],
+      ["Consistency", "The quality of doing something regularly over time"],
+      ["Reflection", "Looking back on an experience and thinking about what was learned"]
+    ],
+    "Self-Advocacy": [
+      ["My choice", "“I want to decide for myself”"],
+      ["No thanks", "A polite response that declines an offer"],
+      ["Please wait", "A request for someone to allow more time"],
+      ["Can I have a copy?", "A request to keep the information for later"],
+      ["Could we use pictures?", "A request to see an idea shown visually"],
+      ["May I reply in writing?", "A request to answer using written words"]
+    ]
+  },
+  "Recreation & Adaptive Activities": {
+    "Accessible Games": [
+      ["Switch", "A single button used to make a selection"],
+      ["Dice", "Cubes with dots that show a number"],
+      ["Token", "A playing piece that moves around a board"],
+      ["Untimed mode", "A game setting with no countdown to finish"],
+      ["Audio cue", "A sound that signals a game event"],
+      ["Scan highlight", "A moving outline that visits each choice in turn"]
+    ],
+    "Creative Arts": [
+      ["Paintbrush", "A tool with bristles that spreads color"],
+      ["Clay", "A soft material that can be shaped into a bowl"],
+      ["Crayon", "A colored stick made of wax"],
+      ["Collage", "An artwork made from pieces attached to a surface"],
+      ["Mosaic", "An image built from small tiles or stones"],
+      ["Silhouette", "A dark shape against a lighter background"]
+    ],
+    "Music & Rhythm": [
+      ["Drum", "An instrument often played with sticks on a stretched skin"],
+      ["Bell", "An instrument that rings when its clapper hits the side"],
+      ["Piano", "An instrument with black and white keys and strings inside"],
+      ["Beat", "The steady pulse in a piece of music"],
+      ["Tempo", "The speed of the musical pulse"],
+      ["Rest", "A written sign for silence in a piece of music"]
+    ],
+    "Movement & Recreation": [
+      ["Kite", "A toy that flies on a string in the wind"],
+      ["Swing", "A seat that travels back and forth on chains"],
+      ["Slide", "A smooth sloping surface at a playground"],
+      ["Carousel", "A rotating ride often decorated with horses"],
+      ["Scoreboard", "A display showing the points for each team"],
+      ["Relay", "A team event in which each person completes one part in order"]
+    ],
+    "Life Skills": [
+      ["Ticket", "A pass for entry to an event"],
+      ["Map", "A drawing of a place and its paths"],
+      ["Snack", "A small amount of food between meals"],
+      ["Reservation", "An arrangement to hold a place ahead of time"],
+      ["Itinerary", "A plan that lists stops on a trip in order"],
+      ["Admission fee", "The price charged to enter an event"]
+    ],
+    "Social Interaction": [
+      ["Partner", "The other person in a team of two"],
+      ["Spectator", "Someone watching a game from the seats"],
+      ["Coach", "A person who teaches a team how to play"],
+      ["Referee", "An official who applies the rules during a match"],
+      ["Host", "The person who welcomes guests to an event"],
+      ["Volunteer", "Someone who offers to help without expecting payment"]
+    ]
+  },
+  "Other Professional": {
+    "Communication": [
+      ["Picture", "An image that shows an object or idea"],
+      ["Question", "A message that asks for information"],
+      ["Answer", "A reply that gives the requested information"],
+      ["Announcement", "A message shared with a group to report news"],
+      ["Translation", "The same message expressed in another language"],
+      ["Transcript", "A written record of the words spoken in a conversation"]
+    ],
+    "Movement": [
+      ["Up", "The direction from the floor toward the ceiling"],
+      ["Down", "The direction rain falls toward the ground"],
+      ["Around", "The path of a train following a circular track"],
+      ["Parallel", "Two straight paths that stay the same distance apart"],
+      ["Diagonal", "A straight route between opposite corners of a square"],
+      ["Clockwise", "The direction the hands of a clock move"]
+    ],
+    "Learning": [
+      ["Book", "A collection of pages bound together"],
+      ["Pencil", "A writing tool that makes erasable graphite marks"],
+      ["Ruler", "A straight tool marked with units of length"],
+      ["Glossary", "A list of special words and their meanings in a book"],
+      ["Diagram", "A drawing that shows how parts fit together"],
+      ["Bibliography", "A list of sources used in a piece of writing"]
+    ],
+    "Daily Living": [
+      ["Home", "The place where someone lives"],
+      ["Store", "A place where goods are sold"],
+      ["Library", "A place where people borrow books"],
+      ["Post office", "A place that handles letters and packages"],
+      ["Transit stop", "A marked place where passengers wait for a bus or tram"],
+      ["Community center", "A neighborhood building for shared events and classes"]
+    ],
+    "Wellbeing": [
+      ["Rest", "Time spent relaxing between activities"],
+      ["Play", "An activity done for enjoyment"],
+      ["Friendship", "A caring connection between friends"],
+      ["Belonging", "The feeling of being included in a group"],
+      ["Independence", "The ability to make choices for oneself"],
+      ["Cooperation", "Working together toward a shared result"]
+    ],
+    "Accessibility": [
+      ["Ramp", "A sloped alternative to steps"],
+      ["Captions", "Words on screen that represent speech and sounds"],
+      ["Large print", "Text with bigger letters"],
+      ["Screen reader", "Software that speaks text and controls on a screen"],
+      ["Eye gaze", "A way to point by looking at an on-screen target"],
+      ["Switch scanning", "Choices are highlighted in order until a button selects one"]
+    ]
+  }
+}
