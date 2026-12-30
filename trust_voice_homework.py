@@ -17,6 +17,7 @@ from typing import Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
+import trust_point_credits as credits
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 
@@ -235,18 +236,20 @@ def submit(assignment_id: str, payload: HomeworkSubmit,
         """, (status, json.dumps(payload.answers), payload.reflection,
               result["score_percent"], result["passed"], identity_id, assignment_id))
         work = _work_item(cur.fetchone())
-        points_added = 0
+        points_added = pending = 0
         if result["passed"]:
+            challenge = f"homework:{assignment_id}"
             cur.execute("""
                 INSERT INTO verifyd_circle_rank_awards
                     (award_id, identity_id, challenge_id, kind, points, evidence_ref)
                 VALUES (%s,%s,%s,'challenge',%s,%s)
                 ON CONFLICT DO NOTHING RETURNING award_id
-            """, (str(uuid.uuid4()), identity_id, f"homework:{assignment_id}", item["points"],
+            """, (str(uuid.uuid4()), identity_id, challenge, item["points"],
                   f"verified-homework:{identity_id}:{assignment_id}"))
             if cur.fetchone():
-                points_added = item["points"]
+                points_added, pending = credits.schedule(cur, identity_id, 'rank', challenge, item["points"])
     return {
         "work": work, "result": result, "points_added": points_added,
-        "rank_credit": "awarded_once" if points_added else "none",
+        "points_pending": pending,
+        "rank_credit": "awarded_once" if points_added or pending else "none",
     }

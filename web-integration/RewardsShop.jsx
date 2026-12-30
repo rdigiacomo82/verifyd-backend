@@ -5,6 +5,8 @@ import {ShippingFields,emptyShipping,validShipping} from "./ShippingFields.jsx";
 // Parent supplies its existing verified identity session and trusted API base.
 // Never read/write credentials in local storage, URL parameters, logs or drafts.
 const fmt = n => new Intl.NumberFormat().format(n);
+const easternDay = new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",dateStyle:"medium"});
+const creditDate = iso => new Intl.DateTimeFormat("en-US",{timeZone:"UTC",dateStyle:"medium"}).format(new Date(iso+"T00:00:00Z"));
 const labels = {requested:"Pending review",approved:"Approved",fulfilled:"Fulfilled",cancelled:"Cancelled — points returned",declined:"Declined — points returned"};
 
 export function RewardsShop({identityKey, token, apiBase = "https://verifyd-backend.onrender.com", profileOnly = false, onOptOut}) {
@@ -58,7 +60,14 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
     live.current=true;refresh();
     const onFocus=()=>{if(!busy.current)refresh();};
     window.addEventListener("focus",onFocus);
-    return ()=>{live.current=false;generation.current++;transport.current?.abort();window.removeEventListener("focus",onFocus);};
+    // A foreground session can cross a credit date without a focus event.
+    let day=easternDay.format(new Date());
+    const timer=window.setInterval(()=>{
+      if(document.hidden||busy.current)return;
+      const current=easternDay.format(new Date());
+      if(current!==day){day=current;refresh();}
+    },60000);
+    return ()=>{live.current=false;generation.current++;transport.current?.abort();window.removeEventListener("focus",onFocus);window.clearInterval(timer);};
   },[token,root,profileOnly]); // key resets on account switch
   const products=catalog?.products||[];
   const count=Object.values(cart).reduce((a,b)=>a+b,0);
@@ -120,13 +129,19 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
   }
   if(!identityKey||!token)return null;
   return <section className="vfr-shop" aria-label={profileOnly?"Your reward points":"VeriFYD Rewards Shop"}>
-    {!profileOnly&&<><h2>Rewards Shop</h2><p>Trade earned activity points for school supplies, creative activities and games. Your lifetime activity rank stays the same.</p></>}
+    {!profileOnly&&<><h2>Rewards Shop</h2><p>Trade available points for school supplies, creative activities and games. Spending points keeps your lifetime activity rank intact.</p></>}
     {loading&&<p role="status">Loading rewards…</p>}
     {error&&<p role="status">{error} <button onClick={refresh}>Refresh</button></p>}
     {account&&<div className="vfr-balances" aria-label="Your private reward balance">{[
-      ["Earned",account.balance.points_earned],["Used",account.balance.points_used],["Available",account.balance.points_available],
+      ["Credited",account.balance.points_earned],["Used",account.balance.points_used],["Available",account.balance.points_available],
       ["Reserved",account.balance.points_reserved],["Fulfilled",account.balance.points_spent]
     ].map(([label,n])=><div key={label}><span>{label}</span><strong>{fmt(n)}</strong></div>)}</div>}
+    {account?.balance.daily_limit>0&&<section className="vfr-credit" aria-label="Daily reward credits">
+      <strong>{fmt(account.balance.pending_points)} Shop points pending</strong>
+      {account.balance.next_credit_date&&<span>Next Shop credit on <time dateTime={account.balance.next_credit_date}>{creditDate(account.balance.next_credit_date)}</time></span>}
+      <span>VeriFYD credits up to {fmt(account.balance.daily_limit)} points per weekday across all apps and Shop bonuses. Extra points and weekend earnings carry over to the next weekdays, Eastern time.</span>
+      <small>{fmt(account.balance.credited_today)} points credited today across VeriFYD. Only available points can be spent.</small>
+    </section>}
     {account&&champion&&<section className="vfr-champion" aria-label="Champion reward progress">
       <h3>Champion · final reward tier</h3>
       <p>Choose a full PaddleZlam or Spikeball set when you reach all three milestones. Every new set requires another journey.</p>
@@ -137,9 +152,9 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
       ].map(([label,value,goal])=><div key={label}><label>{label}: {fmt(Math.min(value,goal))} / {fmt(goal)}</label>
         <progress aria-label={label} value={Math.min(value,goal)} max={goal}/></div>)}</div>
       <p><strong>{!champion.enabled?"Program not active yet":champion.ready?"Milestone reached — check stock":champion.unlocked?"Milestone reached — save your points":"Keep building your progress"}</strong></p>
-      <p>For each completed qualifying week, earn {fmt(champion.weekly_bonus)} extra shop points: 2 verified assignments and 1 verified game, or 3 verified assignments. A stretch week requires 2 assignments and an Explorer/Expert game, or 4 assignments.</p>
+      <p>Each qualifying week adds {fmt(champion.weekly_bonus)} Shop points to the same daily schedule. Complete 2 verified assignments and 1 verified game, or 3 verified assignments. A stretch week requires 2 assignments and an Explorer/Expert game, or 4 assignments.</p>
       <p>Weeks count after they finish. Breaks do not reset progress. Shop bonuses do not change your Nova or identity rank.{champion.therapy_practice_pilot&&" Eligible nonclinical Therapy practice assignments reviewed in the restricted adult test program also count."}</p>
-      <small>Shop bonus points earned: {fmt(account.balance.shop_bonus_points||0)}</small>
+      <small>Shop bonuses · {fmt(account.balance.shop_bonus_points||0)} credited · {fmt(account.balance.shop_bonus_pending||0)} pending</small>
     </section>}
     {!profileOnly&&catalog&&<><div className="vfr-products">{products.map(p=><article key={p.sku} className={p.premium?"vfr-premium":undefined}>
       {p.image?<img src={new URL(p.image,apiBase).href} alt={p.name} loading="lazy"/>:<div className="vfr-photo-pending">Product photo pending approval</div>}

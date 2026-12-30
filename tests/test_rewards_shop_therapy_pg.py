@@ -171,7 +171,9 @@ class TherapyRewardsIntegration(unittest.TestCase):
             VALUES(%s,%s,%s,%s,%s,%s,%s::date::timestamp AT TIME ZONE 'America/New_York')""",
             (str(uuid.uuid4()), user, challenge, kind, points, evidence, day))
 
+    @patch.object(shop.credits, "TODAY", "date_trunc('week',NOW() AT TIME ZONE 'America/New_York')::date")
     def test_verified_therapy_review_to_wallet_and_champion(self):
+        # Simulate Monday even on a weekend CI run.
         # Both the current adult-only restriction and real route permissions.
         health = self.call("GET", PRACTICE + "/health", PRO)
         self.assertTrue(health["adult_only"])
@@ -226,7 +228,9 @@ class TherapyRewardsIntegration(unittest.TestCase):
         result = self.call("POST", STUDIO + f"/sessions/{session['session_id']}/step", LEARNER,
                            {"activity_id": "compass", "step_index": 0, "action": "completed",
                             "step_token": session["step_token"]})
-        self.assertEqual(result["points_added"], 10)
+        self.assertEqual(result["points_added"], 0)
+        self.assertEqual(result["points_pending"], 10)
+        self.assertEqual(self.me()["balance"]["pending_points"], 0)
         self.assertEqual(self.me()["balance"]["rank_points"], 20)
         self.assertEqual(self.me()["champion"]["qualifying_weeks"], 0)
 
@@ -266,7 +270,10 @@ class TherapyRewardsIntegration(unittest.TestCase):
             self.assertTrue(first["champion"]["therapy_practice_pilot"])
             self.assertEqual(first["champion"]["qualifying_weeks"], 1)
             self.assertEqual(first["champion"]["stretch_weeks"], 1)
-            self.assertEqual(first["balance"]["shop_bonus_points"], 160)
+            self.assertEqual(first["balance"]["shop_bonus_points"], 0)
+            self.assertEqual(first["balance"]["shop_bonus_pending"], 160)
+            self.assertEqual(first["balance"]["pending_points"], 160)
+            self.assertEqual(first["balance"]["credited_today"], 20)
             self.assertFalse(first["champion"]["unlocked"])
             self.assertEqual(self.me()["balance"], first["balance"])
             self.assertEqual(self.me(OTHER)["balance"]["points_earned"], 0)
@@ -284,12 +291,12 @@ class TherapyRewardsIntegration(unittest.TestCase):
             with db() as conn:
                 conn.cursor().execute("""UPDATE verifyd_shop_inventory SET stock=1,enabled=TRUE,
                     landed_cents=100,approved_image='/static/rewards-shop/synthetic.jpg' WHERE sku='pencils'""")
-            # The existing fixture earns 186 eligible points after its week;
-            # use synthetic independently reviewed rank awards to fund checkout.
+            # Fund checkout with legacy reviewed rank awards. Pending
+            # points cannot pay for even part of the order.
             with db() as conn:
                 cur=conn.cursor()
-                for i in range(4):
-                    self.synthetic_award(cur, LEARNER, f"classroom:extra-{i}", f"classroom-review:extra-{i}:{LEARNER}", 5, "challenge", self.monday)
+                for i in range(40):
+                    self.synthetic_award(cur, LEARNER, f"classroom:extra-{i}", f"classroom-review:extra-{i}:{LEARNER}", 5, "challenge", self.start - timedelta(days=1))
             first=self.me()
             request = {"request_key": str(uuid.uuid4()), "items": [{"sku": "pencils", "quantity": 1}],"shipping":TEST_SHIPPING}
             receipt = self.call("POST", SHOP + "/requests", LEARNER, request, status=202)
@@ -307,7 +314,8 @@ class TherapyRewardsIntegration(unittest.TestCase):
 
         # Pausing the source retains established shop credits, and removal
         # prevents an outstanding unreviewed task from becoming an award.
-        self.assertEqual(self.me()["balance"]["shop_bonus_points"], 160)
+        self.assertEqual(self.me()["balance"]["shop_bonus_points"], 0)
+        self.assertEqual(self.me()["balance"]["shop_bonus_pending"], 160)
         pending, _ = self.assignment(program, 5)
         self.call("POST", pending + "/publish", PRO)
         self.call("PUT", pending + "/my-response", LEARNER, {"action": "submit", "response": "fictional pending"})

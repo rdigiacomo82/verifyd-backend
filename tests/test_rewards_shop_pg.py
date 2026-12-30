@@ -63,6 +63,7 @@ class Tests(unittest.TestCase):
                 cur.execute("SET search_path TO "+SCHEMA)
                 cur.execute("CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,status TEXT,email_verified BOOLEAN)")
                 cur.execute("CREATE TABLE verifyd_circle_rank_awards(identity_id TEXT REFERENCES verifyd_identities(id) ON DELETE CASCADE,points INTEGER,challenge_id TEXT,kind TEXT,evidence_ref TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(identity_id,challenge_id))")
+                shop.credits.migrate(cur)
         finally:c.close()
         shop.schema()
     @classmethod
@@ -134,6 +135,66 @@ class Tests(unittest.TestCase):
         with db() as conn:conn.cursor().execute("DELETE FROM verifyd_identities WHERE id='a'")
         self.assertEqual(self.stock("notebook"),4)
         self.assertEqual(self.stock("pencils"),3)
+    def test_shared_credit_limit_and_private_shop_schedule(self):
+        with db() as conn:
+            cur=conn.cursor()
+            cur.execute("SELECT (NOW() AT TIME ZONE 'America/New_York')::date AS today")
+            today=cur.fetchone()["today"]
+            start=today-timedelta(weeks=1,days=today.weekday())
+            cur.execute("DELETE FROM verifyd_circle_rank_awards WHERE identity_id='a'")
+            # Five existing verified assignments qualify for one Champion bonus.
+            cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref,created_at)
+                SELECT 'a',5,'classroom:old-'||n,'challenge','classroom-review:old-'||n||':a',
+                %s::date::timestamp AT TIME ZONE 'America/New_York' FROM generate_series(1,5) n""",(start,))
+            # A new 5-point completion and Champion share the same 20-point budget.
+            cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+                VALUES('a',5,'classroom:new','challenge','classroom-review:new:a')""")
+            shop.credits.schedule(cur,"a","rank","classroom:new",5)
+        weekday=today.weekday()<5
+        with patch.dict(os.environ,{shop.CHAMPION_FLAG:"1",shop.CHAMPION_START:start.isoformat()}):
+            wallet=points("a")
+            self.assertEqual(wallet["daily_limit"],20)
+            self.assertEqual(wallet["credited_today"],20 if weekday else 0)
+            self.assertEqual(wallet["rank_points"],30 if weekday else 25)
+            self.assertEqual(wallet["rank_points_pending"],0 if weekday else 5)
+            self.assertEqual(wallet["shop_bonus_points"],15 if weekday else 0)
+            self.assertEqual(wallet["shop_bonus_pending"],145 if weekday else 160)
+            self.assertEqual(wallet["pending_points"],145 if weekday else 165)
+            self.assertEqual(wallet["points_available"],45 if weekday else 25)
+            next_day=today+timedelta(days=1)
+            while next_day.weekday()>=5:next_day+=timedelta(days=1)
+            self.assertEqual(wallet["next_credit_date"],next_day.isoformat())
+            with db() as conn:
+                cur=conn.cursor()
+                # This award consumes future capacity but cannot fund the Shop.
+                cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+                    VALUES('a',50,'therapy:studio:test','challenge','studio:test:a')""")
+                shop.credits.schedule(cur,"a","rank","therapy:studio:test",50)
+                # Keep one more full eligible receipt pending to clear 200 at face value.
+                cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+                    VALUES('a',25,'arcade-logic-explorer','game',%s)""",("arcade-session:"+str(uuid.uuid4()),))
+                shop.credits.schedule(cur,"a","rank","arcade-logic-explorer",25)
+            self.assertEqual(points("a")["pending_points"],wallet["pending_points"]+25)
+            self.assertEqual(points("a")["points_available"],wallet["points_available"])
+            result=call("POST","/requests",json=cart(("pencils",1)))
+            self.assertEqual(result.status_code,409,result.text)
+            self.assertEqual(result.json()["detail"]["error"],"insufficient_points")
+            self.assertEqual(points("b")["pending_points"],0)
+    def test_existing_champion_bonus_is_not_rescheduled(self):
+        with db() as conn:
+            cur=conn.cursor()
+            cur.execute("SELECT date_trunc('week',NOW() AT TIME ZONE 'America/New_York')::date - 7 AS start")
+            start=cur.fetchone()["start"]
+            cur.execute("""UPDATE verifyd_circle_rank_awards SET created_at=%s::date::timestamp
+                AT TIME ZONE 'America/New_York' WHERE identity_id='a'""",(start,))
+            cur.execute("""INSERT INTO verifyd_shop_champion_weeks(identity_id,week_start,stretch,points)
+                VALUES('a',%s,TRUE,160)""",(start,))
+        with patch.dict(os.environ,{shop.CHAMPION_FLAG:"1",shop.CHAMPION_START:start.isoformat()}):
+            wallet=points("a")
+            self.assertEqual(wallet["shop_bonus_points"],160)
+            self.assertEqual(wallet["pending_points"],0)
+            self.assertEqual(wallet["points_available"],660)
+            self.assertIsNone(wallet["next_credit_date"])
     def test_champion_weeks_and_reservation(self):
         # Synthetic data only, 28 finished local weeks; 2 teacher-reviewed
         # assignments and 1 verified Explorer game per week. Old awards/
@@ -163,17 +224,20 @@ class Tests(unittest.TestCase):
             # Choose a sufficient original rank balance (not a fabricated week).
             cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref,created_at)
                     SELECT 'a',5,'classroom:historical-'||n,'challenge','classroom-review:historical-'||n||':a',
-                    (%s::date - 1)::timestamp AT TIME ZONE 'America/New_York' FROM generate_series(1,1400) n""",(start,))
+                    (%s::date - 1)::timestamp AT TIME ZONE 'America/New_York' FROM generate_series(1,2000) n""",(start,))
             cur.execute("""UPDATE verifyd_shop_inventory SET landed_cents=6900 WHERE sku='paddlezlam-pro-set'""")
         with patch.dict(os.environ,{shop.CHAMPION_FLAG:"1",shop.CHAMPION_START:start.isoformat()}):
             response=call("GET","/me").json()
             self.assertEqual(response["champion"]["qualifying_weeks"],28)
             self.assertEqual(response["champion"]["stretch_weeks"],17)
-            self.assertEqual(response["balance"]["shop_bonus_points"],28*160)
+            wallet=response["balance"]
+            self.assertEqual(wallet["shop_bonus_points"]+wallet["shop_bonus_pending"],28*160)
+            self.assertLessEqual(wallet["shop_bonus_points"],20)
+            self.assertEqual(wallet["pending_points"],wallet["shop_bonus_pending"])
             self.assertTrue(response["champion"]["ready"])
             with ThreadPoolExecutor(max_workers=2) as pool:
                 snapshots=list(pool.map(lambda _:call("GET","/me").json(),range(2)))
-            self.assertTrue(all(x["balance"]["shop_bonus_points"]==28*160 for x in snapshots))
+            self.assertTrue(all(x["balance"]==wallet for x in snapshots))
             payload=cart(("paddlezlam-pro-set",1))
             first=call("POST","/requests",json=payload)
             self.assertEqual(first.status_code,202,first.text)
@@ -187,8 +251,8 @@ class Tests(unittest.TestCase):
             self.assertEqual(call("GET","/me","b").json()["champion"]["qualifying_weeks"],0)
             with patch.dict(os.environ,{shop.CHAMPION_START:(start-timedelta(weeks=1)).isoformat()}):
                 self.assertFalse(call("GET","/me").json()["champion"]["enabled"])
-                self.assertEqual(call("GET","/me").json()["balance"]["shop_bonus_points"],28*160)
-        self.assertEqual(call("GET","/me").json()["balance"]["shop_bonus_points"],28*160)
+                self.assertEqual(points("a"),wallet)
+        self.assertEqual(points("a"),wallet)
         self.assertEqual(call("POST","/requests",json=cart(("paddlezlam-pro-set",1))).json()["detail"]["error"],"champion_milestone_locked")
     def test_premium_cost_cap(self):
         with db() as conn:

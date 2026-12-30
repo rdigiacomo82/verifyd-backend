@@ -13,6 +13,15 @@ f=importlib.util.module_from_spec(spec);spec.loader.exec_module(f)
 f.Tests.setUpClass()
 try:
     t=f.Tests('test_k12_consent_redemption_isolation');t.setUp();t.enroll();t.consent();t.earn()
+    with f.db() as conn:
+        cur=conn.cursor()
+        cur.execute("UPDATE verifyd_circle_rank_awards SET created_at=NOW()-INTERVAL '1 week' WHERE identity_id='a'")
+        cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+            VALUES('a',20,'therapy:studio:fixture','challenge','studio:fixture:a')""")
+        f.shop.credits.schedule(cur,'a','rank','therapy:studio:fixture',20)
+        cur.execute("""INSERT INTO verifyd_circle_rank_awards(identity_id,points,challenge_id,kind,evidence_ref)
+            VALUES('a',5,'classroom:queued','challenge','classroom-review:queued:a')""")
+        f.shop.credits.schedule(cur,'a','rank','classroom:queued',5)
     dist=here.parent/'web-integration'/'.test-dist'
     @f.app.get('/fixture.js')
     def js():return FileResponse(dist/'fixture.js',media_type='application/javascript')

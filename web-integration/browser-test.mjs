@@ -13,6 +13,10 @@ try{
  for(let i=0;i<80;i++){try{if((await fetch(url)).ok)break;}catch{}if(i===79)throw Error('Fixture not ready');await new Promise(r=>setTimeout(r,400));}
  async function check(browserType,options,name){const browser=await browserType.launch({headless:true});try{const page=await browser.newPage(options);page.on('pageerror',e=>console.error(e));await page.goto(url);const button=(name)=>page.getByRole('button',{name,exact:true});const balance=()=>page.getByLabel('Your private reward balance');const shop=()=>page.getByRole('heading',{name:'Rewards Shop',exact:true});const pick=async(label,v)=>page.getByLabel(label,{exact:true}).selectOption(v);
   await button('Shop').click();await shop().waitFor();await balance().getByText('500',{exact:true}).first().waitFor();
+  const credits=page.getByRole('region',{name:'Daily reward credits'});
+  await credits.getByText('5 Shop points pending',{exact:true}).waitFor();
+  await credits.getByText(/up to 20 points per weekday/).waitFor();
+  assert.ok(/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(await credits.locator('time').getAttribute('datetime')));
   const fillShipping=async()=>{await page.getByLabel('Recipient (adult)',{exact:true}).fill('Fictional Adult');await page.getByLabel('Street address',{exact:true}).fill('123 Demo Lane');await page.getByLabel('City',{exact:true}).fill('Example');await page.getByLabel('State',{exact:true}).selectOption('NY');await page.getByLabel('ZIP code',{exact:true}).fill('11700');};
   const pencil=page.getByRole('article').filter({has:page.getByRole('heading',{name:'Mini colored pencils',exact:true})});await pencil.getByRole('button',{name:'Add to cart'}).click();await fillShipping();await button('Submit purchase request').click();await page.getByText('Request received.',{exact:false}).waitFor();await balance().getByText('300',{exact:true}).last().waitFor();
   for(const app of ['Classroom','Circle','Therapy']){await pick('App',app);await button('Shop').click();await balance().getByText('300',{exact:true}).last().waitFor();}

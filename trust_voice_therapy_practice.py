@@ -21,6 +21,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
+import trust_point_credits as credits
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 from trust_voice_permissions import ensure_trust_circle_schema
@@ -649,7 +650,7 @@ def _return_feedback(program_id,task_id,client_id,payload,user,educational):
     available = rewards_enabled()
     if available:
         ensure_rewards()
-    added = 0
+    added = pending = 0
     with get_db() as conn:
         cur=conn.cursor()
         group = _owner(cur,program_id,user)
@@ -678,12 +679,14 @@ def _return_feedback(program_id,task_id,client_id,payload,user,educational):
             raise HTTPException(409,detail={"error":"submitted_response_not_found"})
         if points:
             # Only opaque identifiers enter the shared participation ledger.
+            challenge = "therapy:practice:" + task_id
             cur.execute("""INSERT INTO verifyd_circle_rank_awards
                 (award_id,identity_id,challenge_id,kind,points,evidence_ref)
                 VALUES (%s,%s,%s,'challenge',%s,%s)
                 ON CONFLICT DO NOTHING RETURNING award_id""",
-                (str(uuid.uuid4()),client_id,"therapy:practice:"+task_id,points,
+                (str(uuid.uuid4()),client_id,challenge,points,
                  "practice-review:"+task_id+":"+client_id))
-            added=points if cur.fetchone() else 0
-    return {"work":_row(rec),"clinical_grade":False,"trust_rank_awarded":bool(added),
-            "trust_rank_points_added":added}
+            if cur.fetchone():
+                added, pending = credits.schedule(cur, client_id, 'rank', challenge, points)
+    return {"work":_row(rec),"clinical_grade":False,"trust_rank_awarded":bool(added or pending),
+            "trust_rank_points_added":added,"trust_rank_points_pending":pending}

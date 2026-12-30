@@ -59,6 +59,7 @@ PRIVATE_ROWS = {
     'verifyd_voice_circle_invitations': ('invitee_id',),
     'verifyd_circle_homework_work': ('identity_id',),
     'verifyd_circle_personal_coursework': ('identity_id',),
+    'verifyd_trust_point_credits': ('identity_id',),
     'verifyd_circle_rank_awards': ('identity_id',),
     'verifyd_circle_rank_profiles': ('identity_id',),
     'verifyd_circle_rank_card_requests': ('identity_id',),

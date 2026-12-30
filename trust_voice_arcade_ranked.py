@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
+import trust_point_credits as credits
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 from trust_voice_arcade_bonus import BONUS_GAMES,BONUS_IDS,required_points,public_round,verify_bonus_round
@@ -217,8 +218,7 @@ def catalog(authorization:Optional[str]=Header(default=None)):
         cur.execute('''SELECT challenge_id FROM verifyd_circle_rank_awards WHERE identity_id=%s
             AND challenge_id LIKE 'arcade-%%' ''',(user,))
         earned = {r['challenge_id'] for r in cur.fetchall()}
-        cur.execute('SELECT COALESCE(SUM(points),0) AS points FROM verifyd_circle_rank_awards WHERE identity_id=%s',(user,))
-        points=int(cur.fetchone()['points'])
+        points = credits.score(cur, user)
     return {'games':list(GAMES if bonus_enabled() else GAMES[:5]),'points':points,
             'bonus_enabled':bonus_enabled(),
             'bonus_games':[{'id':gid,**meta,'required_beginner_points':required_points(gid,0)} for gid,meta in BONUS_GAMES.items()] if bonus_enabled() else [],'levels':[{'level':i,'label':LEVEL_NAMES[i],'points':LEVEL_POINTS[i]} for i in range(3)],
@@ -242,8 +242,7 @@ def begin(payload:Begin,authorization:Optional[str]=Header(default=None)):
         cur = conn.cursor()
         if payload.game in BONUS_IDS:
             minimum=required_points(payload.game,payload.level)
-            cur.execute('SELECT COALESCE(SUM(points),0) AS score FROM verifyd_circle_rank_awards WHERE identity_id=%s',(user,))
-            if int(cur.fetchone()['score'])<minimum:
+            if credits.score(cur, user) < minimum:
                 raise HTTPException(403,detail={'error':'game_locked','required_points':minimum})
         if linked:
             from trust_voice_classrooms import _member
@@ -278,7 +277,7 @@ def begin(payload:Begin,authorization:Optional[str]=Header(default=None)):
 def round_complete(session_id:str,payload:RoundProof,authorization:Optional[str]=Header(default=None)):
     user = identity(authorization)
     schema()
-    added=0
+    added = pending = 0
     verified=False
     already_earned=False
     with get_db() as conn:
@@ -324,16 +323,17 @@ def round_complete(session_id:str,payload:RoundProof,authorization:Optional[str]
                     (award_id,identity_id,challenge_id,kind,points,evidence_ref)
                     VALUES (%s,%s,%s,'game',%s,%s) ON CONFLICT DO NOTHING RETURNING award_id''',
                     (str(uuid.uuid4()),user,key,LEVEL_POINTS[row['level']],f'arcade-session:{session_id}'))
-                added=LEVEL_POINTS[row['level']] if cur.fetchone() else 0
-                already_earned=not bool(added)
+                already_earned = cur.fetchone() is None
+                if not already_earned:
+                    added, pending = credits.schedule(cur, user, 'rank', key, LEVEL_POINTS[row['level']])
                 if row['assignment_id']:
                     cur.execute('''INSERT INTO verifyd_class_game_completions
                         (assignment_id,student_id,evidence_session_id) VALUES (%s,%s,%s)
                         ON CONFLICT DO NOTHING''',(row['assignment_id'],user,session_id))
     result={'correct':verified,'round':payload.round+1 if verified else payload.round,
             'completed':bool(verified and payload.round+1>=ROUND_COUNTS[row['level']]),
-            'points_added':added,'already_earned':already_earned,
-            'rank_updated':bool(added),'next_step':'continue' if verified else 'try_again'}
+            'points_added':added,'points_pending':pending,'already_earned':already_earned,
+            'rank_updated':bool(added or pending),'next_step':'continue' if verified else 'try_again'}
     if verified and row['game'] in BONUS_IDS and payload.round+1<ROUND_COUNTS[row['level']]:
         result['bonus_puzzle']=public_round(row['game'],row['level'],payload.round+1,row['seed'])
     return result
@@ -389,10 +389,7 @@ def assign_to_class(class_id:str,payload:TeacherGameAssignment,authorization:Opt
             raise HTTPException(422,detail={'error':'recipient_not_enrolled'})
         if payload.game in BONUS_IDS:
             minimum=required_points(payload.game,payload.level)
-            cur.execute('''SELECT identity_id,COALESCE(SUM(points),0) AS points
-                FROM verifyd_circle_rank_awards WHERE identity_id=ANY(%s)
-                GROUP BY identity_id''',(payload.recipient_ids,))
-            scores={item['identity_id']:int(item['points']) for item in cur.fetchall()}
+            scores = credits.scores(cur, payload.recipient_ids)
             if any(scores.get(student_id,0)<minimum for student_id in payload.recipient_ids):
                 raise HTTPException(422,detail={'error':'game_locked_for_some_students','required_points':minimum})
         cur.execute('''INSERT INTO verifyd_class_game_assignments

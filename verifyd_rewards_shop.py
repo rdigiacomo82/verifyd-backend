@@ -18,6 +18,7 @@ from typing import Literal
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from database import get_db
+import trust_point_credits as credits
 
 router = APIRouter(prefix="/shop", tags=["VeriFYD Rewards Shop"])
 FLAG = "VERIFYD_REWARDS_SHOP_ENABLED"
@@ -449,25 +450,42 @@ def sync_champion(cur,user,awards=None):
         qualified,stretch=week_qualification(assignments,games,advanced)
         if qualified:
             cur.execute("""INSERT INTO verifyd_shop_champion_weeks(identity_id,week_start,stretch,points)
-                VALUES(%s,%s,%s,%s) ON CONFLICT(identity_id,week_start) DO NOTHING""",
+                VALUES(%s,%s,%s,%s) ON CONFLICT(identity_id,week_start) DO NOTHING
+                RETURNING week_start""",
                 (user,week,stretch,WEEKLY_REWARD_POINTS))
+            if cur.fetchone():
+                # Existing bonuses stay fully credited. Only new receipts get scheduled.
+                credits.schedule(cur,user,"champion",week.isoformat(),WEEKLY_REWARD_POINTS)
     return True
 
 
 def balance(cur,user):
     _lock_user(cur,user)
+    credits.lock(cur,user)
     enrollment=_access(cur,user)
     awards=verified_awards(cur,user,enrollment)
     sync_champion(cur,user,awards)
+    # Verify full award receipts for eligibility and week milestones. Only
+    # their released installments may be reserved or spent in the Shop.
+    rank={("rank",r["challenge_id"]):int(r["points"]) for r in awards}
+    cur.execute("SELECT week_start,points FROM verifyd_shop_champion_weeks WHERE identity_id=%s",(user,))
+    bonus={("champion",r["week_start"].isoformat()):int(r["points"]) for r in cur.fetchall()}
+    pending=credits.pending(cur,user)
+    rank_pending=sum(pending.get(key,0) for key in rank)
+    bonus_pending=sum(pending.get(key,0) for key in bonus)
+    rank_points=sum(rank.values())-rank_pending
+    bonus_points=sum(bonus.values())-bonus_pending
+    # Daily usage is shared. Pending totals and next date exclude sources
+    # that cannot be redeemed here, including awards before K–12 consent.
+    schedule=credits.summary(cur,user,eligible_keys=rank.keys() | bonus.keys())
     cur.execute("""SELECT
-        (SELECT COALESCE(SUM(points),0) FROM verifyd_shop_champion_weeks WHERE identity_id=%s) AS shop_bonus_points,
         COALESCE(SUM(points) FILTER (WHERE status IN ('requested','approved')),0) AS points_reserved,
         COALESCE(SUM(points) FILTER (WHERE status='fulfilled'),0) AS points_spent
-        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,user))
+        FROM verifyd_shop_requests WHERE identity_id=%s""",(user,))
     data={k:int(v) for k,v in cur.fetchone().items()}
-    rank_points=sum(int(r["points"]) for r in awards)
-    return {**summarize(rank_points+data["shop_bonus_points"],data["points_reserved"],data["points_spent"]),
-            "rank_points":rank_points,"shop_bonus_points":data["shop_bonus_points"]}
+    return {**summarize(rank_points+bonus_points,data["points_reserved"],data["points_spent"]),
+            **schedule,"rank_points":rank_points,"shop_bonus_points":bonus_points,
+            "rank_points_pending":rank_pending,"shop_bonus_pending":bonus_pending}
 
 
 def summarize(points_earned, points_reserved, points_spent):
@@ -506,7 +524,9 @@ def champion_progress(cur,user,available):
 
 
 def _lock_user(cur, user):
-    cur.execute("SELECT status,email_verified FROM verifyd_identities WHERE id=%s FOR UPDATE",(user,))
+    # Serialize Shop writes and protect status without blocking the foreign
+    # key checks of a concurrent producer that holds the credit lock.
+    cur.execute("SELECT status,email_verified FROM verifyd_identities WHERE id=%s FOR NO KEY UPDATE",(user,))
     row = cur.fetchone()
     if not row or row["status"] != "active" or row["email_verified"] is not True:
         fail(401,"session_required")

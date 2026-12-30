@@ -1,22 +1,26 @@
 """Remote alert notifications for com.verifyd.safety, isolated from VoIP tokens."""
+import asyncio
 import hashlib
 import secrets
 from fastapi.responses import JSONResponse
 from safety_delivery_logging import delivery_logger
 import android_delivery_timing as delivery_timing
+import safety_live_activity as live_activity
 import os
 import re
 import time
 from typing import Literal, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from database import get_db
 from safety_notification_policy import native_payloads
 
 router = APIRouter(prefix="/safety-native")
+router.include_router(live_activity.router)
 log = delivery_logger(__name__)
 
 
@@ -31,14 +35,17 @@ def enabled():
     return os.getenv("VERIFYD_SAFETY_NATIVE_PUSH_ENABLED", "").lower() == "true"
 
 
+def _apple_reference(installation, day):
+    value = f"verifyd-safety-diag-v1:{day}:{str(UUID(str(installation))).lower()}"
+    return hashlib.sha256(value.encode("ascii")).hexdigest()[:8].upper()
+
+
 def _apple_match_code(transport, installation):
     """Daily UTC diagnostic only. Never use for authorization or routing."""
     if transport not in ("apns-production", "apns-sandbox"):
         return ""
     try:
-        day = int(time.time()) // 86400
-        value = f"verifyd-safety-diag-v1:{day}:{str(UUID(str(installation))).lower()}"
-        return hashlib.sha256(value.encode("ascii")).hexdigest()[:8].upper()
+        return _apple_reference(installation, int(time.time()) // 86400)
     except (TypeError, ValueError, AttributeError):
         return ""
 
@@ -234,6 +241,142 @@ def register(body: Registration, authorization: Optional[str] = Header(None)):
             _clear_renewal(cur,body.installation)
     _log_apple_registration(body)
     return {"registered": True}
+
+
+# Private TestFlight diagnostic. Never enqueue a school event, call deliver(),
+# or search for other phones belonging to the same person.
+_TEST_HANDLE = "robert22"
+_TEST_REFERENCE = "858C66AD"
+_TEST_DELAY = 15
+
+
+class AppleTestDevice(BaseModel, extra="forbid"):
+    installation: UUID
+    token_digest: str = Field(strict=True, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+
+class AppleTest(AppleTestDevice):
+    kind: Literal["urgent", "all_clear"]
+
+
+def _apple_test_owner(authorization, body):
+    if not enabled():
+        raise HTTPException(503, "Safety push unavailable")
+    from trust_voice_native_calls import _auth
+    identity, session = _auth(authorization, require_pilot=False)
+    handle = str(identity.get("handle_lower") or identity.get("handle") or "").strip().lower().lstrip("@")
+    # The displayed code rotates. Use the original 2026-12-30 UTC reference
+    # only to narrow the pilot. It is neither a credential nor a recipient.
+    if (session.get("purpose") != "trust_voice_session" or handle != _TEST_HANDLE
+            or _apple_reference(body.installation, 20817) != _TEST_REFERENCE):
+        raise HTTPException(403, "Private test unavailable")
+    return str(identity["id"]), str(session["session_id"])
+
+
+def _apple_test_binding(cur, body, identity_id, session_id):
+    # Both installation + transport and transport + token digest are unique.
+    # Resolve one current registration by all four credentials, including the
+    # session that enrolled it. Fail closed on revocation, account or token changes.
+    cur.execute("""SELECT d.ciphertext FROM verifyd_safety_native_devices d
+        JOIN verifyd_voice_sessions s USING (session_id,identity_id)
+        JOIN verifyd_identities i ON CAST(i.id AS TEXT)=d.identity_id
+        WHERE d.transport='apns-production' AND d.installation=%s AND d.digest=%s
+        AND d.identity_id=%s AND d.session_id=%s AND s.revoked_at IS NULL
+        AND i.status='active' AND lower(ltrim(i.handle_lower, '@'))=%s""",
+        (str(body.installation), body.token_digest, identity_id, session_id, _TEST_HANDLE))
+    return cur.fetchone()
+
+
+def _apple_test_reserve(cur, body):
+    # Shared between workers. Pin the first validated full installation across
+    # token refreshes. An alternate device cannot reuse even a colliding code.
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext('safety-testflight-apple-test'))")
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_apple_test_limit (
+        pilot TEXT PRIMARY KEY, binding TEXT NOT NULL, queued_at TIMESTAMPTZ NOT NULL)""")
+    binding = hashlib.sha256(body.installation.bytes).hexdigest()
+    cur.execute("""INSERT INTO verifyd_safety_apple_test_limit AS t (pilot,binding,queued_at)
+        VALUES ('ios14',%s,CURRENT_TIMESTAMP)
+        ON CONFLICT(pilot) DO UPDATE SET queued_at=EXCLUDED.queued_at
+        WHERE t.binding=EXCLUDED.binding AND t.queued_at <= CURRENT_TIMESTAMP - INTERVAL '30 seconds'
+        RETURNING pilot""", (binding,))
+    if not cur.fetchone():
+        raise HTTPException(429, "Wait before testing again", headers={"Retry-After": "30"})
+
+
+@router.post("/apple-test/eligibility")
+def apple_test_eligibility(body: AppleTestDevice, authorization: Optional[str] = Header(None)):
+    owner = _apple_test_owner(authorization, body)
+    with get_db() as conn:
+        if not _apple_test_binding(conn.cursor(), body, *owner):
+            raise HTTPException(409, "Check this device's registration")
+    return JSONResponse({"eligible": True}, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/apple-test", status_code=202)
+def queue_apple_test(body: AppleTest, background: BackgroundTasks, authorization: Optional[str] = Header(None)):
+    owner = _apple_test_owner(authorization, body)
+    with get_db() as conn:
+        cur = conn.cursor()
+        if not _apple_test_binding(cur, body, *owner):
+            raise HTTPException(409, "Check this device's registration")
+        _apple_test_reserve(cur, body)
+    test_id = str(uuid4())
+    background.add_task(_delayed_apple_test, body, owner, test_id, time.monotonic())
+    log.info("Safety private Apple test queued id=%s kind=%s", test_id, body.kind)
+    return JSONResponse({"queued": True, "delay_seconds": _TEST_DELAY, "test_id": test_id},
+                        status_code=202, headers={"Cache-Control": "no-store"})
+
+
+async def _delayed_apple_test(body, owner, test_id, queued_at):
+    # Allow the tester to lock the iPhone without holding a thread or database connection.
+    await asyncio.sleep(_TEST_DELAY)
+    await run_in_threadpool(_send_apple_test, body, owner, test_id, queued_at)
+
+
+def _send_apple_test(body, owner, test_id, queued_at):
+    try:
+        import httpx
+        from trust_voice_native_calls import _provider_token, _token_cipher
+        if not enabled() or time.monotonic() - queued_at > 30:
+            log.info("Safety private Apple test cancelled id=%s reason=disabled_or_stale", test_id)
+            return
+        with httpx.Client(http2=True, timeout=3, follow_redirects=False) as client:
+            bearer = _provider_token()
+            with get_db() as conn:
+                row = _apple_test_binding(conn.cursor(), body, *owner)
+            if not row or time.monotonic() - queued_at > 30:
+                log.info("Safety private Apple test cancelled id=%s reason=registration_or_delay", test_id)
+                return
+            token = _token_cipher().decrypt(row["ciphertext"].encode()).decode("ascii")
+            if (not re.fullmatch(r"(?:[0-9a-f]{2}){16,128}", token)
+                    or not secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), body.token_digest)):
+                log.warning("Safety private Apple test cancelled id=%s reason=token_mismatch", test_id)
+                return
+            ttl = 90
+            expires = str(int(time.time()) + ttl)
+            tag = "safety-test-" + test_id
+            # Reuse the production category, sound and interruption level, but
+            # never include incident keys, clear links or live alert language.
+            production, _ = native_payloads(body.kind, tag, ttl, int(expires))
+            aps = production["aps"]
+            label = "emergency" if body.kind == "urgent" else "All Clear"
+            aps["alert"] = {"title": f"TEST ONLY · Safety {label} sound",
+                            "body": "This is a test on this device. No school alert was sent."}
+            payload = {"aps": aps, "verifyd_safety": {"type": "remote_test", "kind": body.kind,
+                       "test_id": test_id, "expires_at": expires}}
+            # Send once while online. A queued test must never replace a stored
+            # school notification. The app separately ignores stale previews.
+            headers = {"authorization": "bearer " + bearer, "apns-push-type": "alert",
+                       "apns-topic": "com.verifyd.safety", "apns-priority": "10",
+                       "apns-id": test_id, "apns-expiration": "0", "apns-collapse-id": tag}
+            response = client.post(f"https://api.push.apple.com/3/device/{token}", headers=headers, json=payload)
+            log.info("Safety private Apple test APNs id=%s kind=%s status=%d result=%s",
+                     test_id, body.kind, response.status_code, "accepted" if response.is_success else "rejected")
+            if response.is_success:
+                live_activity.after_alert(body.installation, *owner, body.token_digest, body.kind, tag, private=True)
+    except Exception as exc:
+        # No URLs, tokens, APNs response body, handles or school data in logs.
+        log.warning("Safety private Apple test failed id=%s error=%s", test_id, type(exc).__name__)
 
 
 
@@ -437,6 +580,12 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                                      category, response.status_code, "accepted" if response.is_success else "rejected",
                                      device["transport"], wait_ms, int((time.monotonic() - started) * 1000), match)
                         invalid = response.status_code == 410
+                        if response.is_success and urgent and device["transport"] == "apns-production" and "session_hash" not in device:
+                            try:
+                                live_activity.after_alert(device["installation"], identity_id, device["session_id"],
+                                                          device["digest"], category, tag)
+                            except (IndexError, KeyError, TypeError):
+                                pass
                     if stage == "fcm":
                         log.info("Safety native FCM category=%s status=%d result=%s", category, response.status_code,
                                  "accepted" if response.is_success else _fcm_error_code(response))

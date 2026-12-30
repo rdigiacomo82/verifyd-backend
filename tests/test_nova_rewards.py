@@ -124,12 +124,12 @@ class Rewards(unittest.TestCase):
             if threshold:
                 self.assertEqual(rank.tier_for(threshold-1,999,999)['level'],i-1)
             self.assertEqual(rank.tier_for(threshold,0,0)['name'],name)
-            self.cur.fetchone.side_effect=[{},dict(points=threshold,unique_count=0,game_count=0)]
+            self.cur.fetchone.side_effect=[{},dict(points=threshold,unique_count=0,game_count=0),dict(used=0)]
             result=rank._snapshot('owner',True)
             self.assertEqual(result['eligible_cards'],list(nova.CARDS.values())[:i])
             self.assertEqual(result['next_tier'],nova.RULES[i+1] if i<6 else None)
             self.assertEqual(result['nova_coin']['earned'],i==6)
-        self.cur.fetchone.side_effect=[{},dict(points=155,unique_count=6,game_count=1)]
+        self.cur.fetchone.side_effect=[{},dict(points=155,unique_count=6,game_count=1),dict(used=0)]
         result=rank._snapshot('owner',True)
         self.assertEqual(result['tier']['name'],'Silver')
         self.assertEqual(result['eligible_cards'],['NOVA'])

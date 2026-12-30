@@ -18,6 +18,8 @@ MODULE = Path(__file__).resolve().parents[1] / "trust_voice_mission_arcade.py"
 class FakeStore:
     def __init__(self, points=0):
         self.points = points
+        self.remaining = 20
+        self.scheduled = []
         self.sessions = {}
         self.awards = set()
         self.cursor_obj = FakeCursor(self)
@@ -36,9 +38,7 @@ class FakeCursor:
         return self.one
     def execute(self, sql, params=()):
         normalized = " ".join(sql.split()).lower()
-        if "select coalesce(sum(points),0)" in normalized:
-            self.one = {"points": self.store.points}
-        elif "select count(*) as n from verifyd_circle_ranked_mission_sessions" in normalized:
+        if "select count(*) as n from verifyd_circle_ranked_mission_sessions" in normalized:
             self.one = {"n": len(self.store.sessions)}
         elif "insert into verifyd_circle_ranked_mission_sessions" in normalized:
             sid,uid,game,level,blob,token=params
@@ -65,7 +65,6 @@ class FakeCursor:
             if key in self.store.awards: self.one=None
             else:
                 self.store.awards.add(key)
-                self.store.points+=points
                 self.one={"award_id":award_id}
         else:
             raise AssertionError("Unexpected SQL in mocked API: "+normalized[:150])
@@ -80,6 +79,19 @@ def api(monkeypatch):
     rank=types.ModuleType("trust_voice_ranks")
     rank._schema=lambda:None
     rank.enabled=lambda:True
+    def schedule(cur, uid, source, challenge, points):
+        assert cur is store.cursor_obj and uid=="test-id" and source=="rank"
+        assert (uid,challenge) in store.awards
+        assert challenge not in store.scheduled
+        store.scheduled.append(challenge)
+        added = min(points,store.remaining)
+        store.remaining -= added
+        store.points += added
+        return added, points-added
+    credits=types.ModuleType("trust_point_credits")
+    credits.schedule=schedule
+    credits.score=lambda cur,uid:cur.store.points
+    monkeypatch.setitem(sys.modules,"trust_point_credits",credits)
     monkeypatch.setitem(sys.modules,"database",db)
     monkeypatch.setitem(sys.modules,"trust_voice_messages",msg)
     monkeypatch.setitem(sys.modules,"trust_voice_ranks",rank)
@@ -123,8 +135,11 @@ def test_points_only_after_validated_pass(api):
     assert store.points==10
     assert len(store.awards)==1
 
-def test_repeated_win_does_not_double_award(api):
+@pytest.mark.parametrize("remaining", [20, 3, 0])
+def test_repeated_win_does_not_double_award(api,remaining):
     m,store=api
+    store.remaining=remaining
+    added=min(remaining,10)
     for attempt in range(2):
         item=m.start(m.Start(game="mars-rescue",level=0),authorization="Bearer fake")
         token=item["step_token"]
@@ -133,9 +148,12 @@ def test_repeated_win_does_not_double_award(api):
                 m.Answer(step=step,choice=q["correct"],step_token=token),
                 authorization="Bearer fake")
             token=result["next_step_token"]
-        assert result["points_added"]==(10 if attempt==0 else 0)
-        if attempt: assert result["already_earned"] is True
-    assert store.points==10
+        assert result["points_added"]==(added if attempt==0 else 0)
+        assert result["points_pending"]==(10-added if attempt==0 else 0)
+        assert result["already_earned"] is bool(attempt)
+        assert result["rank_updated"] is (attempt==0)
+    assert store.points==added
+    assert len(store.scheduled)==1
 
 def test_wrong_answers_do_not_earn_rank(api):
     m,store=api

@@ -7,7 +7,7 @@ import sys
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace as NS
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from fastapi import HTTPException, Response
 from pydantic import ValidationError
@@ -31,6 +31,7 @@ class DraftTests(unittest.TestCase):
         def check(cur,group,user):
             if group!="private" or user!="owner":
                 raise HTTPException(404)
+        self.schedule = MagicMock(return_value=(5,0))
         self.enterContext(patch.dict(sys.modules,{
             "database":NS(get_db=connect),
             "trust_voice_messages":NS(_identity_from_bearer=lambda user:dict(id=user,status="active")),
@@ -39,6 +40,7 @@ class DraftTests(unittest.TestCase):
             "trust_voice_therapy_professionals":NS(professional_status=lambda u:"approved"),
             "trust_voice_therapy_achievements":NS(enabled=lambda:True),
             "trust_voice_ranks":NS(_schema=lambda:None),
+            "trust_point_credits":NS(schedule=self.schedule),
             "trust_voice_classrooms":NS(_identity=lambda u:u,_schema=lambda:None,_teacher=check),
         }))
         for mod in ("trust_voice_assignment_drafts","trust_voice_therapy_practice"):
@@ -149,6 +151,29 @@ class DraftTests(unittest.TestCase):
         self.db.execute("UPDATE verifyd_therapy_responses SET status='submitted'")
         self.assertEqual(self.p.educational_feedback(*args)["trust_rank_points_added"],0)
         self.assertEqual(self.db.execute("SELECT SUM(points) FROM verifyd_circle_rank_awards").fetchone()[0],5)
+        self.schedule.assert_called_once_with(ANY,"learner","rank","therapy:practice:a",5)
+
+    def test_pending_review_is_earned_once(self):
+        self.fixture()
+        self.schedule.return_value=(0,5)
+        args=("private","a","learner",self.p.PracticeReview(feedback="Great effort"),"owner")
+        first=self.p.review(*args)
+        self.assertTrue(first["trust_rank_awarded"])
+        self.assertEqual(first["trust_rank_points_added"],0)
+        self.assertEqual(first["trust_rank_points_pending"],5)
+        self.db.execute("UPDATE verifyd_therapy_responses SET status='submitted'")
+        again=self.p.review(*args)
+        self.assertFalse(again["trust_rank_awarded"])
+        self.assertEqual(again["trust_rank_points_pending"],0)
+        self.schedule.assert_called_once_with(ANY,"learner","rank","therapy:practice:a",5)
+
+    def test_schedule_failure_rolls_back_review_and_award(self):
+        self.fixture()
+        self.schedule.side_effect=RuntimeError("schedule unavailable")
+        args=("private","a","learner",self.p.PracticeReview(feedback="Great effort"),"owner")
+        self.assertRaises(RuntimeError,self.p.review,*args)
+        self.assertEqual(self.db.execute("SELECT status FROM verifyd_therapy_responses").fetchone()[0],"submitted")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM verifyd_circle_rank_awards").fetchone()[0],0)
 
     def test_professional_awards(self):
         self.fixture()

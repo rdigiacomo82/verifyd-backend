@@ -10,6 +10,7 @@ raw activity result, or client-supplied completion as proof.
 """
 from __future__ import annotations
 
+import trust_point_credits as credits
 import nova_rewards
 import nova_coins
 import os
@@ -121,6 +122,7 @@ def _schema():
                 )
             """)
             nova_rewards.migrate(cur)
+            credits.migrate(cur)
         _schema_ready = True
 
 
@@ -139,15 +141,34 @@ def _snapshot(identity_id: str, owner: bool = False):
         cur.execute("""SELECT show_public_number, selected_avatar
                        FROM verifyd_circle_rank_profiles WHERE identity_id=%s""", (identity_id,))
         profile = cur.fetchone() or {}
-        cur.execute("""SELECT COALESCE(SUM(points),0) AS points,
-                           EXISTS(SELECT 1 FROM verifyd_nova_legacy WHERE identity_id=%s) AS legacy_nova, COUNT(*) AS unique_count,
-                           COUNT(*) FILTER (WHERE kind='game') AS game_count
-                       FROM verifyd_circle_rank_awards WHERE identity_id=%s""", (identity_id,identity_id))
+        # A consistent view of all receipts and their future daily slices.
+        # Verified work cannot be replayed while its points are waiting.
+        credits.lock(cur, identity_id)
+        cur.execute(f"""WITH available AS (
+                SELECT a.kind,a.points-COALESCE(q.held,0) AS credited
+                FROM verifyd_circle_rank_awards a
+                LEFT JOIN (SELECT ref,SUM(points) AS held FROM verifyd_trust_point_credits
+                    WHERE identity_id=%s AND source='rank' AND credit_on>{credits.TODAY}
+                    GROUP BY ref) q ON q.ref=a.challenge_id
+                WHERE a.identity_id=%s)
+            SELECT COALESCE(SUM(credited),0) AS points,
+                EXISTS(SELECT 1 FROM verifyd_nova_legacy WHERE identity_id=%s) AS legacy_nova,
+                COUNT(*) FILTER (WHERE credited>0) AS unique_count,
+                COUNT(*) FILTER (WHERE credited>0 AND kind='game') AS game_count,
+                COUNT(*) FILTER (WHERE credited=0) AS pending_achievements
+            FROM available""", (identity_id,identity_id,identity_id))
         totals = cur.fetchone() or {}
-        cur.execute("""SELECT challenge_id, points, created_at FROM verifyd_circle_rank_awards
-                       WHERE identity_id=%s ORDER BY created_at DESC LIMIT 100""", (identity_id,))
-        awards = [dict(row) for row in cur.fetchall()] if owner else []
         if owner:
+            daily = credits.summary(cur, identity_id)
+            cur.execute(f"""SELECT a.challenge_id,a.created_at,a.points AS earned_points,
+                    a.points-COALESCE(q.held,0) AS points, COALESCE(q.held,0) AS pending_points
+                FROM verifyd_circle_rank_awards a
+                LEFT JOIN (SELECT ref,SUM(points) AS held FROM verifyd_trust_point_credits
+                    WHERE identity_id=%s AND source='rank' AND credit_on>{credits.TODAY}
+                    GROUP BY ref) q ON q.ref=a.challenge_id
+                WHERE a.identity_id=%s ORDER BY a.created_at DESC,a.challenge_id LIMIT 100""",
+                (identity_id, identity_id))
+            awards = [dict(row) for row in cur.fetchall()]
             cur.execute("""SELECT level, status, created_at,
                            EXISTS(SELECT 1 FROM verifyd_nova_mail m WHERE m.request_id=r.request_id)
                            AS mailing_address_submitted FROM verifyd_circle_rank_card_requests r
@@ -177,6 +198,8 @@ def _snapshot(identity_id: str, owner: bool = False):
     if owner:
         data.update({
             "points": points,
+            **daily,
+            "pending_achievements": int(totals.get("pending_achievements") or 0),
             "unique_achievements": unique,
             "unique_games": games,
             "reward_rules": TIERS,
@@ -201,7 +224,10 @@ class RankSettings(BaseModel):
 def catalog():
     _require_enabled()
     return {
-        "version": "0.2.0", "tiers": TIERS,
+        "version": "0.3.0", "tiers": TIERS,
+        "daily_limit": credits.DAILY_LIMIT, "time_zone": credits.TIME_ZONE,
+        "weekend_credits": False,
+        "points_policy": "Up to 20 points are credited each weekday, Eastern time. Extra points and weekend earnings carry forward automatically.",
         "challenges": [{**c, "id": key, "status": "server_verified" if key.startswith("arcade-") else "verification_integration_pending"}
                        for key, c in CHALLENGES.items()],
         "warning": "Achievements are not a substitute for VeriFYD identity verification.",
@@ -290,8 +316,9 @@ def award_verified_challenge(identity_id: str, challenge_id: str, evidence_ref: 
             RETURNING award_id
         """, (str(uuid.uuid4()), identity_id, challenge_id, definition["kind"], definition["points"], evidence_ref))
         awarded = bool(cur.fetchone())
+        added, pending = credits.schedule(cur, identity_id, 'rank', challenge_id, definition['points']) if awarded else (0, 0)
     return {"awarded": awarded, "challenge_id": challenge_id,
-            "points_added": definition["points"] if awarded else 0,
+            "points_added": added, "points_pending": pending,
             "rank": _snapshot(identity_id, owner=True)}
 
 

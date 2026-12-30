@@ -62,6 +62,7 @@ class Tests(unittest.TestCase):
                 cur=c.cursor();cur.execute("CREATE SCHEMA "+SCHEMA);cur.execute("SET search_path TO "+SCHEMA)
                 cur.execute("CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY,status TEXT,email_verified BOOLEAN)")
                 cur.execute("CREATE TABLE verifyd_circle_rank_awards(identity_id TEXT REFERENCES verifyd_identities(id) ON DELETE CASCADE,points INTEGER,challenge_id TEXT,kind TEXT,evidence_ref TEXT,created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),UNIQUE(identity_id,challenge_id))")
+                shop.credits.migrate(cur)
         finally:c.close()
         shop.schema()
     @classmethod

@@ -1,5 +1,6 @@
 .vfr-shop{--vfr-border:#a7b4c5;--vfr-accent:#1d6e6b;padding:1rem;max-width:1100px;margin:auto;line-height:1.5}
 .vfr-shop h2,.vfr-shop h3{line-height:1.2;margin:.5rem 0}
+.vfr-credit{display:grid;gap:.25rem;margin:1rem 0;padding:.75rem 1rem;border:1px solid var(--vfr-border);border-radius:12px;overflow-wrap:anywhere}
 .vfr-shop p{margin:.5rem 0}
 .vfr-balances{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:.65rem;margin:1rem 0}
 .vfr-balances>div,.vfr-products article,.vfr-cart,.vfr-request{border:1px solid var(--vfr-border);border-radius:12px;padding:1rem}
