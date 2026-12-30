@@ -68,6 +68,34 @@ def remember_offset(path, key, duration, *, stream=None):
                      _phone_preview(stream)))
 
 
+def remember_preview_idr(path, info, verified_pts, closed_pts):
+    """Only skip decoder preroll when the first displayed frame is itself a closed IDR."""
+    saved = _offset.get()
+    if not saved or not saved[2] or not tune_upload("PREVIEW_IDR") or saved[0] != probe_key(path):
+        return
+    streams = info.get("streams", ())
+    if (len(streams) != 2 or not _phone_preview(streams[0]) or
+            streams[1].get("codec_name") != "aac" or streams[1].get("codec_type") != "audio"):
+        return
+    # A phone keyframe a few ticks after the requested whole second can
+    # make FFmpeg decode the entire preceding GOP. Keep the exact phase.
+    start = saved[1] * 90000
+    pts = tuple(t - start for t in verified_pts if start <= t < start + 540000)
+    if (not 150 <= len(pts) <= 181 or not 0 < pts[0] <= 1350 or
+            pts[0] + start not in closed_pts or verified_pts[-1] < start + 540000 or
+            any(start - 45000 < t <= start for t in closed_pts)):
+        return
+    micros = (pts[0] * 1000000 + 45000) // 90000
+    _offset.set((*saved[:3], (saved[1], micros, pts)))
+
+
+def preview_idr(key):
+    saved = _offset.get()
+    if saved and len(saved) == 4 and key == saved[0] and tune_upload("PREVIEW_IDR"):
+        return saved[3]
+    return None
+
+
 def take_preview_plan(path):
     saved = _offset.get()
     _offset.set(None)

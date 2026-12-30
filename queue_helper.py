@@ -165,8 +165,14 @@ def _enqueue_file_job(
         finally:
             _safe_remove(raw_path)
 
-    r2_key = _try_store_file_in_r2(job_id, raw_path, filename,
-                                   video_transfer=getattr(worker_func, "__name__", "") == "process_upload_job")
+    video = getattr(worker_func, "__name__", "") == "process_upload_job"
+    if video:
+        from video_put import upload_receipt
+        with upload_receipt() as receipt:
+            r2_key = _try_store_file_in_r2(job_id, raw_path, filename, video_transfer=True)
+    else:
+        receipt = {}
+        r2_key = _try_store_file_in_r2(job_id, raw_path, filename)
     if r2_key:
         _safe_remove(raw_path)
         return q.enqueue(
@@ -178,6 +184,7 @@ def _enqueue_file_job(
             job_id=job_id, description="VeriFYD media processing",
             job_timeout=job_timeout,
             result_ttl=RESULT_TTL_SECONDS,
+            **({"meta": receipt} if receipt else {}),
         )
 
     file_key = _store_file_in_redis(r, job_id, raw_path)

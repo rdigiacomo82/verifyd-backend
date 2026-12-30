@@ -115,7 +115,7 @@ class ModelRouting(unittest.TestCase):
         content = json.dumps({"scores":dict.fromkeys(v.DIMENSIONS, value),
                               "generator_guess":"Real","top_flags":[]})
         return Mock(status_code=200, content=json.dumps(
-            {"choices":[{"message":{"content":content}}]}).encode())
+            {"choices":[{"finish_reason":"stop","message":{"content":content}}]}).encode())
 
     def route(self, responses, ctx):
         self.client.reset_mock()
@@ -127,7 +127,7 @@ class ModelRouting(unittest.TestCase):
         for body in payloads:
             self.assertEqual(body["messages"], payloads[0]["messages"])
             self.assertEqual(len(body["messages"][0]["content"]), 7)
-            self.assertEqual((body["temperature"], body["max_tokens"]), (0.1, 500))
+            self.assertEqual((body["temperature"], body["max_tokens"]), (0, 500))
         return [body["model"] for body in payloads]
 
     def test_confident_ambiguous_risky_and_unavailable(self):
@@ -145,3 +145,87 @@ class ModelRouting(unittest.TestCase):
                            {"content_type":"single_subject"})
         self.assertEqual(calls, [mini]*4)
         self.assertEqual(self.sleep.call_args_list, [call(15), call(30), call(45)])
+
+    def test_exact_repeat_request_and_safe_trace(self):
+        import re
+        v = self.vision
+        frames = ["fixture-%d" % i for i in range(12)]
+        review = vr.UploadReview(True, self.client)
+        reply = json.loads(self.response(2).content)
+        reply.update(model="gpt-4o-2024-11-20", system_fingerprint="fp_fixture")
+        reply["choices"][0]["message"]["content"] = json.dumps({
+            "scores":dict.fromkeys(v.DIMENSIONS, 2), "reasoning":"private-remark",
+            "generator_guess":"untrusted-generator", "top_flags":[]})
+        self.client.post.return_value = Mock(status_code=200, content=json.dumps(reply).encode())
+        with self.assertLogs(level="INFO") as logs:
+            results = [v.analyze_frames_with_gpt(f, "private-prompt", "action", review=review)
+                       for f in (frames, frames, frames[::-1])]
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(len(results[0]["scores"]), 14)
+        calls = self.client.post.call_args_list
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0].kwargs["content"], calls[1].kwargs["content"])
+        body = json.loads(calls[0].kwargs["content"])
+        content = body["messages"][0]["content"]
+        self.assertEqual([c["image_url"]["url"].split(",")[1] for c in content[1:]], frames)
+        self.assertTrue(all(c["image_url"]["detail"] == "high" for c in content[1:]))
+        prompt = content[0]["text"].lower()
+        self.assertEqual(prompt.count("14 dimensions"), 3)
+        self.assertNotIn("12 dimensions", prompt)
+        self.assertEqual(re.findall(r'"([a-z_]+)": <0-10>', prompt), v.DIMENSIONS)
+        self.assertEqual((body["temperature"], body["max_tokens"]), (0, 500))
+        lines = " ".join(logs.output)
+        tags = re.findall(r"input=([a-f0-9]{24})", lines)
+        self.assertEqual(len(tags), 3)
+        self.assertEqual(tags[0], tags[1])
+        self.assertNotEqual(tags[0], tags[2])
+        self.assertIn("model=gpt-4o-2024-11-20 provider=fp_fixture numeric=14", lines)
+        for value in ["private-prompt","private-remark","untrusted-generator",*frames,"synthetic"]:
+            self.assertNotIn(value, lines)
+
+    def test_refusals_and_changed_evidence_are_not_cached(self):
+        v = self.vision
+        review = vr.UploadReview(True, self.client)
+        for choice in ({"message":{"content":None,"refusal":"restricted"}},
+                       {"finish_reason":"content_filter","message":{"content":None}},
+                       {"message":{"content":"I cannot assist."}}):
+            self.client.post.return_value = Mock(status_code=200, content=json.dumps(
+                {"choices":[choice]}).encode())
+            out = v.analyze_frames_with_gpt(["fixture"], review=review)
+            self.assertTrue(out["available"] and out["gpt_refused"])
+            self.assertEqual(out["ai_probability"], 50)
+        self.client.post.side_effect = [self.response(2), self.response(8)]
+        self.assertEqual([v.analyze_frames_with_gpt(["fixture"], review=review)
+                          ["scores"]["skin_texture"] for _ in range(2)], [2, 8])
+        self.assertEqual(self.client.post.call_count, 5)
+
+    def test_legacy_rollback_and_unknown_models(self):
+        review = vr.UploadReview(True, self.client)
+        self.assertTrue(vr.stable_upload(review, "gpt-4o-mini-2024-07-18"))
+        self.assertFalse(vr.stable_upload(None, "gpt-4o"))
+        self.assertFalse(vr.stable_upload(review, "gpt-4o-other"))
+        with patch.dict("os.environ", VERIFYD_VIDEO_STABLE_REVIEW="0"):
+            self.client.post.return_value = self.response(4)
+            self.vision.analyze_frames_with_gpt(["fixture"], review=review)
+            body = json.loads(self.client.post.call_args.kwargs["content"])
+            self.assertEqual(body["temperature"], 0.1)
+            self.assertEqual(body["messages"][0]["content"][0]["text"], self.vision._DIMENSION_GUIDE)
+
+    def test_audio_stable_sampling_and_same_budget(self):
+        import audio_detector as a
+        import tempfile
+        from pathlib import Path
+        review = vr.UploadReview(True, self.client)
+        self.client.post.return_value = Mock(status_code=200, content=json.dumps(
+            {"choices":[{"message":{"content":json.dumps({"gpt_audio_score":52})}}]}).encode())
+        with tempfile.TemporaryDirectory() as folder, patch.object(a, "OPENAI_API_KEY", "fixture"):
+            path = Path(folder) / "example.png"
+            path.write_bytes(b"fixture")
+            with patch.object(a, "_build_audio_diagnostic_png", return_value=str(path)):
+                result = a._gpt_spectrogram_review("unused", {}, review=review)
+            self.assertEqual(result["gpt_audio_score"], 52)
+            self.assertFalse(path.exists())
+        self.client.post.assert_called_once()
+        body = json.loads(self.client.post.call_args.kwargs["content"])
+        self.assertEqual((body["temperature"], body["max_tokens"]), (0, 260))
+        self.assertEqual(body["messages"][0]["content"][1]["image_url"]["detail"], "low")

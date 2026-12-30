@@ -22,21 +22,25 @@ def notice_class(kind, data):
 
 def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     # No student identity, text, school, or incident identifier on lock screens.
-    text = {"urgent": "An urgent school safety notification requires your attention.",
+    text = {"urgent": "Open VeriFYD Safety now for current instructions.",
             "routine": "Open VeriFYD Safety to view an update.",
             "drill": "District drill only. Open VeriFYD Safety for exercise instructions.",
             "message": "You have a new Safety message. Open the app to view it.",
-            "all_clear": "Open VeriFYD Safety for the authorized all-clear.",
+            "all_clear": "Check the related alert in VeriFYD Safety. Other alerts may still be active.",
             "school_media": "Incoming school communication. Open VeriFYD Safety to listen."}[category]
     key = hashlib.sha256((("all_clear:" + tag) if category == "all_clear" else tag).encode()).hexdigest()
     time_sensitive = category in {"urgent", "all_clear"}
     aps = {"alert": {"title": "VeriFYD Safety — DISTRICT DRILL" if category == "drill" else "VeriFYD Safety", "body": text}, "sound": "default",
            "interruption-level": "time-sensitive" if time_sensitive else "active"}
-    # iOS falls back to its default sound if an older app lacks the resource.
-    # Keep routine messages and Android delivery unchanged.
+    # Match the iOS content extension. The system alert remains useful on
+    # older builds and when the user doesn't expand the notification.
     if category == "urgent":
+        aps["category"] = "VERIFYD_SAFETY_URGENT"
+        aps["alert"]["title"] = "Urgent Safety alert"
         aps["sound"] = "verifyd_emergency_v2.wav"
     elif category == "all_clear":
+        aps["category"] = "VERIFYD_SAFETY_ALL_CLEAR"
+        aps["alert"]["title"] = "All Clear update"
         aps["sound"] = "verifyd_all_clear.wav"
     if category == "urgent" and critical:
         aps.update({"sound": {"critical": 1, "name": "default", "volume": 1.0},

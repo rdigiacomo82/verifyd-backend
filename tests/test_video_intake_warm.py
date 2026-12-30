@@ -134,15 +134,18 @@ class UpperVideoTiming(unittest.TestCase):
     def test_shift_one_read_with_same_budget_and_opt_out(self):
         for status in ("no_detection", "blocked"):
             self.assertEqual(self.inspect(status),status)
-            self.assertEqual(self.reads,[3.3,4.7,5.5])
+            self.assertEqual(self.reads,[5.46])
             self.store.store.cleanup_completed_job.assert_called_once_with("id")
+        with patch.dict(os.environ,VERIFYD_VIDEO_SCAN_QUIET_START="0"):
+            self.inspect()
+            self.assertEqual(self.reads,[3.3,4.7,5.5])
         self.inspect(length=24*gate.MIB-1)
         self.assertEqual(self.reads,[3.3,4.7,5.35,6])
         with patch.dict(os.environ,VERIFYD_VIDEO_UPPER_POLL="0"):
             self.inspect()
             self.assertEqual(self.reads,[3.3,4.7,5.35,6])
         self.inspect(seconds=6.394)
-        self.assertEqual(self.reads,[3.3,4.7,5.5,6,6.5])
+        self.assertEqual(self.reads,[5.46,6,6.5])
 
     def test_no_late_unknown_or_mismatched_release(self):
         with self.assertRaises(ValueError):

@@ -51,7 +51,7 @@ ANALYSIS_SECONDS = float(os.environ.get("VERIFYD_AUDIO_ANALYSIS_SECONDS", "30"))
 MIN_AUDIO_SECONDS = 1.0
 
 
-def analyze_audio(video_path: str, *, on_review=None, review=None) -> dict:
+def analyze_audio(video_path: str, *, on_review=None, review=None, source_hint=None) -> dict:
     """
     Analyze the audio track of a video or a standalone audio file for synthetic-audio indicators.
 
@@ -59,7 +59,11 @@ def analyze_audio(video_path: str, *, on_review=None, review=None) -> dict:
     This score should be blended through get_audio_contribution(), not used
     directly as the final result.
     """
-    media = _get_media_info(video_path)
+    report = None
+    if source_hint is not None:
+        from video_probe import audio_report
+        report = audio_report(video_path, source_hint, FFPROBE_BIN)
+    media = _get_media_info(video_path, report=report) if report else _get_media_info(video_path)
     if not media.get("available"):
         return {
             "audio_ai_score": 50,
@@ -88,7 +92,13 @@ def analyze_audio(video_path: str, *, on_review=None, review=None) -> dict:
             "duration_mismatch": 0.0,
         }
 
-    wav_mono = _extract_audio_wav(video_path, channels=1)
+    pair = None
+    if (report and 0 < audio_duration <= 20 and 0 < video_duration <= 20
+            and os.getenv("VERIFYD_VIDEO_PAIRED_WAV", "1") == "1"):
+        pair = _extract_audio_pair(video_path)
+    if report:
+        log.info("Video HEVC audio reused_probe=True paired_wav=%s", bool(pair))
+    wav_mono = pair[0] if pair else _extract_audio_wav(video_path, channels=1)
     if wav_mono is None:
         return {
             "audio_ai_score": 50,
@@ -104,8 +114,9 @@ def analyze_audio(video_path: str, *, on_review=None, review=None) -> dict:
     try:
         result = _analyze_wav(wav_mono, audio_duration, video_duration,
                               on_review=on_review, review=review)
-        # Add stereo correlation from a separate short stereo extraction.
-        stereo_corr = _stereo_correlation(video_path)
+        # The two outputs retain the independent channel mixes and time limits.
+        stereo_corr = (_stereo_correlation(video_path, wav_path=pair[1]) if pair else
+                       _stereo_correlation(video_path))
         result["stereo_corr"] = stereo_corr
         if stereo_corr is not None:
             if stereo_corr >= 0.985:
@@ -145,10 +156,11 @@ def analyze_audio(video_path: str, *, on_review=None, review=None) -> dict:
         result["available"] = True
         return result
     finally:
-        try:
-            os.remove(wav_mono)
-        except Exception:
-            pass
+        for path in (pair or (wav_mono,)):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def get_audio_contribution(audio_ai_score: int, confidence: str = "low", context: Optional[dict] = None) -> int:
@@ -445,6 +457,7 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
         )
 
         import urllib.request
+        from video_review import log_review, read_review, stable_upload
         payload = {
             "model": GPT_MODEL,
             "messages": [{
@@ -454,7 +467,7 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}", "detail": "low"}},
                 ],
             }],
-            "temperature": 0.1,
+            "temperature": 0 if stable_upload(review, GPT_MODEL) else 0.1,
             "max_tokens": 260,
         }
         req = urllib.request.Request(
@@ -468,9 +481,9 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
             on_review()
         start = time.monotonic()
         try:
-            from video_review import read_review
             body = read_review(req, timeout=45, review=review, stage="audio")
             data = json.loads(body.decode("utf-8"))
+            log_review(review, "audio", req, data)
         finally:
             log.info("Audio review request duration_ms=%d", 1000 * (time.monotonic() - start))
         raw = data["choices"][0]["message"]["content"].strip()
@@ -486,7 +499,7 @@ def _gpt_spectrogram_review(wav_path: str, feature_summary: dict, *,
             "flags": flags,
         }
     except Exception as e:
-        log.warning("audio_detector: GPT spectrogram review skipped: %s", e)
+        log.warning("audio_detector: GPT spectrogram review skipped: %s", type(e).__name__)
         return {"available": False, "gpt_audio_score": 0, "reasoning": f"GPT spectrogram review unavailable: {str(e)[:100]}", "flags": []}
     finally:
         try:
@@ -567,7 +580,7 @@ def _build_audio_diagnostic_png(wav_path: str) -> Optional[str]:
         return None
 
 
-def _get_media_info(video_path: str) -> dict:
+def _get_media_info(video_path: str, *, report=None) -> dict:
     cmd = [
         FFPROBE_BIN,
         "-v", "quiet",
@@ -577,10 +590,12 @@ def _get_media_info(video_path: str) -> dict:
         video_path,
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=25)
-        if proc.returncode != 0:
-            return {"available": False}
-        data = json.loads(proc.stdout.decode("utf-8", errors="replace") or "{}")
+        data = report
+        if data is None:
+            proc = subprocess.run(cmd, capture_output=True, timeout=25)
+            if proc.returncode != 0:
+                return {"available": False}
+            data = json.loads(proc.stdout.decode("utf-8", errors="replace") or "{}")
         fmt = data.get("format", {}) or {}
         format_duration = _safe_float(fmt.get("duration"), 0.0)
         video_duration = 0.0
@@ -641,8 +656,36 @@ def _extract_audio_wav(video_path: str, channels: int = 1, seconds: float = ANAL
         return None
 
 
-def _stereo_correlation(video_path: str) -> Optional[float]:
-    wav_path = _extract_audio_wav(video_path, channels=2, seconds=min(ANALYSIS_SECONDS, 20))
+def _extract_audio_pair(video_path):
+    """Demux a single AAC stream once. Discard both private outputs on any failure."""
+    paths = []
+    try:
+        cmd = [FFMPEG_BIN, "-nostdin", "-v", "error", "-xerror", "-y", "-i", video_path]
+        for channels, seconds in ((1, ANALYSIS_SECONDS), (2, min(ANALYSIS_SECONDS, 20))):
+            fd, path = tempfile.mkstemp(suffix=".wav")
+            paths.append(path)
+            os.close(fd)
+            cmd += ["-vn", "-ac", str(channels), "-ar", str(SAMPLE_RATE),
+                    "-t", str(seconds), "-f", "wav", path]
+        proc = subprocess.run(cmd, capture_output=True, timeout=70)
+        if not proc.returncode and not proc.stderr and all(os.path.getsize(p) > 256 for p in paths):
+            result, paths = tuple(paths), []
+            return result
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    finally:
+        for path in paths:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    return None
+
+
+def _stereo_correlation(video_path: str, *, wav_path=None) -> Optional[float]:
+    owned = wav_path is None
+    if owned:
+        wav_path = _extract_audio_wav(video_path, channels=2, seconds=min(ANALYSIS_SECONDS, 20))
     if not wav_path:
         return None
     try:
@@ -658,10 +701,11 @@ def _stereo_correlation(video_path: str) -> Optional[float]:
     except Exception:
         return None
     finally:
-        try:
-            os.remove(wav_path)
-        except Exception:
-            pass
+        if owned:
+            try:
+                os.remove(wav_path)
+            except Exception:
+                pass
 
 
 def _safe_float(value, default: float = 0.0) -> float:
