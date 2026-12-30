@@ -364,7 +364,11 @@ def _deliver(school, call_id):
             logging.getLogger(__name__).info(
                 "safety_call_trace call_id=%s stage=delivery_skipped_not_ringing_or_expired", str(call_id))
             return
-        check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
+        if call.get("family_revision") is not None:
+            from trust_voice_family_line import verify
+            verify(cur, school, call)
+        else:
+            check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
         cur.execute("""SELECT d.* FROM verifyd_school_call_devices d WHERE school=%s AND identity_id=%s AND
             ((NOT student AND EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.identity_id=d.identity_id
                 AND v.session_id=d.session_ref AND v.revoked_at IS NULL))
@@ -438,14 +442,18 @@ def native_call_receipt(school: str, call_id: UUID, body: NativeCallReceipt,
     identity = device_identity(school, credential)
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT caller,recipient,response_room_id FROM verifyd_school_call_invites
+        cur.execute("""SELECT * FROM verifyd_school_call_invites
             WHERE school_id=%s AND id=%s AND recipient=%s
             AND expires_at>clock_timestamp()-interval '2 minutes'""",
             (school, str(call_id), identity))
         row = cur.fetchone()
         if not row:
             fail(404, "not_found")
-        check_participants(cur, school, row["caller"], identity, row["response_room_id"])
+        if row.get("family_revision") is not None:
+            from trust_voice_family_line import verify
+            verify(cur, school, row)
+        else:
+            check_participants(cur, school, row["caller"], identity, row["response_room_id"])
         # No token, credential, name, handle, or device identifier is retained.
         # A bounded per-call stage record is idempotent across Render instances.
         cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_native_receipts (

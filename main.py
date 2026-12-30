@@ -108,6 +108,8 @@ from trust_voice_school_district_registration import router as school_district_r
 from trust_voice_school_district_invitations import router as school_district_invitations_router
 from trust_voice_safety_practice import router as safety_practice_router
 from trust_voice_school_live_comms import router as school_live_comms_router
+from trust_voice_family_line import router as family_line_router
+from trust_voice_safety_reach import router as school_reach_router
 from trust_voice_school_comms_setup import router as school_comms_setup_router
 from trust_voice_school_staff_responses import router as school_staff_responses_router
 from trust_voice_account_deletion import router as trust_voice_account_deletion_router
@@ -470,12 +472,15 @@ async def lifespan(app: FastAPI):
     _calendar_stop = start_calendar_worker()
     from verifyd_safety_calendar import start_worker as start_school_calendar_worker
     _school_calendar_stop = start_school_calendar_worker()
+    from trust_voice_family_line import start_worker as start_school_family_worker
+    _family_stop = start_school_family_worker()
     try:
         yield
     finally:
         _nova_stop.set()
         _calendar_stop.set()
         _school_calendar_stop.set()
+        _family_stop.set()
         _test_media_stop.set()
         _broadcast_stop.set()
         if _legacy_sweep is not None and _legacy_sweep.poll() is None:
@@ -599,6 +604,8 @@ app.include_router(safety_practice_router)
 from safety_pair import router as two_device_demo_router
 app.include_router(two_device_demo_router)
 app.include_router(school_live_comms_router)
+app.include_router(family_line_router)
+app.include_router(school_reach_router)
 app.include_router(school_comms_setup_router)
 app.include_router(school_staff_responses_router)
 # App Store 5.1.1(v): authenticated permanent-account-deletion request intake.
