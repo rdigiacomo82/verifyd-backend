@@ -193,6 +193,31 @@ def unregister(school: str, installation: UUID, identity: str = Depends(actor)):
     return {"registered":False}
 
 
+@router.delete("/schools/{school}/call-devices/{installation}/self", status_code=204)
+def revoke_this_call_device(school: str, installation: UUID,
+                            credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
+    """Allow a signed-out install to drop only its exact previous registration."""
+    from database import get_db
+    from fastapi.responses import Response
+    if not credential or len(credential) != 64:
+        fail(401, "invalid_call_device")
+    with get_db() as conn:
+        cur = conn.cursor()
+        ensure_devices(cur)
+        ensure_refresh_grants(cur)
+        # Do not delete a replacement account or refresh grant on the same phone.
+        cur.execute("""WITH removed AS (
+            DELETE FROM verifyd_school_call_devices
+             WHERE school=%s AND installation=%s AND credential_hash=%s
+             RETURNING school,installation,transport,identity_id,session_ref,digest
+            )
+            DELETE FROM verifyd_school_call_refresh_grants g USING removed d
+             WHERE d.transport='fcm' AND g.school=d.school AND g.installation=d.installation
+               AND g.identity_id=d.identity_id AND g.session_ref=d.session_ref AND g.digest=d.digest""",
+                    (school, str(installation), _secret_hash(credential)))
+    return Response(status_code=204,headers={"Cache-Control":"no-store"})
+
+
 class BackgroundFcmRefresh(BaseModel, extra="forbid"):
     token: str = Field(min_length=32, max_length=4096, pattern=r"^[A-Za-z0-9_:.-]+$")
     previous_digest: str = Field(pattern=r"^[0-9a-f]{64}$")

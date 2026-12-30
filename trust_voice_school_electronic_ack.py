@@ -162,7 +162,13 @@ def _schema():
             cur.execute("""ALTER TABLE verifyd_safety_family_mail_queue
                 ADD COLUMN IF NOT EXISTS mail_ledger_id TEXT""")
             cur.execute("""ALTER TABLE verifyd_safety_family_mail_ledger
-                ADD COLUMN IF NOT EXISTS provider_message_id TEXT""")
+                ADD COLUMN IF NOT EXISTS provider_message_id TEXT,
+                ADD COLUMN IF NOT EXISTS link_version TEXT""")
+            cur.execute("""ALTER TABLE verifyd_safety_family_mail_queue
+                ADD COLUMN IF NOT EXISTS link_version TEXT""")
+            cur.execute("""CREATE INDEX IF NOT EXISTS safety_family_accepted_recipients
+                ON verifyd_safety_family_mail_ledger(school_id,recipient_hash,link_version)
+                WHERE accepted_by_provider IS TRUE AND purpose='schoolwide_invite'""")
         _ready = True
 
 
@@ -206,7 +212,32 @@ def _matches(cur, school_id: str, email: str):
     return rows
 
 
-def _reserve_mail(cur, school_id: str, email: str, purpose: str, *, campaign_id=None, student_refs=None, sent_by=None):
+def _covered_refs(cur, school_id, recipient_hash, version, *, include_pending=False):
+    """Stable mailbox keys enforce quotas. Deduplicate only the same link and children.
+
+    Rows predating link versions count only if issued since the last rotation.
+    """
+    cur.execute("""SELECT DISTINCT unnest(m.student_refs) AS ref
+        FROM verifyd_safety_family_mail_ledger m
+        JOIN verifyd_safety_school_family_links l ON l.school_id=m.school_id
+        WHERE m.school_id=%s AND m.recipient_hash=%s AND m.purpose='schoolwide_invite'
+          AND m.accepted_by_provider IS TRUE AND (m.link_version=%s OR
+              (m.link_version IS NULL AND (l.rotated_at IS NULL OR m.created_at>=l.rotated_at)))""",
+        (school_id,recipient_hash,version))
+    refs={r["ref"] for r in cur.fetchall()}
+    if include_pending:
+        cur.execute("""SELECT DISTINCT unnest(q.student_refs) AS ref
+            FROM verifyd_safety_family_mail_queue q
+            JOIN verifyd_safety_school_family_links l ON l.school_id=q.school_id
+            WHERE q.school_id=%s AND q.recipient_hash=%s AND q.status IN ('queued','sending','retry')
+              AND (q.link_version=%s OR (q.link_version IS NULL AND
+                  (l.rotated_at IS NULL OR q.created_at>=l.rotated_at)))""",
+            (school_id,recipient_hash,version))
+        refs.update(r["ref"] for r in cur.fetchall())
+    return refs
+
+
+def _reserve_mail(cur, school_id: str, email: str, purpose: str, *, campaign_id=None, student_refs=None, sent_by=None, link_version=None):
     if purpose not in ("schoolwide_invite", "guardian_otp"):
         raise ValueError("unsupported school family email purpose")
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -234,13 +265,7 @@ def _reserve_mail(cur, school_id: str, email: str, purpose: str, *, campaign_id=
         return None
     fingerprint=_hash(school_id+":"+purpose+":"+email)
     if purpose == "schoolwide_invite":
-        # Successful sends remain in the Principal's history, not the active
-        # queue. Never resend from a duplicate click or a page refresh.
-        cur.execute("""SELECT 1 FROM verifyd_safety_family_mail_ledger
-            WHERE school_id=%s AND purpose='schoolwide_invite'
-              AND recipient_hash=%s AND accepted_by_provider IS TRUE LIMIT 1""",
-            (school_id,fingerprint))
-        if cur.fetchone():
+        if not student_refs or set(student_refs)<=_covered_refs(cur,school_id,fingerprint,link_version):
             return None
     cur.execute("""SELECT count(*) AS n FROM verifyd_safety_family_mail_ledger
          WHERE school_id=%s AND purpose=%s AND recipient_hash=%s
@@ -250,9 +275,9 @@ def _reserve_mail(cur, school_id: str, email: str, purpose: str, *, campaign_id=
         return None
     id="sfmail_"+uuid.uuid4().hex
     cur.execute("""INSERT INTO verifyd_safety_family_mail_ledger
-        (id,school_id,recipient_hash,purpose,campaign_id,student_refs,sent_by)
-        VALUES(%s,%s,%s,%s,%s,%s,%s)""",
-        (id,school_id,fingerprint,purpose,campaign_id,student_refs or [],sent_by))
+        (id,school_id,recipient_hash,purpose,campaign_id,student_refs,sent_by,link_version)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+        (id,school_id,fingerprint,purpose,campaign_id,student_refs or [],sent_by,link_version))
     return id
 
 
@@ -281,7 +306,7 @@ def _global_mail_limit(purpose: str) -> int:
     )
 
 
-def dispatch_schoolwide_mail_once(school_id: Optional[str] = None, limit: int = 10):
+def dispatch_schoolwide_mail_once(school_id: Optional[str] = None, limit: int = 10, *, campaign_id=None):
     """Send a bounded slice of due schoolwide mail jobs; safe for parallel workers."""
     _schema()
     batch_limit = max(1, min(20, int(limit)))
@@ -300,12 +325,13 @@ def dispatch_schoolwide_mail_once(school_id: Optional[str] = None, limit: int = 
             _mail_event(cur,stale["job_id"],stale["school_id"],"worker_claim_expired",
                 attempt_count=stale["attempt_count"],error_code="worker_claim_expired")
         cur.execute("""SELECT job_id,school_id,campaign_id,recipient_hash,
-                    recipient_email,student_refs,attempt_count,created_by
+                    recipient_email,student_refs,attempt_count,created_by,link_version,created_at
              FROM verifyd_safety_family_mail_queue
              WHERE status IN ('queued','retry') AND available_at<=NOW()
                AND (%s::text IS NULL OR school_id=%s)
-             ORDER BY available_at,created_at
-             LIMIT %s FOR UPDATE SKIP LOCKED""", (school_id,school_id,batch_limit))
+               AND (%s::text IS NULL OR campaign_id=%s)
+             ORDER BY available_at,created_at,job_id
+             LIMIT %s FOR UPDATE SKIP LOCKED""", (school_id,school_id,campaign_id,campaign_id,batch_limit))
         jobs = [dict(row) for row in cur.fetchall()]
 
     attempted = accepted = deferred = failed = 0
@@ -333,22 +359,42 @@ def dispatch_schoolwide_mail_once(school_id: Optional[str] = None, limit: int = 
             cur.execute("""UPDATE verifyd_safety_family_mail_queue
                 SET status='sending',
                     last_attempt_at=NOW(),updated_at=NOW()
-                WHERE job_id=%s AND status IN ('queued','retry')
+                WHERE job_id=%s AND status IN ('queued','retry') AND available_at<=NOW()
                 RETURNING attempt_count""",(job["job_id"],))
             claimed = cur.fetchone()
             if not claimed:
                 continue
+            # A delayed job must not mail a removed contact or silently send
+            # a different school link than the one the administrator selected.
+            cur.execute("""SELECT s.school_name,l.public_code,l.rotated_at
+                FROM verifyd_safety_training_schools s
+                JOIN verifyd_safety_school_family_links l ON l.school_id=s.school_id
+                WHERE s.school_id=%s FOR SHARE OF l""",(job["school_id"],))
+            school=cur.fetchone()
+            version=_hash(school["public_code"]) if school else None
+            current=(school and (version==job["link_version"] if job["link_version"] else
+                     not school["rotated_at"] or school["rotated_at"]<=job["created_at"]))
+            cur.execute("""SELECT DISTINCT s.local_ref FROM verifyd_safety_managed_students s
+                JOIN verifyd_safety_family_contact_drafts d ON d.school_id=s.school_id
+                  AND d.local_ref=s.local_ref
+                WHERE s.school_id=%s AND s.local_ref=ANY(%s) AND s.enrollment_status='staged'
+                  AND lower(d.guardian_email)=%s""",
+                (job["school_id"],job["student_refs"],job["recipient_email"]))
+            active_refs=sorted(r["local_ref"] for r in cur.fetchall())
+            if not current or not active_refs:
+                reason="link_rotated" if not current else "recipient_assignment_changed"
+                cur.execute("""UPDATE verifyd_safety_family_mail_queue
+                    SET status='failed',recipient_email=NULL,last_error_code=%s,updated_at=NOW()
+                    WHERE job_id=%s""",(reason,job["job_id"]))
+                _mail_event(cur,job["job_id"],job["school_id"],"failed",error_code=reason)
+                failed+=1
+                continue
             ledger_id = _reserve_mail(cur,str(job["school_id"]),str(job["recipient_email"]),
                 "schoolwide_invite",campaign_id=job["campaign_id"],
-                student_refs=job["student_refs"] or [],sent_by=job["created_by"])
+                student_refs=active_refs,sent_by=job["created_by"],link_version=version)
             if not ledger_id:
-                # A previous provider-accepted invitation is final; do not send
-                # it again. Otherwise wait until a rolling-window quota opens.
-                cur.execute("""SELECT 1 FROM verifyd_safety_family_mail_ledger
-                    WHERE school_id=%s AND purpose='schoolwide_invite'
-                      AND recipient_hash=%s AND accepted_by_provider IS TRUE LIMIT 1""",
-                    (job["school_id"],job["recipient_hash"]))
-                already_accepted = bool(cur.fetchone())
+                already_accepted = set(active_refs)<=_covered_refs(
+                    cur,job["school_id"],job["recipient_hash"],version)
                 cur.execute("""UPDATE verifyd_safety_family_mail_queue
                     SET status=%s,recipient_email=CASE WHEN %s THEN NULL ELSE recipient_email END,
                         last_error_code=%s,
@@ -378,13 +424,6 @@ def dispatch_schoolwide_mail_once(school_id: Optional[str] = None, limit: int = 
             _mail_event(cur,job["job_id"],job["school_id"],"sending",
                 actor_id=job.get("created_by"),attempt_count=claimed["attempt_count"])
 
-        with get_db() as conn:
-            cur=conn.cursor()
-            cur.execute("""SELECT s.school_name,l.public_code
-                FROM verifyd_safety_training_schools s
-                LEFT JOIN verifyd_safety_school_family_links l ON l.school_id=s.school_id
-                WHERE s.school_id=%s""",(job["school_id"],))
-            school=cur.fetchone() or {}
         school_name=html.escape(str(school.get("school_name") or "Your school"))
         public_code=str(school.get("public_code") or "")
         url="https://vfvid.com/Safety#school-family="+public_code
@@ -426,8 +465,14 @@ def dispatch_schoolwide_mail_once(school_id: Optional[str] = None, limit: int = 
                 _mail_event(cur,job["job_id"],job["school_id"],"retry_scheduled" if retry else "failed",
                     actor_id=job.get("created_by"),attempt_count=attempt_count,error_code=code)
             failed += 1
+    receipts={}
+    if school_id is None and campaign_id is None:
+        # Only the global worker drains final-approval notices. An administrator
+        # checking one school's campaign never triggers another school's mail.
+        from trust_voice_school_guardian_ready import dispatch_ready_once
+        receipts=dispatch_ready_once()
     return {"attempted":attempted,"provider_accepted":accepted,"deferred_by_quota":deferred,
-            "failed_or_retrying":failed,"batch_limit":batch_limit}
+            "guardian_ready_emails":receipts,"failed_or_retrying":failed,"batch_limit":batch_limit}
 
 
 class PublicCodeRequest(BaseModel):
@@ -681,6 +726,7 @@ def send_schoolwide_campaign(school_id:str,payload:Campaign,
     with get_db() as conn:
         cur=conn.cursor()
         _school_admin(cur,school_id,str(actor["id"]))
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("safety_campaign:"+school_id,))
         cur.execute("""SELECT s.local_ref,c.guardian_email
              FROM verifyd_safety_managed_students s
              JOIN verifyd_safety_family_contact_drafts c
@@ -696,7 +742,7 @@ def send_schoolwide_campaign(school_id:str,payload:Campaign,
         if len(emails)>_MAX_CAMPAIGN:
             raise HTTPException(422,detail={"error":"schoolwide_campaign_batch_maximum_40"})
         cur.execute("""SELECT public_code FROM verifyd_safety_school_family_links
-            WHERE school_id=%s""",(school_id,))
+            WHERE school_id=%s FOR SHARE""",(school_id,))
         link=cur.fetchone()
         if not link:
             code="SC_"+secrets.token_urlsafe(18)
@@ -705,33 +751,23 @@ def send_schoolwide_campaign(school_id:str,payload:Campaign,
                 (school_id,code,str(actor["id"])))
         else:
             code=link["public_code"]
-        cur.execute("""SELECT school_name FROM verifyd_safety_training_schools
-            WHERE school_id=%s""",(school_id,))
-        school_name=str(cur.fetchone()["school_name"])
+        version=_hash(code)
         campaign_id="sfmailbatch_"+uuid.uuid4().hex
         queued=duplicate=0
         for email in emails:
             refs_for_email=sorted({str(r["local_ref"]) for r in records
                                    if str(r["guardian_email"]).strip().lower()==email})
             fingerprint=_hash(school_id+":schoolwide_invite:"+email)
-            cur.execute("""SELECT EXISTS(SELECT 1 FROM verifyd_safety_family_mail_ledger
-                WHERE school_id=%s AND purpose='schoolwide_invite'
-                  AND recipient_hash=%s AND accepted_by_provider IS TRUE) AS found""",
-                (school_id,fingerprint))
-            previously_accepted=bool(cur.fetchone()["found"])
-            cur.execute("""SELECT EXISTS(SELECT 1 FROM verifyd_safety_family_mail_queue
-                WHERE school_id=%s AND recipient_hash=%s
-                  AND status IN ('queued','sending','retry')) AS found""",
-                (school_id,fingerprint))
-            already_pending=bool(cur.fetchone()["found"])
-            if previously_accepted or already_pending:
+            covered=_covered_refs(cur,school_id,fingerprint,version,include_pending=True)
+            refs_for_email=sorted(set(refs_for_email)-covered)
+            if not refs_for_email:
                 duplicate+=1
                 continue
             job_id="sfmailq_"+uuid.uuid4().hex
             cur.execute("""INSERT INTO verifyd_safety_family_mail_queue
-                (job_id,school_id,campaign_id,recipient_hash,recipient_email,student_refs,created_by)
-                VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (job_id,school_id,campaign_id,fingerprint,email,refs_for_email,str(actor["id"])))
+                (job_id,school_id,campaign_id,recipient_hash,recipient_email,student_refs,created_by,link_version)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (job_id,school_id,campaign_id,fingerprint,email,refs_for_email,str(actor["id"]),version))
             if cur.rowcount:
                 queued+=1
                 _mail_event(cur,job_id,school_id,"queued",actor_id=str(actor["id"]))
@@ -739,12 +775,21 @@ def send_schoolwide_campaign(school_id:str,payload:Campaign,
                 duplicate+=1
     # Start a small first slice immediately; the queue worker drains the rest
     # and handles exponential retries without holding the browser request open.
-    first_slice=dispatch_schoolwide_mail_once(school_id=school_id,limit=10) if queued else {
+    first_slice=dispatch_schoolwide_mail_once(school_id=school_id,limit=10,campaign_id=campaign_id) if queued else {
         "attempted":0,"provider_accepted":0,"deferred_by_quota":0,"failed_or_retrying":0}
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("""SELECT status,count(*) AS n FROM verifyd_safety_family_mail_queue
+            WHERE school_id=%s AND campaign_id=%s GROUP BY status""",(school_id,campaign_id))
+        counts={r["status"]:r["n"] for r in cur.fetchall()}
     url="https://vfvid.com/Safety#school-family="+code
     return {"ok":True,"unique_verified_recipients":len(emails),"campaign_id":campaign_id,
             "queued":queued,"duplicate_or_already_accepted":duplicate,
-            "provider_accepted":first_slice["provider_accepted"],
+            "provider_accepted":counts.get("accepted",0),
+            "pending":sum(counts.get(k,0) for k in ("queued","sending","retry")),
+            "failed":counts.get("failed",0),
+            "campaign_batch_maximum":_MAX_CAMPAIGN,
+            "global_invitation_daily_limit":_global_mail_limit("schoolwide_invite"),
             "attempted":first_slice["attempted"],
             "deferred_by_quota":first_slice["deferred_by_quota"],
             "failed_or_retrying":first_slice["failed_or_retrying"],
@@ -777,6 +822,9 @@ def family_mail_delivery_status(school_id:str,authorization:Optional[str]=Header
             FROM verifyd_safety_family_mail_queue WHERE school_id=%s
             GROUP BY campaign_id,status ORDER BY min(created_at) DESC LIMIT 80""",(school_id,))
         campaigns=[dict(r) for r in cur.fetchall()]
+        cur.execute("""SELECT status,count(*) AS n FROM verifyd_safety_guardian_ready_notices
+            WHERE school_id=%s GROUP BY status""",(school_id,))
+        receipts={row["status"]:row["n"] for row in cur.fetchall()}
         cur.execute("""SELECT job_id,campaign_id,student_refs,status,
                 available_at,attempt_count,last_error_code,provider_message_id
             FROM verifyd_safety_family_mail_queue WHERE school_id=%s
@@ -803,6 +851,7 @@ def family_mail_delivery_status(school_id:str,authorization:Optional[str]=Header
                     "global_used":global_used.get("guardian_otp",0),
                     "global_remaining":max(0,_global_mail_limit("guardian_otp")-global_used.get("guardian_otp",0))}},
         "queue":queue,"campaigns":campaigns,"jobs":jobs,"recent_events":events,
+        "guardian_ready_emails":receipts,
         "campaign_batch_maximum":_MAX_CAMPAIGN,
         "provider_acceptance_is_not_inbox_delivery":True}
 
