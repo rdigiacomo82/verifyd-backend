@@ -259,11 +259,19 @@ def main():
         return ack.send_schoolwide_campaign(sid,ack.Campaign(local_refs=[r["local_ref"] for r in items],
             school_confirmed_guardian_recipient_assignments=True,principal_confirms_send=True),"principal")
 
+    def history():
+        result = ack.schoolwide_invitation_history(sid,"principal")
+        return {r["local_ref"]: r for r in result["students"]}
+
+    denied(403,ack.schoolwide_invitation_history,sid,"other")
     members = rows[3:43]
     denied(422,campaign,rows[3:])
     result = campaign(members)
     assert result["queued"] == 40 and result["pending"] == 30
     assert campaign(members)["queued"] == 0
+    snapshot = history()
+    assert sum(len(r["accepted_recipient_emails"]) for r in snapshot.values()) == 10
+    assert sum(len(r["pending_recipient_emails"]) for r in snapshot.values()) == 30
     for cumulative in (15,30,40):
         for _ in range(2):
             ack.dispatch_schoolwide_mail_once(sid,20)
@@ -273,11 +281,27 @@ def main():
     assert campaign(members)["queued"] == 0
     sibling = {**rows[-1],"primary_guardian_email":members[0]["primary_guardian_email"]}
     save([sibling])
+    snapshot = history()
+    assert not snapshot[sibling["local_ref"]]["accepted_recipient_emails"]
+    assert snapshot[members[0]["local_ref"]]["accepted_recipient_emails"] == [sibling["primary_guardian_email"]]
     assert campaign([sibling])["queued"] == 1
     assert campaign([sibling])["queued"] == 0
     links.rotate_school_registration_link(sid,links.SchoolLinkRotation(principal_confirms_new_link=True),"principal")
+    assert not any(r["accepted_recipient_emails"] or r["pending_recipient_emails"] for r in history().values())
     assert campaign(members)["queued"] == 40
     assert campaign(members)["queued"] == 0
+    jobs = ack.family_mail_delivery_status(sid,"principal")["jobs"]
+    assert sum(j["link_current"] for j in jobs) == 40 and len(jobs) == 81
+    pending = next(r for r in history().values() if r["pending_recipient_emails"])
+    backup = dict(local_ref=pending["local_ref"],slot=2,guardian_name="Synthetic Backup",
+                  guardian_email="backup@example.invalid")
+    family.save_school_family_contact_drafts(sid,family.SavedFamilyContacts(
+        contacts=[backup],school_verified_emails_and_relationships=True),"principal")
+    row = history()[pending["local_ref"]]
+    assert row["total_guardian_emails"] == 2 and row["pending_recipient_emails"] == pending["pending_recipient_emails"]
+    links.rotate_school_registration_link(sid,links.SchoolLinkRotation(principal_confirms_new_link=True),"principal")
+    assert not any(r["accepted_recipient_emails"] or r["pending_recipient_emails"] for r in history().values())
+    assert not any(j["link_current"] for j in ack.family_mail_delivery_status(sid,"principal")["jobs"])
 
     parent = "parent@example.invalid"
     children = [dict(handle="SyntheticChild",display_label="Child")]
