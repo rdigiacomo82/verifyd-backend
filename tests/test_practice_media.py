@@ -44,6 +44,12 @@ class PracticeTransportTests(unittest.TestCase):
         self.send = mock_transport.return_value.__enter__.return_value.handle_request
         self.send.return_value = httpx.Response(200)
 
+    def test_practice_rooms_are_school_specific(self):
+        rooms = {media._room(school, CALL) for school in ("demo-school", "ccs-school", "ptg-school")}
+        self.assertEqual(len(rooms), 3)
+        with self.assertRaises(ValueError):
+            media._room("ordinary-school", CALL)
+
     def test_android_push(self):
         self.assertTrue(media.ready("fcm"))
         self.assertTrue(media.push("fcm", TOKEN, SCHOOL, CALL, "audio", 1030))
