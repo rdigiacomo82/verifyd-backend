@@ -19,6 +19,7 @@ import trust_voice_safety_practice as service
 BASE = "/trust-voice/school-safety"
 DEMO = BASE + "/schools/demo-school"
 CCS = BASE + "/schools/ccs-school"
+PTG = BASE + "/schools/ptg-school"
 
 
 class LocalDB:
@@ -62,11 +63,11 @@ class PracticeTests(unittest.TestCase):
         self.media = self.enterContext(patch.object(service, "media"))
         self.media.ready.return_value = self.media.push.return_value = True
         self.media.connection.return_value = {"participant_token": "mock", "server_url": "wss://example.test"}
-        self.enterContext(patch.object(service, "ALLOWED", {"demo-school": {}, "ccs-school": {}}))
+        self.enterContext(patch.object(service, "ALLOWED", {key: {} for key in service.SITES}))
 
     def login(self, role, base=DEMO):
         sid = base.rsplit("/", 1)[-1]
-        alias = role + "." + "a"*26 + ("@school-demo.test" if base == DEMO else "@ccs.test")
+        alias = role + "." + "a"*26 + {DEMO: "@school-demo.test", CCS: "@ccs.test", PTG: "@ptg.test"}[base]
         service.ALLOWED[sid][role] = service._digest(alias)
         token = service.SITES[sid][1] + uuid4().hex + uuid4().hex
         self.post.return_value = Mock(status_code=200)
@@ -197,3 +198,39 @@ class PracticeTests(unittest.TestCase):
         self.now = service.CUTOFF
         self.assertEqual(self.client.get(DEMO+"/calls/incoming", headers=principal).status_code, 401)
         self.media.connection.assert_not_called()
+
+    def test_ptg_exclusive_pairs_and_school_boundaries(self):
+        for src, dst, mode in [("guardian", "student", "audio"), ("principal", "admin", "video")]:
+            with self.subTest(role=src):
+                sender, caller, _, _ = self.bind(src, PTG, "voip-production")
+                recipient, receiver, _, _ = self.bind(dst, PTG)
+                target = "@PTG" + dst.title()
+                ready = self.client.get(PTG + "/calls/readiness", headers=sender).json()
+                self.assertTrue(ready["available"])
+                self.assertEqual([v["handle"] for v in ready["contacts"]], [target[1:]])
+                for wrong in (CCS, DEMO):
+                    for auth in (sender, receiver):
+                        self.assertEqual(self.client.get(wrong + "/calls/incoming", headers=auth).status_code, 401)
+                for wrong in ("@CCS" + dst.title(), "@Demo" + dst.title(), "@PTG" + src.title()):
+                    self.assertEqual(self.call(sender, wrong, PTG).status_code, 403)
+                invite = self.call(sender, target, PTG, mode).json()
+                self.assertEqual(invite["caller_school"], "PTG Practice School")
+                path = PTG + "/calls/" + invite["id"]
+                self.assertEqual(self.client.post(path + "/accept", headers=receiver).status_code, 200)
+                self.assertEqual(self.client.post(path + "/media/connection", headers=caller).status_code, 200)
+                self.assertEqual(self.client.post(path + "/end", headers=caller).status_code, 200)
+                for auth in (sender, recipient):
+                    self.assertEqual(self.client.post(BASE + "/practice/logout", headers=auth).status_code, 200)
+                self.assertEqual(self.client.get(path, headers=receiver).status_code, 401)
+        self.assertEqual(self.media.push.call_count, 2)
+
+    def test_ptg_expiration_and_wrong_school_rejected(self):
+        endpoint = BASE + "/practice/app-entry"
+        address = "principal." + "c"*26 + "@ptg.test"
+        service.ALLOWED["ptg-school"]["principal"] = service._digest(address)
+        service.ALLOWED["ccs-school"]["principal"] = "0"*64
+        for email in (address.replace("ptg", "ccs"), address.replace("c"*26, "b"*26)):
+            self.assertEqual(self.client.post(endpoint, json={"email": email}).status_code, 401)
+        self.now = service.CUTOFF
+        self.assertEqual(self.client.post(endpoint, json={"email": address}).status_code, 401)
+        self.post.assert_not_called()
