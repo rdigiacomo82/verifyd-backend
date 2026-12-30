@@ -54,6 +54,11 @@ def _load(name, file):
 class CircleHomeworkPostgresTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # These scenarios exercise a weekday. Other cases override the date below.
+        import trust_point_credits
+        today = patch.object(trust_point_credits, 'TODAY', "DATE '2027-01-08'")
+        today.start()
+        cls.addClassCleanup(today.stop)
         with _db() as conn:
             conn.cursor().execute("""
                 CREATE TABLE IF NOT EXISTS verifyd_identities (
@@ -126,20 +131,23 @@ class CircleHomeworkPostgresTests(unittest.TestCase):
             answers=self.answers(item_id,correct=2), reflection="I used counting"),
             authorization=self.auth1())
         self.assertEqual(out["work"]["status"],"completed")
-        self.assertEqual(out["points_added"],60)
+        self.assertEqual(out["points_added"],20)
+        self.assertEqual(out["points_pending"],40)
         self.assertEqual(out["result"]["correct"],2)
         rank=self.ranks._snapshot(self.u1,owner=True)
-        self.assertEqual(rank["points"],60)
+        self.assertEqual(rank["points"],20)
+        self.assertEqual(rank["pending_points"],40)
+        self.assertEqual(rank["next_credit_date"],"2027-01-11")
         self.assertEqual(rank["unique_games"],0)
         with self.assertRaises(self.hw.HTTPException) as error:
             self.hw.submit(item_id,self.hw.HomeworkSubmit(answers=self.answers(item_id)),
                 authorization=self.auth1())
         self.assertEqual(error.exception.status_code,409)
-        self.assertEqual(self.ranks._snapshot(self.u1,owner=True)["points"],60)
+        self.assertEqual(self.ranks._snapshot(self.u1,owner=True)["points"],20)
         # Another legitimate account has its own completion.
         other=self.hw.submit(item_id,self.hw.HomeworkSubmit(answers=self.answers(item_id)),
             authorization=self.auth2())
-        self.assertEqual(other["points_added"],60)
+        self.assertEqual(other["points_added"],20)
 
     def test_03_failed_stays_in_progress(self):
         item_id="g35-math-fractions"
@@ -153,7 +161,7 @@ class CircleHomeworkPostgresTests(unittest.TestCase):
         self.assertIsNone(before["public_number"])
         self.ranks.settings(self.ranks.RankSettings(show_public_number=True),authorization=self.auth1())
         after=self.ranks._snapshot(self.u1)
-        self.assertEqual(after["public_number"],60)
+        self.assertEqual(after["public_number"],20)
         self.ranks.settings(self.ranks.RankSettings(show_public_number=False),authorization=self.auth1())
         self.assertIsNone(self.ranks._snapshot(self.u1)["public_number"])
 
@@ -172,13 +180,95 @@ class CircleHomeworkPostgresTests(unittest.TestCase):
         self.assertEqual(len(done),1)
         self.assertEqual(len(errors),1)
         self.assertEqual(getattr(errors[0],"status_code",None),409)
-        self.assertEqual(done[0]["points_added"],60)
+        self.assertEqual(done[0]["points_added"],0)
+        self.assertEqual(done[0]["points_pending"],60)
+        self.assertEqual(done[0]["rank_credit"],"awarded_once")
         with _db() as conn:
             cur=conn.cursor()
             cur.execute("""SELECT COUNT(*) AS n FROM verifyd_circle_rank_awards
                 WHERE identity_id=%s AND challenge_id=%s""",
                 (self.u1,f"homework:{assignment_id}"))
             self.assertEqual(cur.fetchone()["n"],1)
+
+    def fresh_identity(self):
+        user = 'itest-' + uuid.uuid4().hex
+        with _db() as conn:
+            conn.cursor().execute('INSERT INTO verifyd_identities(id) VALUES (%s)', (user,))
+        def cleanup():
+            with _db() as conn:
+                conn.cursor().execute('DELETE FROM verifyd_identities WHERE id=%s', (user,))
+        self.addCleanup(cleanup)
+        return user
+
+    def test_06_weekend_receipt_and_owner_only_details(self):
+        import trust_point_credits as credits
+        user = self.fresh_identity()
+        award = self.ranks.award_verified_challenge
+        with patch.object(credits, 'TODAY', "DATE '2027-01-09'"):
+            result = award(user, 'circle-match', uuid.uuid4().hex)
+            self.assertEqual((result['points_added'], result['points_pending']), (0, 100))
+            self.assertFalse(award(user, 'circle-match', uuid.uuid4().hex)['awarded'])
+            rank = result['rank']
+            self.assertEqual((rank['points'], rank['unique_games'], rank['pending_achievements']), (0, 0, 1))
+            self.assertEqual(rank['next_credit_date'], '2027-01-11')
+            self.assertEqual(rank['awards'][0]['pending_points'], 100)
+            self.ranks.settings(self.ranks.RankSettings(show_public_number=True),
+                                authorization='Bearer itest-'+user)
+        for day, posted in [(10,0), (11,20), (12,40), (15,100), (18,100)]:
+            with patch.object(credits, 'TODAY', f"DATE '2027-01-{day}'"):
+                owner = self.ranks._snapshot(user, owner=True)
+                public = self.ranks._snapshot(user)
+                self.assertEqual((owner['points'], owner['pending_points']), (posted, 100-posted))
+                self.assertEqual(owner['unique_games'], int(posted > 0))
+                self.assertEqual(public['public_number'], posted)
+                self.assertTrue({'pending_points', 'pending_achievements', 'credited_today',
+                                 'awards', 'next_credit_date'}.isdisjoint(public))
+
+    def test_07_concurrent_distinct_awards_and_carry_take_priority(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import trust_point_credits as credits
+        user = self.fresh_identity()
+        keys = [key for key in self.ranks.CHALLENGES if key.endswith('-beginner')]
+        def grant(key):
+            return self.ranks.award_verified_challenge(user, key, uuid.uuid4().hex)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(grant, keys[:8]))
+        self.assertEqual(sum(item['points_added'] for item in results), 20)
+        self.assertEqual(sum(item['points_pending'] for item in results), 60)
+        with patch.object(credits, 'TODAY', "DATE '2027-01-11'"):
+            monday = grant(keys[8])
+            self.assertEqual((monday['points_added'], monday['points_pending']), (0,10))
+            self.assertEqual((monday['rank']['points'], monday['rank']['pending_points']), (40,50))
+        with _db() as conn:
+            cur = conn.cursor()
+            cur.execute('''SELECT credit_on, SUM(points) AS n FROM verifyd_trust_point_credits
+                           WHERE identity_id=%s GROUP BY credit_on ORDER BY credit_on''', (user,))
+            self.assertEqual([(r['credit_on'].day,r['n']) for r in cur.fetchall()],
+                             [(8,20), (11,20), (12,20), (13,20), (14,10)])
+
+    def test_08_existing_points_preserved_and_rollback(self):
+        import trust_point_credits as credits
+        user = self.fresh_identity()
+        with _db() as conn:
+            cur = conn.cursor()
+            credits.migrate(cur)
+            for amount, stamp in [(100, '2027-01-08 04:59:59+00'), (15, '2027-01-08 05:00+00')]:
+                cur.execute('''INSERT INTO verifyd_circle_rank_awards
+                    (award_id,identity_id,challenge_id,kind,points,evidence_ref,created_at)
+                    VALUES (%s,%s,%s,'challenge',%s,%s,%s)''',
+                    (uuid.uuid4().hex,user,uuid.uuid4().hex,amount,uuid.uuid4().hex,stamp))
+        with self.assertRaisesRegex(RuntimeError, 'rollback'):
+            with _db() as conn:
+                self.assertEqual(credits.schedule(conn.cursor(),user,'champion','test',160), (5,155))
+                raise RuntimeError('rollback')
+        result = self.ranks.award_verified_challenge(user, 'circle-match', uuid.uuid4().hex)
+        self.assertEqual((result['points_added'],result['points_pending']), (5,95))
+        self.assertEqual((result['rank']['points'],result['rank']['credited_today']), (120,20))
+        with _db() as conn:
+            cur = conn.cursor()
+            self.assertEqual(credits.schedule(cur,user,'rank','circle-match',100), (0,0))
+            self.assertEqual(credits.score(cur,user), 120)
+            self.assertEqual(credits.pending(cur,user), {('rank','circle-match'):95})
 
 
 if __name__=="__main__":

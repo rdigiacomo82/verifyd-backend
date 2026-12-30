@@ -21,6 +21,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
+import trust_point_credits as credits
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 
@@ -788,7 +789,7 @@ def review_submission(class_id: str,assignment_id: str,student_id: str,payload: 
     rank_available = ranking_enabled()
     if rank_available:
         ensure_rank_schema()
-    points_added = 0
+    points_added = pending = 0
     with get_db() as conn:
         cur=conn.cursor()
         _teacher(cur,class_id,user)
@@ -813,13 +814,16 @@ def review_submission(class_id: str,assignment_id: str,student_id: str,payload: 
         if not rec:
             raise HTTPException(409,detail={"error":"submission_not_ready"})
         if rank_points:
+            challenge = f"classroom:{assignment_id}"
             cur.execute("""INSERT INTO verifyd_circle_rank_awards
                 (award_id, identity_id, challenge_id, kind, points, evidence_ref)
                 VALUES (%s,%s,%s,'challenge',%s,%s)
                 ON CONFLICT DO NOTHING RETURNING award_id""",
-                (str(uuid.uuid4()),student_id,f"classroom:{assignment_id}",rank_points,
+                (str(uuid.uuid4()),student_id,challenge,rank_points,
                  f"classroom-review:{assignment_id}:{student_id}"))
-            points_added=rank_points if cur.fetchone() else 0
+            if cur.fetchone():
+                points_added, pending = credits.schedule(cur, student_id, 'rank', challenge, rank_points)
     return {"review":_display(rec),"trust_rank_points_added":points_added,
-            "rank_credit": "awarded_once" if points_added else "none",
+            "trust_rank_points_pending": pending,
+            "rank_credit": "awarded_once" if points_added or pending else "none",
             "note":"Trust Rank points reflect a completed teacher review, not proof of independent verification or academic achievement."}

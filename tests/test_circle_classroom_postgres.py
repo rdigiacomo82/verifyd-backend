@@ -50,6 +50,12 @@ def load(name,file):
 class ClassroomPostgresTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # These scenarios exercise a weekday. Weekend and DST cases have
+        # separate coverage in test_trust_point_credits.py.
+        import trust_point_credits
+        today = patch.object(trust_point_credits, 'TODAY', "DATE '2027-01-08'")
+        today.start()
+        cls.addClassCleanup(today.stop)
         with db() as conn:
             conn.cursor().execute("""CREATE TABLE IF NOT EXISTS verifyd_identities
                 (id TEXT PRIMARY KEY,handle TEXT,display_name TEXT,status TEXT NOT NULL DEFAULT 'active')""")

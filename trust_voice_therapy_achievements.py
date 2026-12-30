@@ -24,6 +24,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
+import trust_point_credits as credits
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 from trust_voice_ranks import _schema as rank_schema, enabled as rank_enabled
@@ -142,11 +143,21 @@ def my_achievements(authorization: Optional[str] = Header(default=None)):
         cur = conn.cursor()
         cur.execute('''SELECT challenge_id,points,created_at FROM verifyd_circle_rank_awards
             WHERE identity_id=%s AND challenge_id LIKE 'therapy:%%'
-            ORDER BY created_at DESC LIMIT 100''', (user,))
-        items = [{'challenge_id': r['challenge_id'], 'points': int(r['points']),
-                  'created_at': r['created_at'].isoformat() if r['created_at'] else None}
-                 for r in cur.fetchall()]
-    return {'earned': items, 'total_therapy_points': sum(x['points'] for x in items)}
+            ORDER BY created_at DESC, challenge_id''', (user,))
+        # Read the awards first so an award committed between queries cannot
+        # appear in this response without its outstanding credits.
+        rows = cur.fetchall()
+        pending = credits.pending(cur, user)
+    items = []
+    for row in rows:
+        challenge = row['challenge_id']
+        earned = int(row['points'])
+        remaining = pending.get(('rank', challenge), 0)
+        items.append({'challenge_id': challenge, 'points': earned - remaining,
+                      'pending_points': remaining, 'earned_points': earned,
+                      'created_at': row['created_at'].isoformat() if row['created_at'] else None})
+    return {'earned': items, 'total_therapy_points': sum(x['points'] for x in items),
+            'pending_therapy_points': sum(x['pending_points'] for x in items)}
 
 
 @router.post('/sessions', status_code=201)
@@ -222,17 +233,27 @@ def step(session_id: str, payload: CompleteStep,
             WHERE session_id=%s''', (actions, index + 1, next_token, final, session_id))
         awarded = []
         if final:
-            for item in _awards_for(plan, actions, int(row['rounds']), row['level']):
+            awards = _awards_for(plan, actions, int(row['rounds']), row['level'])
+            # A session may grant multiple awards. Serialize overlapping plans
+            # before touching their unique keys, even for a single activity.
+            if awards:
+                credits.lock(cur, user)
+            for item in awards:
                 cur.execute('''INSERT INTO verifyd_circle_rank_awards
                     (award_id,identity_id,challenge_id,kind,points,evidence_ref)
                     VALUES (%s,%s,%s,'challenge',%s,%s)
                     ON CONFLICT DO NOTHING RETURNING award_id''',
                     (str(uuid.uuid4()), user, item['challenge_id'], item['points'],
                      f'therapy-session:{session_id}:{item["activity_id"]}'))
-                awarded.append({**item, 'points_added': item['points'] if cur.fetchone() else 0})
+                added = pending = 0
+                if cur.fetchone():
+                    added, pending = credits.schedule(cur, user, 'rank', item['challenge_id'], item['points'])
+                awarded.append({**item, 'points_added': added, 'points_pending': pending})
     return {'completed': final, 'next_step_index': index + 1,
             'next_step_token': None if final else next_token,
             'awards': awarded,
             'points_added': sum(item['points_added'] for item in awarded),
-            'already_earned': bool(final and awarded and not any(item['points_added'] for item in awarded)),
+            'points_pending': sum(item['points_pending'] for item in awarded),
+            'already_earned': bool(final and awarded and not any(
+                item['points_added'] or item['points_pending'] for item in awarded)),
             'note': 'Achievement points reflect participation, not clinical progress.' if final else None}

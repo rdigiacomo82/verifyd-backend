@@ -43,6 +43,12 @@ def load(name,relative):
 class ArcadePostgresTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # These scenarios exercise a weekday. Weekend and DST cases have
+        # separate coverage in test_trust_point_credits.py.
+        import trust_point_credits
+        today = patch.object(trust_point_credits, 'TODAY', "DATE '2027-01-08'")
+        today.start()
+        cls.addClassCleanup(today.stop)
         cls.teacher='test-'+uuid.uuid4().hex
         cls.student='test-'+uuid.uuid4().hex
         cls.other='test-'+uuid.uuid4().hex
@@ -125,13 +131,19 @@ class ArcadePostgresTests(unittest.TestCase):
         for g in self.arcade.GAMES[:5]:
             for level,points in enumerate((10,25,50)):
                 _,done=self.finish(g,level,self.student)
-                self.assertEqual(done['points_added'],points)
+                self.assertEqual(done['points_added']+done['points_pending'],points)
+                self.assertFalse(done['already_earned'])
                 _,again=self.finish(g,level,self.student)
                 self.assertEqual(again['points_added'],0)
                 self.assertTrue(again['already_earned'])
         earned=self.arcade.catalog(authorization=self.bearer(self.student))['earned_challenges']
         self.assertEqual(len(earned),15)
-        self.assertEqual(self.rank.my_rank(self.bearer(self.student))['points'],(10+25+50)*5)
+        before = self.rank.my_rank(self.bearer(self.student))
+        self.assertEqual(before['points'],20)
+        self.assertEqual(before['pending_points'],(10+25+50)*5-20)
+        self.assertEqual(before['unique_games'],2)
+        self.assertEqual(before['pending_achievements'],13)
+        self.assertEqual(self.arcade.catalog(self.bearer(self.student))['points'],20)
 
     def test_02_teacher_assignment_only_selected_student_and_recorded(self):
         m=self.arcade
@@ -169,6 +181,18 @@ class ArcadePostgresTests(unittest.TestCase):
                 title='Advanced money game',game='budget-boss',level=2,recipient_ids=[self.other]),
                 self.bearer(self.teacher))
         self.assertEqual(cannot_assign.exception.status_code,422)
+        # Unreleased points cannot unlock a game for an individual or a class.
+        with self.assertRaises(HTTPException):
+            m.begin(m.Begin(game='budget-boss',level=0),self.bearer(self.student))
+        with self.assertRaises(HTTPException):
+            m.assign_to_class(self.class_id,m.TeacherGameAssignment(
+                title='Advanced money game',game='budget-boss',level=2,recipient_ids=[self.student]),
+                self.bearer(self.teacher))
+        import trust_point_credits
+        future = patch.object(trust_point_credits, 'TODAY', "DATE '2027-03-01'")
+        future.start()
+        self.addCleanup(future.stop)
+        self.assertEqual(self.rank.my_rank(self.bearer(self.student))['points'],425)
         # Successful rounds require real server-side answers. A client-complete
         # claim or numeric points total can never create a Rank award.
         for game in BONUS_IDS:
@@ -188,7 +212,7 @@ class ArcadePostgresTests(unittest.TestCase):
                     self.assertTrue(passed['correct'])
                     if index<m.ROUND_COUNTS[level]-1:
                         self.assertNotIn('correct',passed['bonus_puzzle'])
-                self.assertEqual(passed['points_added'],(10,25,50)[level])
+                self.assertEqual(passed['points_added']+passed['points_pending'],(10,25,50)[level])
         # A repeat cannot earn further global points.
         session=m.begin(m.Begin(game='math-orbit',level=0),self.bearer(self.student))
         for index in range(m.ROUND_COUNTS[0]):
