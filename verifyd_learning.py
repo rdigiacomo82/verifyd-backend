@@ -96,8 +96,12 @@ def _question(deck, mode, tier, anchor):
             prompt = f"The label “{terms[1]}” is wrong. Replace it.\n{hints[0]}"
             choices = terms[:]
         elif tier == 1:
-            prompt = "Find the mismatched card."
-            choices = [f"{terms[i]} — {hints[j]}" for i, j in [(0,2),(1,1),(2,2)]]
+            # Shuffle card positions so a displayed position cannot reveal the answer.
+            order = _RNG.sample(range(3),3)
+            labels = [1,0,2]
+            prompt = ("Two labels have been swapped. What label belongs on the first card?\n" +
+                      "\n".join(f"{n+1}. {terms[labels[j]]} — {hints[j]}" for n,j in enumerate(order)))
+            choices = [terms[j] for j in order]
         elif tier == 2:
             prompt = "Only one pair is correct. Which one?"
             choices = [f"{terms[i]} — {hints[j]}" for i, j in [(0,0),(1,2),(2,1)]]
@@ -126,8 +130,8 @@ def _question(deck, mode, tier, anchor):
                        [order,[y,x]+order[2:], [x,2] if tier == 1 else [x,order[2],y]]]
     answer = choices[0]
     _RNG.shuffle(choices)
-    explanation = "Correct choice: " + answer + ".\n" + "\n".join(
-        f"{term} — {hint}" for term,hint in triple)
+    # Do not reveal a three-card deck to the player before round two.
+    explanation = "Correct choice: " + answer + "."
     return {"prompt":prompt, "choices":choices, "correct":choices.index(answer), "explanation":explanation}
 
 
@@ -136,8 +140,26 @@ def game_rounds(*, area, subject, topic, age_band, difficulty, game):
         raise ValueError("Unknown game")
     deck, tier, _ = _deck(area, subject, topic, age_band, difficulty)
     picks = _RNG.sample(deck, min(4,len(deck)))
-    return [_question(deck, game if n < len(picks) else ("match" if game == "reverse" else "reverse"),
-                      tier, picks[n % len(picks)]) for n in range(4)]
+    questions = [_question(deck, game, tier, anchor) for anchor in picks]
+    if len(picks) < 4:
+        # A three-card starter deck needs a fourth, explicit transfer question.
+        # Keep the selected mechanic for codes and label repair.
+        if game == "code":
+            recap = _question(deck, game, tier, picks[0])
+        elif game == "repair":
+            recap = _question(deck, game, tier, picks[1])
+        else:
+            recap = _question(deck, "match" if game == "reverse" else "reverse", tier, picks[0])
+        recap["prompt"] = "Bonus review · " + recap["prompt"]
+        questions.append(recap)
+    # Do not repeat an identical prompt for symmetrical permutations.
+    for n, question in enumerate(questions):
+        for _ in range(8):
+            if not any(q["prompt"] == question["prompt"] for q in questions[:n]):
+                break
+            question = _question(deck, game, tier, _RNG.choice(deck))
+        questions[n] = question
+    return questions
 
 
 def _choice(values):

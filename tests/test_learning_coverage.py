@@ -39,7 +39,7 @@ class CatalogCoverage(TestCase):
                                     self.assertTrue(q['prompt'])
                                     self.assertEqual(len(set(q['choices'])),3)
                                     self.assertIn(q['correct'],range(3))
-                                    self.assertTrue(q['explanation'].startswith('Correct choice: '+q['choices'][q['correct']]+'.'))
+                                    self.assertEqual(q['explanation'], 'Correct choice: '+q['choices'][q['correct']]+'.')
 
     def test_catalog_contract(self):
         for topic in ('Biology','Physics','Chemistry','Earth science','Astronomy','Ecology'):
