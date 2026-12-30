@@ -142,23 +142,35 @@ def game_rounds(*, area, subject, topic, age_band, difficulty, game):
     picks = _RNG.sample(deck, min(4,len(deck)))
     questions = [_question(deck, game, tier, anchor) for anchor in picks]
     if len(picks) < 4:
-        # A three-card starter deck needs a fourth, explicit transfer question.
-        # Keep the selected mechanic for codes and label repair.
-        if game == "code":
-            recap = _question(deck, game, tier, picks[0])
-        elif game == "repair":
-            recap = _question(deck, game, tier, picks[1])
-        else:
-            recap = _question(deck, "match" if game == "reverse" else "reverse", tier, picks[0])
+        # Review a small deck from another angle. Repair a clue rather
+        # than choosing the same correctly labelled pair a second time.
+        mode = {"reverse": "match", "match": "reverse",
+                "repair": "reverse", "code": "code"}[game]
+        recap = _question(deck, mode, tier, picks[0])
         recap["prompt"] = "Bonus review · " + recap["prompt"]
         questions.append(recap)
-    # Do not repeat an identical prompt for symmetrical permutations.
+
+    # The same problem with shuffled choices is still the same problem.
+    # Conversely, a generic prompt may introduce entirely different pairs.
+    def signature(q):
+        return q["prompt"].removeprefix("Bonus review · "), tuple(sorted(q["choices"]))
+
+    seen = set()
     for n, question in enumerate(questions):
         for _ in range(8):
-            if not any(q["prompt"] == question["prompt"] for q in questions[:n]):
+            if signature(question) not in seen:
                 break
-            question = _question(deck, game, tier, _RNG.choice(deck))
+            question = _question(deck, game, tier, picks[n % len(picks)])
+        if signature(question) in seen:
+            # Deterministic fallback for symmetrical swaps or repeated codes.
+            # Each anchor yields a distinct clue even for a three-card deck.
+            for anchor in picks:
+                question = _question(deck, "match", tier, anchor)
+                if signature(question) not in seen:
+                    question["prompt"] = "Bonus review · " + question["prompt"]
+                    break
         questions[n] = question
+        seen.add(signature(question))
     return questions
 
 
