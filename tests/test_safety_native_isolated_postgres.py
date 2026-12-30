@@ -120,3 +120,57 @@ class IsolatedSafetyRouting(unittest.TestCase):
     def test_supervised_native_feature_off(self):
         with patch.dict(os.environ,{"VERIFYD_SAFETY_STUDENT_NATIVE_PUSH_ENABLED":"false"}):
             self.assertEqual(native._student_devices("student","synthetic-school"),[])
+
+    def test_private_apple_diagnostic_exact_binding_and_shared_cooldown(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from fastapi import BackgroundTasks
+        import hashlib
+        import json
+        import sys
+
+        token = "ab" * 32
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        phone = uuid4()
+        with self.db() as conn:
+            cur = conn.cursor()
+            cur.execute("CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY, handle_lower TEXT, status TEXT)")
+            cur.execute("INSERT INTO verifyd_identities VALUES ('guardian','@synthetic','active')")
+            cur.execute("""INSERT INTO verifyd_safety_native_devices
+                VALUES (%s,'apns-production','guardian','s1',%s,'synthetic-iphone')""", (str(phone), digest))
+        calls = sys.modules["trust_voice_native_calls"]
+        session = {"session_id": "s1", "purpose": "trust_voice_session"}
+        calls._auth.return_value = ({"id": "guardian", "handle_lower": "@synthetic"}, session)
+        calls._token_cipher.return_value.decrypt.return_value = token.encode()
+        self.enterContext(patch.object(native, "_TEST_HANDLE", "synthetic"))
+        self.enterContext(patch.object(native, "_TEST_REFERENCE", native._apple_reference(phone, 20817)))
+        device = native.AppleTestDevice(installation=phone, token_digest=digest)
+        request = native.AppleTest(installation=phone, token_digest=digest, kind="urgent")
+        with patch.dict(session, session_id="s2"), self.assertRaises(HTTPException) as mismatch:
+            native.apple_test_eligibility(device, "synthetic")
+        self.assertEqual(mismatch.exception.status_code, 409)
+        result = native.apple_test_eligibility(device, "synthetic")
+        self.assertEqual(json.loads(result.body), {"eligible": True})
+
+        def queue(_):
+            tasks = BackgroundTasks()
+            try:
+                response = native.queue_apple_test(request, tasks, "synthetic")
+                return response.status_code, tasks.tasks
+            except HTTPException as error:
+                return error.status_code, tasks.tasks
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(queue, range(2)))
+        self.assertEqual(sorted(status for status, _ in results), [202, 429])
+        self.assertEqual(sum(len(tasks) for _, tasks in results), 1)
+        task = next(tasks[0] for status, tasks in results if status == 202)
+        self.provider.post.assert_not_called()
+        native._send_apple_test(*task.args)
+        self.provider.post.assert_called_once()
+        self.assertEqual(self.provider.post.call_args.args[0], "https://api.push.apple.com/3/device/" + token)
+        self.assertEqual(self.provider.post.call_args.kwargs["json"]["verifyd_safety"]["type"], "remote_test")
+        with self.db() as conn:
+            cur = conn.cursor()
+            cur.execute("UPDATE verifyd_voice_sessions SET revoked_at=now() WHERE session_id='s1'")
+        native._send_apple_test(*task.args)
+        self.provider.post.assert_called_once()
