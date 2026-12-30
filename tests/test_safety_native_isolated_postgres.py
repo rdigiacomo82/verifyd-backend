@@ -174,3 +174,81 @@ class IsolatedSafetyRouting(unittest.TestCase):
             cur.execute("UPDATE verifyd_voice_sessions SET revoked_at=now() WHERE session_id='s1'")
         native._send_apple_test(*task.args)
         self.provider.post.assert_called_once()
+
+    def test_activitykit_scoped_registration_matched_end_and_late_token(self):
+        import json
+        import sys
+        import time
+        import safety_live_activity as live
+
+        phone, other = str(uuid4()), str(uuid4())
+        alert = "ssbc_" + uuid4().hex
+        unrelated = "ssbc_" + uuid4().hex
+        digest = live._digest("10"*32)
+        with self.db() as conn:
+            cur = conn.cursor()
+            cur.execute("""CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY, status TEXT);
+                INSERT INTO verifyd_identities VALUES ('guardian','active');
+                CREATE TABLE verifyd_safety_broadcasts(alert_id TEXT PRIMARY KEY, parent_alert_id TEXT,
+                    category TEXT, district_origin_id TEXT, closed_at TIMESTAMPTZ);
+                CREATE TABLE verifyd_safety_broadcast_recipients(alert_id TEXT, recipient_id TEXT, revoked_at TIMESTAMPTZ);""")
+            for ident in [alert, unrelated]:
+                cur.execute("INSERT INTO verifyd_safety_broadcasts VALUES(%s,NULL,'fire',NULL,NULL)", (ident,))
+                cur.execute("INSERT INTO verifyd_safety_broadcast_recipients VALUES(%s,'guardian',NULL)", (ident,))
+            for install, sid, token in [(phone,"s1",digest),(other,"s2",live._digest("11"*32))]:
+                cur.execute("""INSERT INTO verifyd_safety_native_devices
+                    VALUES (%s,'apns-production','guardian',%s,%s,'fixture')""", (install,sid,token))
+        calls = sys.modules["trust_voice_native_calls"]
+        calls._auth.return_value = ({"id":"guardian"}, {"session_id":"s1","purpose":"trust_voice_session"})
+        calls._token_cipher.return_value.encrypt.side_effect = lambda arg: b"mock:" + arg[::-1]
+        calls._token_cipher.return_value.decrypt.side_effect = lambda arg: arg.removeprefix(b"mock:")[::-1]
+        form = live.StartToken(installation=phone, token_digest=digest, start_token="12"*64, ios_major=18)
+        proof = json.loads(live.start_token(form, "Bearer mock", None).body)["update_grant"]
+        self.assertEqual(json.loads(live.start_token(form, None, proof).body)["update_grant"],proof)
+
+        def send(ident, category):
+            live._process(phone,"guardian","s1",digest,category,"verifyd-broadcast-"+ident,False,time.monotonic())
+
+        def clear(ident):
+            with self.db() as conn:
+                cur = conn.cursor()
+                cur.execute("UPDATE verifyd_safety_broadcasts SET closed_at=NOW() WHERE alert_id=%s", (ident,))
+                cur.execute("INSERT INTO verifyd_safety_broadcasts VALUES(%s,%s,'all_clear',NULL,NULL)", ("clear"+ident,ident))
+                cur.execute("INSERT INTO verifyd_safety_broadcast_recipients VALUES(%s,'guardian',NULL)", ("clear"+ident,))
+            send(ident,"all_clear")
+
+        send(alert,"urgent")
+        send(alert,"urgent")
+        self.provider.post.assert_called_once()
+        call = self.provider.post.call_args
+        self.assertEqual(call.kwargs["headers"]["apns-push-type"],"liveactivity")
+        self.assertEqual(call.args[0],"https://api.push.apple.com/3/device/" + "12"*64)
+        key = call.kwargs["json"]["aps"]["attributes"]["key"]
+        with self.assertRaises(HTTPException):
+            live.update_token(live.UpdateToken(installation=other, activity_key=key, update_token="13"*64), proof)
+        clear(unrelated)
+        entry = live.UpdateToken(installation=phone, activity_key=key, update_token="13"*64)
+        self.assertFalse(json.loads(live.update_token(entry,proof).body)["ended"])
+        self.provider.post.assert_called_once()
+        with self.db() as conn:
+            conn.cursor().execute("UPDATE verifyd_safety_activities SET started=started-1000 WHERE installation=%s", (phone,))
+        clear(alert)
+        self.assertEqual(self.provider.post.call_count, 2)
+        self.assertEqual(self.provider.post.call_args.kwargs["json"]["aps"]["event"],"end")
+        self.assertEqual(self.provider.post.call_args.args[0],"https://api.push.apple.com/3/device/" + "13"*64)
+        self.assertTrue(json.loads(live.update_token(entry, proof).body)["ended"])
+        self.assertEqual(self.provider.post.call_count, 2)
+        for phase in ("urgent","all_clear"):
+            live.after_alert(phone,"guardian","s1",digest,phase,"safety-test-"+str(uuid4()),private=True)
+        self.assertEqual(self.provider.post.call_count,3)
+        key = self.provider.post.call_args.kwargs["json"]["aps"]["attributes"]["key"]
+        late = live.UpdateToken(installation=phone,activity_key=key,update_token="14"*64)
+        self.assertTrue(json.loads(live.update_token(late,proof).body)["ended"])
+        self.assertEqual(self.provider.post.call_count,4)
+        self.assertEqual(self.provider.post.call_args.args[0],"https://api.push.apple.com/3/device/" + "14"*64)
+        with self.db() as conn:
+            conn.cursor().execute("UPDATE verifyd_voice_sessions SET revoked_at=now() WHERE session_id='s1'")
+        with self.assertRaises(HTTPException):
+            live.start_token(form,None,proof)
+        with self.assertRaises(HTTPException):
+            live.update_token(late,proof)

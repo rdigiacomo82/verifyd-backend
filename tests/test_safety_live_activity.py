@@ -1,0 +1,267 @@
+"""Offline contract and routing checks. No school data, credentials, or network."""
+import contextlib
+import json
+import re
+import sqlite3
+import sys
+import time
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import httpx
+from fastapi import HTTPException
+from pydantic import ValidationError
+import safety_live_activity as live
+import trust_voice_safety_native_push as native
+
+PHONE, OTHER = str(uuid4()), str(uuid4())
+APNS, START, UPDATE = "01"*32, "02"*64, "03"*64
+TAG = "verifyd-broadcast-ssbc_" + "a"*32
+TAG2 = "verifyd-broadcast-ssbc_" + "b"*32
+
+
+class Cursor:
+    """Use SQLite for the SQL tests here. The separate disposable-Postgres suite runs unmodified SQL."""
+    def __init__(self, db):
+        self.c = db.cursor()
+
+    def execute(self, sql, args=()):
+        if sql.startswith("SELECT pg_advisory_xact_lock"):
+            return
+        if sql.startswith("SELECT to_regclass"):
+            sql = "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name='verifyd_safety_activities') AS activities"
+        sql = re.sub(r" FOR UPDATE(?: OF [ad])?", "", sql).replace("%s", "?")
+        self.c.execute(sql, args)
+
+    def fetchone(self):
+        return self.c.fetchone()
+
+    def fetchall(self):
+        return self.c.fetchall()
+
+
+class LiveActivityTests(unittest.TestCase):
+    def setUp(self):
+        db = self.db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript("""
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE verifyd_voice_sessions(identity_id TEXT, session_id TEXT PRIMARY KEY, revoked_at TEXT);
+            INSERT INTO verifyd_voice_sessions VALUES('user','session',NULL),('user','other',NULL);
+            CREATE TABLE verifyd_identities(id TEXT PRIMARY KEY, status TEXT);
+            INSERT INTO verifyd_identities VALUES('user','active');
+            CREATE TABLE verifyd_safety_native_devices(installation TEXT, transport TEXT, identity_id TEXT,
+                session_id TEXT, digest TEXT, ciphertext TEXT, PRIMARY KEY(installation,transport));
+            CREATE TABLE verifyd_safety_student_native_devices(transport TEXT,digest TEXT);
+            CREATE TABLE verifyd_safety_broadcasts(alert_id TEXT PRIMARY KEY, category TEXT, parent_alert_id TEXT,
+                district_origin_id TEXT, closed_at TEXT);
+            CREATE TABLE verifyd_safety_broadcast_recipients(alert_id TEXT,recipient_id TEXT,revoked_at TEXT);
+        """)
+        for phone, session, token in [(PHONE, 'session', APNS), (OTHER, 'other', 'aa'*32)]:
+            db.execute("INSERT INTO verifyd_safety_native_devices VALUES(?,'apns-production','user',?,?,'fixture')",
+                       (phone, session, live._digest(token)))
+        for tag in (TAG, TAG2):
+            value = tag.removeprefix("verifyd-broadcast-")
+            db.execute("INSERT INTO verifyd_safety_broadcasts VALUES(?,'fire',NULL,NULL,NULL)", (value,))
+            db.execute("INSERT INTO verifyd_safety_broadcast_recipients VALUES(?,'user',NULL)", (value,))
+        db.commit()
+        self.session = {"purpose":"trust_voice_session", "session_id":"session"}
+        self.calls = Mock()
+        self.calls._auth.return_value = ({"id":"user"}, self.session)
+        self.calls._provider_token.return_value = 'synthetic-provider'
+        self.calls._token_cipher.return_value.encrypt.side_effect = lambda b: b'wrapped:' + b[::-1]
+        self.calls._token_cipher.return_value.decrypt.side_effect = lambda b: b.removeprefix(b'wrapped:')[::-1]
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        use = stack.enter_context
+        use(patch.dict(sys.modules, {"trust_voice_native_calls":self.calls, "trust_voice_android_calls":Mock()}))
+        use(patch.object(native, 'get_db', self.connection))
+        use(patch.object(native, 'enabled', return_value=True))
+        self.web = use(patch('httpx.Client')).return_value.__enter__.return_value
+        self.web.post.return_value = httpx.Response(200)
+        self.form = dict(installation=PHONE, token_digest=live._digest(APNS), start_token=START, ios_major=18)
+
+    @contextlib.contextmanager
+    def connection(self):
+        with self.db:
+            yield Mock(cursor=lambda:Cursor(self.db))
+
+    def enroll(self, auth="Bearer mock", grant=None, **opts):
+        response = live.start_token(live.StartToken(**{**self.form, **opts}), auth, grant)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        return json.loads(response.body)
+
+    def send(self, tag=TAG, category='urgent', private=False):
+        live._process(PHONE, 'user', 'session', live._digest(APNS), category, tag, private, time.monotonic())
+
+    def clear(self, tag):
+        alert = tag.removeprefix("verifyd-broadcast-")
+        self.db.execute("UPDATE verifyd_safety_broadcasts SET closed_at='now' WHERE alert_id=?", (alert,))
+        self.db.execute("INSERT INTO verifyd_safety_broadcasts VALUES(?,'all_clear',?,NULL,NULL)", ("clear"+alert,alert))
+        self.db.execute("INSERT INTO verifyd_safety_broadcast_recipients VALUES(?,'user',NULL)", ("clear"+alert,))
+        self.db.commit()
+        self.send(tag, "all_clear")
+
+    def update(self, grant, key, token=UPDATE, phone=PHONE):
+        response = live.update_token(live.UpdateToken(installation=phone,activity_key=key,update_token=token), grant)
+        return json.loads(response.body)
+
+    def last(self, event, token):
+        call = self.web.post.call_args
+        self.assertEqual(call.args, ("https://api.push.apple.com/3/device/"+token,))
+        hdr = call.kwargs["headers"]
+        self.assertEqual(hdr["apns-topic"],"com.verifyd.safety.push-type.liveactivity")
+        self.assertEqual(hdr["apns-push-type"],"liveactivity")
+        self.assertEqual(hdr["apns-priority"],"10")
+        aps = call.kwargs["json"]["aps"]
+        self.assertEqual(aps["event"],event)
+        self.assertEqual(aps["timestamp"],aps["content-state"]["sentAt"])
+        self.assertEqual(aps["content-state"]["phase"],"active" if event=="start" else "all_clear")
+        for value in ["sound", "session", "user", "fire", TAG, PHONE, token]:
+            self.assertNotIn(value,repr(aps))
+        return aps
+
+    def test_repeated_urgent_and_isolated_matching_end(self):
+        grant = self.enroll()["update_grant"]
+        self.send()
+        self.send()
+        self.web.post.assert_called_once()
+        aps = self.last("start", START)
+        self.assertEqual(aps["attributes-type"],"SafetyActivityAttributes")
+        self.assertIs(aps["attributes"]["isTest"], False)
+        self.assertEqual(aps["input-push-token"],1)
+        self.assertEqual(aps["stale-date"]-aps["timestamp"],900)
+        key = aps["attributes"]["key"]
+        self.assertEqual(self.update(grant,key), {"registered":True, "ended":False})
+        self.assertEqual(self.update(grant,key,'04'*64)["ended"],False)
+        self.clear(TAG2)
+        self.web.post.assert_called_once()
+        self.db.execute("UPDATE verifyd_safety_activities SET started=started-901")
+        self.clear(TAG)
+        end = self.last("end", "04"*64)
+        self.assertEqual(end["dismissal-date"] - end["timestamp"],60)
+        self.send()
+        self.assertEqual(self.web.post.call_count,2)
+
+    def test_clear_before_update_token_and_no_replay(self):
+        grant = self.enroll(ios_major=17)["update_grant"]
+        self.send()
+        aps = self.last("start",START)
+        self.assertNotIn("input-push-token",aps)
+        self.clear(TAG)
+        self.web.post.assert_called_once()
+        for _ in range(2):
+            self.assertTrue(self.update(grant, aps["attributes"]["key"])["ended"])
+        self.last("end",UPDATE)
+        self.assertEqual(self.web.post.call_count,2)
+
+    def test_private_test_does_not_end_a_school_activity(self):
+        proof = self.enroll()["update_grant"]
+        self.send()
+        key = self.last("start", START)["attributes"]["key"]
+        self.update(proof, key)
+        def send(kind):
+            live.after_alert(PHONE,'user','session',live._digest(APNS),kind,'safety-test-'+str(uuid4()),private=True)
+        send("urgent")
+        aps = self.last("start",START)
+        self.assertTrue(aps["attributes"]["isTest"])
+        self.assertTrue(aps["alert"]["title"].startswith("TEST ONLY"))
+        self.assertEqual(aps["stale-date"]-aps["timestamp"],120)
+        test_key = aps["attributes"]["key"]
+        self.assertNotEqual(test_key,key)
+        self.update(proof,test_key,"05"*64)
+        send("all_clear")
+        self.last("end","05"*64)
+        self.assertFalse(self.update(proof,key)["ended"])
+        self.assertEqual(self.web.post.call_count,3)
+
+    def test_guard_wrong_auth_registration_rotation_and_opt_out(self):
+        for args in [{"auth":None}, {"auth":None,"grant":"a"*64}, {"token_digest":"f"*64},
+                     {"installation":OTHER}, {"start_token":APNS}]:
+            with self.assertRaises(HTTPException):
+                self.enroll(**args)
+        with patch.dict(self.session,purpose="safety_apple_review_v1"), self.assertRaises(HTTPException):
+            self.enroll()
+        proof = self.enroll()["update_grant"]
+        for args in [{"grant":"a"*64}, {"grant":proof,"installation":OTHER}, {"grant":proof,"start_token":""},
+                     {"grant":proof,"token_digest":"b"*64}]:
+            with self.assertRaises(HTTPException):
+                self.enroll(auth=None,**args)
+        self.assertEqual(self.enroll(auth=None,grant=proof,start_token="06"*64)["update_grant"],proof)
+        self.send()
+        self.last("start","06"*64)
+        self.assertEqual(self.enroll(start_token=""),{"registered":False})
+        with self.assertRaises(HTTPException):
+            self.enroll(auth=None,grant=proof)
+        self.send(TAG2)
+        self.web.post.assert_called_once()
+
+    def test_grant_cannot_cross_phones_and_tokens_cannot_be_reused(self):
+        proof = self.enroll()["update_grant"]
+        self.send()
+        key = self.last("start",START)["attributes"]["key"]
+        with patch.dict(self.session, session_id="other"):
+            other = dict(installation=OTHER,token_digest=live._digest('aa'*32))
+            with self.assertRaises(HTTPException):
+                self.enroll(**other)
+            second = self.enroll(**other,start_token="af"*64)["update_grant"]
+        for grant, phone, secret, activity in [(proof,OTHER,UPDATE,key),(second,OTHER,UPDATE,key),
+                 (None,PHONE,UPDATE,key),(proof,PHONE,UPDATE,str(uuid4())),(proof,PHONE,APNS,key),
+                 (proof,PHONE,START,key),(proof,PHONE,"af"*64,key)]:
+            with self.assertRaises(HTTPException):
+                self.update(grant,activity,secret,phone)
+        self.db.execute("UPDATE verifyd_voice_sessions SET revoked_at='now' WHERE session_id='session'")
+        self.db.commit()
+        with self.assertRaises(HTTPException):
+            self.update(proof,key)
+        self.send(TAG2)
+        self.web.post.assert_called_once()
+
+    def test_expired_disabled_revoked_or_altered_alerts_fail_closed(self):
+        proof = self.enroll()["update_grant"]
+        with patch.object(native, "enabled", return_value=False):
+            with self.assertRaises(HTTPException):
+                self.enroll()
+            self.send()
+        self.db.execute("UPDATE verifyd_safety_broadcast_recipients SET revoked_at='now'")
+        self.send()
+        self.db.execute("UPDATE verifyd_safety_broadcast_recipients SET revoked_at=NULL")
+        self.db.execute("UPDATE verifyd_safety_broadcasts SET district_origin_id='drill'")
+        self.send()
+        self.db.execute("UPDATE verifyd_safety_broadcasts SET district_origin_id=NULL")
+        self.web.post.assert_not_called()
+        self.send()
+        self.db.execute("UPDATE verifyd_safety_activities SET deadline=0")
+        key = self.last('start',START)['attributes']['key']
+        with self.assertRaises(HTTPException):
+            self.update(proof,key)
+        self.clear(TAG)
+        self.db.execute("UPDATE verifyd_safety_native_devices SET digest='changed'")
+        self.send(TAG2)
+        self.web.post.assert_called_once()
+
+    def test_scope_and_strict_payloads(self):
+        for args in [{"ios_major":16},{"ios_major":"18"},{"target":OTHER},{"start_token":"a"*37},
+                     {"start_token":"aa/aa"},{"start_token":"A"*64}]:
+            with self.assertRaises(ValidationError):
+                live.StartToken(**{**self.form,**args})
+        with patch.object(live._workers, "submit") as worker:
+            for category, tag in [("drill",TAG),("routine",TAG),("message",TAG),("urgent","other"),
+                                  ("urgent","safety-test-"+str(uuid4()))]:
+                live.after_alert(PHONE,"user","session",live._digest(APNS),category,tag)
+            worker.assert_not_called()
+            live.after_alert(PHONE,"user","session",live._digest(APNS),"urgent",TAG)
+            worker.assert_called_once()
+            worker.return_value.add_done_callback.call_args.args[0](None)
+        self.web.post.assert_not_called()
+
+    def test_failure_isolation_no_secret_logs(self):
+        self.enroll()
+        self.web.post.side_effect = httpx.ReadTimeout("synthetic-provider-" + START)
+        with self.assertLogs(live.log,level="WARNING") as logs:
+            self.send()
+        self.assertNotIn(START,repr(logs.output))
+        self.assertNotIn("synthetic-provider",repr(logs.output))
+        self.web.post.assert_called_once()
