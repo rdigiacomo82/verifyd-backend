@@ -1,0 +1,38 @@
+name: Circle Apple billing verification in isolated PostgreSQL
+on:
+  push:
+    branches: ['qa/circle-apple-billing-1229*']
+    paths:
+      - 'circle_apple_*.py'
+      - 'trust_voice_circle_apple_iap.py'
+      - 'tests/*circle_apple*.py'
+      - '.github/workflows/circle-apple-billing-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Use the backend SDK and database adapter without any app secrets
+        run: |
+          set -eu
+          grep -E '^(fastapi==|cryptography>=|psycopg2-binary>=|app-store-server-library==)' requirements.txt > "$RUNNER_TEMP/billing-dependencies.txt"
+          python -m pip install --quiet -r "$RUNNER_TEMP/billing-dependencies.txt"
+          python -m unittest discover -s tests -p 'test_circle_apple*.py'
+      - name: Verify transaction and notification handling with a private local cluster
+        run: |
+          set -euo pipefail
+          export PATH="$(pg_config --bindir):$PATH"
+          export PGHOST="$(mktemp -d "$RUNNER_TEMP/circle-iap.XXXXXXXX")"
+          initdb -D "$PGHOST" --auth-local=trust --auth-host=reject > /dev/null
+          pg_ctl -D "$PGHOST" -l "$RUNNER_TEMP/circle-pg.log" -o "-c listen_addresses='' -k $PGHOST" -w start
+          trap 'pg_ctl -D "$PGHOST" -m fast -w stop' EXIT
+          CIRCLE_TEMP_PG=1 PYTHONPATH=. python tests/circle_apple_postgres.py
