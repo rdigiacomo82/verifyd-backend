@@ -656,6 +656,13 @@ def electronic_school_queue(school_id:str,authorization:Optional[str]=Header(def
     return {"ok":True,"records":rows,"guardian_relationship_school_approved":False}
 
 
+def _current_link_version(cur,school_id):
+    cur.execute("""SELECT public_code FROM verifyd_safety_school_family_links
+        WHERE school_id=%s FOR SHARE""",(school_id,))
+    row=cur.fetchone()
+    return _hash(row["public_code"]) if row else None
+
+
 @router.get("/schools/{school_id}/family-invitations/schoolwide-history")
 def schoolwide_invitation_history(school_id:str,authorization:Optional[str]=Header(default=None)):
     """School-admin-only history; provider acceptance is not inbox delivery."""
@@ -665,12 +672,25 @@ def schoolwide_invitation_history(school_id:str,authorization:Optional[str]=Head
     with get_db() as conn:
         cur=conn.cursor()
         _school_admin(cur,school_id,str(actor["id"]))
-        cur.execute("""SELECT recipient_hash,MAX(created_at) AS accepted_at
-            FROM verifyd_safety_family_mail_ledger
-            WHERE school_id=%s AND purpose='schoolwide_invite'
-              AND accepted_by_provider IS TRUE
-            GROUP BY recipient_hash""",(school_id,))
-        accepted_by_hash={str(x["recipient_hash"]):x["accepted_at"] for x in cur.fetchall()}
+        # The composer uses these per-student results to decide who can be
+        # selected. Match the same link version, child and mailbox as dispatch.
+        version=_current_link_version(cur,school_id)
+        cur.execute("""SELECT m.recipient_hash,t.local_ref,MAX(m.created_at) AS accepted_at
+            FROM verifyd_safety_family_mail_ledger m
+            JOIN verifyd_safety_school_family_links l ON l.school_id=m.school_id
+            CROSS JOIN LATERAL unnest(m.student_refs) AS t(local_ref)
+            WHERE m.school_id=%s AND m.purpose='schoolwide_invite'
+              AND m.accepted_by_provider IS TRUE AND (m.link_version=%s OR
+                (m.link_version IS NULL AND (l.rotated_at IS NULL OR m.created_at>=l.rotated_at)))
+            GROUP BY m.recipient_hash,t.local_ref""",(school_id,version))
+        accepted_by_child={(r["local_ref"],r["recipient_hash"]):r["accepted_at"] for r in cur.fetchall()}
+        cur.execute("""SELECT q.recipient_hash,unnest(q.student_refs) AS local_ref
+            FROM verifyd_safety_family_mail_queue q
+            JOIN verifyd_safety_school_family_links l ON l.school_id=q.school_id
+            WHERE q.school_id=%s AND q.status IN ('queued','sending','retry')
+              AND (q.link_version=%s OR (q.link_version IS NULL AND
+                (l.rotated_at IS NULL OR q.created_at>=l.rotated_at)))""",(school_id,version))
+        pending_by_child={(r["local_ref"],r["recipient_hash"]) for r in cur.fetchall()}
         cur.execute("""SELECT id,recipient_hash,created_at,accepted_by_provider,
                campaign_id,student_refs
             FROM verifyd_safety_family_mail_ledger
@@ -691,9 +711,11 @@ def schoolwide_invitation_history(school_id:str,authorization:Optional[str]=Head
             continue
         if ref not in grouped:
             grouped[ref]={"local_ref":ref,"first_name":item["first_name"],
-                          "last_name":item["last_name"],"recipients":{}}
-        key=_hash(school_id+":schoolwide_invite:"+email)
-        grouped[ref]["recipients"][email]=accepted_by_hash.get(key)
+                          "last_name":item["last_name"],"recipients":{},"pending_recipient_emails":[]}
+        key=(ref,_hash(school_id+":schoolwide_invite:"+email))
+        grouped[ref]["recipients"][email]=accepted_by_child.get(key)
+        if key in pending_by_child and key not in accepted_by_child:
+            grouped[ref]["pending_recipient_emails"].append(email)
     students=[]
     for item in grouped.values():
         recipient_states=item.pop("recipients")
@@ -825,10 +847,14 @@ def family_mail_delivery_status(school_id:str,authorization:Optional[str]=Header
         cur.execute("""SELECT status,count(*) AS n FROM verifyd_safety_guardian_ready_notices
             WHERE school_id=%s GROUP BY status""",(school_id,))
         receipts={row["status"]:row["n"] for row in cur.fetchall()}
-        cur.execute("""SELECT job_id,campaign_id,student_refs,status,
-                available_at,attempt_count,last_error_code,provider_message_id
-            FROM verifyd_safety_family_mail_queue WHERE school_id=%s
-            ORDER BY created_at DESC LIMIT 200""",(school_id,))
+        version=_current_link_version(cur,school_id)
+        cur.execute("""SELECT q.job_id,q.campaign_id,q.student_refs,q.status,
+                q.available_at,q.attempt_count,q.last_error_code,q.provider_message_id,
+                COALESCE(q.link_version=%s OR (q.link_version IS NULL AND l.school_id IS NOT NULL
+                    AND (l.rotated_at IS NULL OR q.created_at>=l.rotated_at)),FALSE) AS link_current
+            FROM verifyd_safety_family_mail_queue q
+            LEFT JOIN verifyd_safety_school_family_links l ON l.school_id=q.school_id
+            WHERE q.school_id=%s ORDER BY q.created_at DESC LIMIT 200""",(version,school_id))
         jobs=[dict(r) for r in cur.fetchall()]
         cur.execute("""SELECT event_type,attempt_count,provider_message_id,error_code,created_at
             FROM verifyd_safety_family_mail_events WHERE school_id=%s
