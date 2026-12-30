@@ -129,3 +129,9 @@ with patch.object(iap,"_verify_signed_transaction",return_value=early):
     check(403, iap.verify,claim,"b")
 assert not rows("SELECT * FROM circle_apple_subscription_owners WHERE original_transaction_id='301'")
 print("CIRCLE_PG competing account race and refund before claim passed. No Apple purchase attempted.")
+import circle_apple_schedule as jobs
+assert jobs._reserve(iap,"test:Sandbox:one",True)
+assert not jobs._reserve(iap,"test:Sandbox:one",True)
+with ThreadPoolExecutor(max_workers=2) as pool:
+    assert sorted(pool.map(lambda _: jobs._reserve(iap,"reconcile:Sandbox:check",False),[1,2])) == [False,True]
+print("CIRCLE_PG one-shot and concurrent hourly job reservation passed")

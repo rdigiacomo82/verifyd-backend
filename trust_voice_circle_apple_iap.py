@@ -22,8 +22,9 @@ from pydantic import BaseModel, Field
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 import trust_voice_reviewer_login as review_login
+from circle_apple_schedule import lifespan as circle_billing_lifespan
 
-router = APIRouter(prefix="/trust-voice/apple-iap", tags=["Circle Apple IAP"])
+router = APIRouter(prefix="/trust-voice/apple-iap", tags=["Circle Apple IAP"], lifespan=circle_billing_lifespan)
 log = logging.getLogger("verifyd.circle.apple_iap")
 
 BUNDLE = "com.verifyd.circle"
@@ -427,6 +428,7 @@ def verify(payload: TransactionClaim, authorization: Optional[str] = Header(None
             (environment,original_transaction_id,circle_identity_id)
             VALUES (%s,%s,%s) ON CONFLICT DO NOTHING
             """, (tx["environment"], tx["original"], str(actor["id"])))
+        fresh_owner = cur.rowcount == 1
         cur.execute("""
             SELECT circle_identity_id FROM circle_apple_subscription_owners
             WHERE environment=%s AND original_transaction_id=%s FOR UPDATE
@@ -436,6 +438,8 @@ def verify(payload: TransactionClaim, authorization: Optional[str] = Header(None
             raise HTTPException(409, detail={"error": "apple_purchase_claimed_by_other_account"})
         _record(cur, str(actor["id"]), tx)
         row = _status_for(cur, actor, tx["environment"])
+    log.info("circle_apple_verify environment=%s owner=%s active=%s", tx["environment"],
+             "new" if fresh_owner else "existing", bool(row))
     return {"entitlement_active": bool(row), "product_id": PRODUCT,
             "environment": tx["environment"],
             "expires_at": row["expires_at"].isoformat() if row else None}
@@ -485,6 +489,7 @@ def signed_notification(payload: NotificationRequest):
     """Only Apple's cryptographically verified Notification V2 is accepted."""
     matched, environment, event = _decode_notification(payload.signedPayload)
     if event == "TEST":
+        log.info("circle_apple_test accepted environment=%s", environment)
         return {"accepted": True, "test": True, "environment": environment}
     data = getattr(matched, "data", None)
     signed_tx = getattr(data, "signedTransactionInfo", None) if data else None
