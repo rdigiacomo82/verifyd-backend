@@ -193,6 +193,31 @@ def unregister(school: str, installation: UUID, identity: str = Depends(actor)):
     return {"registered":False}
 
 
+@router.delete("/schools/{school}/call-devices/{installation}/self", status_code=204)
+def revoke_this_call_device(school: str, installation: UUID,
+                            credential: Optional[str] = Header(None, alias="X-VeriFYD-Call-Device")):
+    """Allow a signed-out install to drop only its exact previous registration."""
+    from database import get_db
+    from fastapi.responses import Response
+    if not credential or len(credential) != 64:
+        fail(401, "invalid_call_device")
+    with get_db() as conn:
+        cur = conn.cursor()
+        ensure_devices(cur)
+        ensure_refresh_grants(cur)
+        # Do not delete a replacement account or refresh grant on the same phone.
+        cur.execute("""WITH removed AS (
+            DELETE FROM verifyd_school_call_devices
+             WHERE school=%s AND installation=%s AND credential_hash=%s
+             RETURNING school,installation,transport,identity_id,session_ref,digest
+            )
+            DELETE FROM verifyd_school_call_refresh_grants g USING removed d
+             WHERE d.transport='fcm' AND g.school=d.school AND g.installation=d.installation
+               AND g.identity_id=d.identity_id AND g.session_ref=d.session_ref AND g.digest=d.digest""",
+                    (school, str(installation), _secret_hash(credential)))
+    return Response(status_code=204,headers={"Cache-Control":"no-store"})
+
+
 class BackgroundFcmRefresh(BaseModel, extra="forbid"):
     token: str = Field(min_length=32, max_length=4096, pattern=r"^[A-Za-z0-9_:.-]+$")
     previous_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -339,7 +364,11 @@ def _deliver(school, call_id):
             logging.getLogger(__name__).info(
                 "safety_call_trace call_id=%s stage=delivery_skipped_not_ringing_or_expired", str(call_id))
             return
-        check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
+        if call.get("family_revision") is not None:
+            from trust_voice_family_line import verify
+            verify(cur, school, call)
+        else:
+            check_participants(cur, school, call["caller"], call["recipient"], call["response_room_id"])
         cur.execute("""SELECT d.* FROM verifyd_school_call_devices d WHERE school=%s AND identity_id=%s AND
             ((NOT student AND EXISTS(SELECT 1 FROM verifyd_voice_sessions v WHERE v.identity_id=d.identity_id
                 AND v.session_id=d.session_ref AND v.revoked_at IS NULL))
@@ -413,14 +442,18 @@ def native_call_receipt(school: str, call_id: UUID, body: NativeCallReceipt,
     identity = device_identity(school, credential)
     with get_db() as conn:
         cur = conn.cursor()
-        cur.execute("""SELECT caller,recipient,response_room_id FROM verifyd_school_call_invites
+        cur.execute("""SELECT * FROM verifyd_school_call_invites
             WHERE school_id=%s AND id=%s AND recipient=%s
             AND expires_at>clock_timestamp()-interval '2 minutes'""",
             (school, str(call_id), identity))
         row = cur.fetchone()
         if not row:
             fail(404, "not_found")
-        check_participants(cur, school, row["caller"], identity, row["response_room_id"])
+        if row.get("family_revision") is not None:
+            from trust_voice_family_line import verify
+            verify(cur, school, row)
+        else:
+            check_participants(cur, school, row["caller"], identity, row["response_room_id"])
         # No token, credential, name, handle, or device identifier is retained.
         # A bounded per-call stage record is idempotent across Render instances.
         cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_school_call_native_receipts (

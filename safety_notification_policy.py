@@ -4,6 +4,8 @@ import re
 
 
 def notice_class(kind, data):
+    if kind == "school_safety_scheduled_notice":
+        return "scheduled_test" if (data or {}).get("scheduled_test") is True else "routine"
     detail = (data or {}).get("safety_notice")
     if kind == "school_safety_principal_alert":
         if (data or {}).get("district_drill") is True:
@@ -23,6 +25,7 @@ def notice_class(kind, data):
 def native_payloads(category, tag, ttl, expires_at, *, critical=False):
     # No student identity, text, school, or incident identifier on lock screens.
     text = {"urgent": "Open VeriFYD Safety now for current instructions.",
+            "scheduled_test": "Scheduled TEST only. Open Safety for the exercise notice.",
             "routine": "Open VeriFYD Safety to view an update.",
             "drill": "District drill only. Open VeriFYD Safety for exercise instructions.",
             "message": "You have a new Safety message. Open the app to view it.",
@@ -47,10 +50,15 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
                     "interruption-level": "critical"})
     android = {"priority": "HIGH" if category in {"urgent", "all_clear"} else "NORMAL", "ttl": f"{ttl}s",
                "restricted_package_name": "com.verifyd.safety",
-               "data": {"type": "routine" if category in {"message","school_media","drill"} else category, "key": key, "expires_at": str(expires_at)}}
+               "data": {"type": "routine" if category in {"message","school_media","drill","scheduled_test"} else category, "key": key, "expires_at": str(expires_at)}}
     # Older Safety builds display a normal generic update. Newer builds use
     # the dedicated message notification channel, never the VoIP channel.
-    if category in {"message","drill"}:
+    if category == "scheduled_test":
+        aps["alert"]["title"] = "VeriFYD Safety — TEST"
+        android["notification"] = {"title": "VeriFYD Safety — TEST", "body": text,
+                                   "channel_id": "school-updates", "visibility": "PUBLIC",
+                                   "tag": key}
+    if category in {"message","drill","scheduled_test"}:
         android["data"]["notice"] = category
     # School broadcasts reuse the original ssbc_ parent tag on an authorized
     # all-clear. Link only that alert without changing either push key.

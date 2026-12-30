@@ -23,7 +23,8 @@ from trust_voice_school_safety_registration import _school_admin
 from trust_voice_school_multi_admin import _schema as _admin_schema
 from trust_voice_school_managed_roster import _schema as _roster_schema
 from trust_voice_school_safety_training import _actor,_audit
-from trust_voice_identity import _ensure_identity_schema,_recent_otp_request
+from trust_voice_school_invitation_otp import check_invite_cooldown
+from trust_voice_identity import _ensure_identity_schema
 
 router=APIRouter(prefix="/trust-voice/school-safety",tags=["School Administrator Invitations"])
 _lock=threading.Lock()
@@ -190,6 +191,20 @@ def create_staff_invite(school_id:str,payload:StaffInvite,
             SET revoked_at=NOW(),delivery_status='expired'
             WHERE school_id=%s AND accepted_at IS NULL AND revoked_at IS NULL
               AND expires_at<=NOW()""",(school_id,))
+        # A failed first delivery must not reserve an administrator seat.
+        # A deliberate, same-role retry replaces only the failed invitation.
+        cur.execute("""SELECT count(*) AS n FROM verifyd_safety_staff_invites
+            WHERE school_id=%s AND lower(staff_email)=%s
+              AND created_at>NOW()-INTERVAL '24 hours'""",(school_id,email))
+        if int(cur.fetchone()["n"]) >= 5:
+            raise HTTPException(429,detail={"error":"staff_invitation_daily_limit"})
+        cur.execute("""UPDATE verifyd_safety_staff_invites SET revoked_at=NOW()
+            WHERE school_id=%s AND lower(staff_email)=%s AND access_kind=%s
+              AND accepted_at IS NULL AND revoked_at IS NULL AND delivery_status='failed'
+            RETURNING invite_id""", (school_id,email,payload.access_kind))
+        prior = cur.fetchone()
+        if prior:
+            _audit(cur,school_id,str(actor["id"]),"failed_staff_invitation_replaced",prior["invite_id"])
         cur.execute("""SELECT count(*) AS n FROM verifyd_safety_school_admin_delegations
             WHERE school_id=%s AND revoked_at IS NULL""",(school_id,))
         assigned=int(cur.fetchone()["n"])
@@ -260,7 +275,8 @@ def create_staff_invite(school_id:str,payload:StaffInvite,
     return {"ok":True,"invite_id":invite_id,"proposed_handle":"@"+proposed,
             "school_prefix":prefix,"school_prefix_auto_initialized":prefix_created,"access_kind":payload.access_kind,
             "delivery_status":"accepted_by_provider" if delivered else "failed",
-            "new_account_active":False,"pending_staff_email_verification":True,
+            "new_account_active":False,"pending_staff_email_verification":delivered,
+            "retry_available":not delivered,
             "administrator_access_granted":False}
 
 
@@ -270,17 +286,16 @@ def staff_invite_email_code(payload:StaffInviteCode):
     with get_db() as conn:
         cur=conn.cursor()
         invite=_active_invitation(cur,payload.invitation_code,True)
+        email = invite["staff_email"]
+        check_invite_cooldown(cur, email)
         if invite["otp_requests"]>=6:
             raise HTTPException(429,detail={"error":"staff_invitation_code_limit"})
         cur.execute("""UPDATE verifyd_safety_staff_invites
             SET otp_requests=otp_requests+1 WHERE invite_id=%s""",(invite["invite_id"],))
-        email=invite["staff_email"]
-    if _recent_otp_request(email):
-        raise HTTPException(429,detail={"error":"verification_code_recently_sent"})
-    otp=create_otp(email)
+        otp = create_otp(email)
     if not send_otp_email(email,otp):
         raise HTTPException(503,detail={"error":"verification_email_not_sent"})
-    return {"ok":True,"sent":True,"expires_minutes":10,"access_kind":invite["access_kind"]}
+    return {"ok":True,"sent":True,"expires_minutes":10,"retry_after_seconds":60,"access_kind":invite["access_kind"]}
 
 
 @router.post("/staff-invitations/accept")

@@ -9,6 +9,8 @@ import base64
 import binascii
 import re
 import threading
+import hashlib
+import json
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Literal, Optional
@@ -57,6 +59,12 @@ def _schema():
                 archived_at TIMESTAMPTZ,
                 CHECK(length(title) BETWEEN 3 AND 160),
                 CHECK(length(body) BETWEEN 5 AND 3000))""")
+            cur.execute("""ALTER TABLE verifyd_safety_comms_posts
+                ADD COLUMN IF NOT EXISTS revision INTEGER NOT NULL DEFAULT 1,
+                ADD COLUMN IF NOT EXISTS request_id UUID,
+                ADD COLUMN IF NOT EXISTS request_hash TEXT""")
+            cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS verifyd_safety_comms_request
+                ON verifyd_safety_comms_posts(school_id,author_id,request_id) WHERE request_id IS NOT NULL""")
             cur.execute("""CREATE INDEX IF NOT EXISTS verifyd_safety_comms_school_schedule
                 ON verifyd_safety_comms_posts(school_id,publish_at DESC)""")
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_comms_recipients(
@@ -78,7 +86,7 @@ def _schema():
 
 def _eligible(cur,school_id):
     # Acknowledged, currently linked guardians only. Cross-school data cannot leak.
-    cur.execute("""SELECT DISTINCT g.guardian_id, g.child_id
+    cur.execute("""SELECT DISTINCT g.guardian_id, g.child_id, a.grade_label, a.class_label
         FROM verifyd_safety_training_guardians g
         JOIN verifyd_safety_training_members m
           ON m.school_id=g.school_id AND m.identity_id=g.guardian_id AND m.role='guardian'
@@ -88,8 +96,17 @@ def _eligible(cur,school_id):
           ON x.school_id=g.school_id AND x.actor_id=g.guardian_id
          AND x.subject_id=g.child_id AND x.kind='guardian'
          AND x.policy_version=%s AND x.revoked_at IS NULL
+        LEFT JOIN verifyd_safety_comms_student_groups a
+          ON a.school_id=g.school_id AND a.student_id=g.child_id
         WHERE g.school_id=%s""",(POLICY_VERSION,school_id))
     return [dict(r) for r in cur.fetchall()]
+
+def _can_view(post,guardian,eligible):
+    # Match the specific child whose consent and current group were joined.
+    field={"grade":"grade_label","class":"class_label"}.get(post["audience_type"])
+    return any(str(row["guardian_id"])==guardian and
+               (not field or row.get(field)==post["audience_value"]) for row in eligible)
+
 
 class PostInput(BaseModel):
     title: str=Field(min_length=3,max_length=160)
@@ -98,6 +115,49 @@ class PostInput(BaseModel):
     audience_value: str=Field(default="",max_length=80)
     guardian_handles: list[str]=Field(default_factory=list,max_length=50)
     publish_at: Optional[datetime]=None
+    request_id: Optional[uuid.UUID]=None
+
+
+class ScheduledPostEdit(BaseModel, extra="forbid"):
+    title: str=Field(min_length=3,max_length=160)
+    body: str=Field(min_length=5,max_length=3000)
+    publish_at: datetime
+    revision: int=Field(ge=1)
+
+
+def _validate_copy(payload):
+    if len(payload.title.strip())<3 or len(payload.body.strip())<5:
+        raise HTTPException(422,detail={"error":"post_text_too_short"})
+    if any(s in (payload.title+" "+payload.body).lower() for s in _BLOCKED):
+        raise HTTPException(422,detail={"error":"use_official_emergency_channels"})
+
+
+def _replay(cur,school_id,author,payload,scheduled):
+    # New clients keep a UUID through an ambiguous result. Older clients also
+    # get protection against identical scheduled requests. Never re-send a
+    # cancelled/edited post under its original request.
+    key=str(payload.request_id) if payload.request_id else None
+    fingerprint=hashlib.sha256(json.dumps([
+        payload.title.strip(),payload.body.strip(),payload.audience_type,payload.audience_value.strip(),
+        sorted(h.lower().lstrip("@") for h in payload.guardian_handles),
+        scheduled.isoformat() if payload.publish_at else None
+    ],ensure_ascii=False).encode()).hexdigest()
+    if key or payload.publish_at:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("sscom:"+school_id+":"+author,))
+        cur.execute("""SELECT post_id,request_hash,archived_at,publish_at,revision,
+            (SELECT count(*) FROM verifyd_safety_comms_recipients r WHERE r.post_id=p.post_id) AS recipients
+            FROM verifyd_safety_comms_posts p WHERE school_id=%s AND author_id=%s
+              AND (request_id=%s::uuid OR (%s AND request_hash=%s))
+            ORDER BY (request_id=%s::uuid) DESC NULLS LAST LIMIT 1 FOR UPDATE""",
+            (school_id,author,key,payload.publish_at is not None,fingerprint,key))
+        prev=cur.fetchone()
+        if prev:
+            if prev["request_hash"]!=fingerprint or prev["archived_at"] or prev["revision"]!=1:
+                raise HTTPException(409,detail={"error":"post_changed_refresh_outbox"})
+            return fingerprint,{"ok":True,"post_id":prev["post_id"],"recipients":prev["recipients"],
+                "scheduled":prev["publish_at"]>datetime.now(timezone.utc),"duplicate":True,
+                "revision":1,"in_app_only":True,"push_sent":False,"emergency_alerts_active":False}
+    return fingerprint,None
 
 class GroupInput(BaseModel):
     student_handle: str=Field(min_length=3,max_length=40)
@@ -141,8 +201,7 @@ def set_student_group(school_id:str,payload:GroupInput,authorization:Optional[st
 def create_post(school_id:str,payload:PostInput,authorization:Optional[str]=Header(default=None)):
     actor=_actor(authorization)
     _schema()
-    if any(s in (payload.title+" "+payload.body).lower() for s in _BLOCKED):
-        raise HTTPException(422,detail={"error":"use_official_emergency_channels"})
+    _validate_copy(payload)
     if payload.audience_type in ("grade","class") and not payload.audience_value.strip():
         raise HTTPException(422,detail={"error":"audience_group_required"})
     if payload.audience_type=="families" and not payload.guardian_handles:
@@ -156,6 +215,10 @@ def create_post(school_id:str,payload:PostInput,authorization:Optional[str]=Head
         cur=conn.cursor()
         if _school_admin(cur,school_id,str(actor["id"])) != "principal":
             raise HTTPException(403, detail={"error": "school_principal_required_to_publish"})
+        fingerprint,replay=_replay(cur,school_id,str(actor["id"]),payload,scheduled)
+        if replay: return replay
+        if payload.publish_at and scheduled<=datetime.now(timezone.utc):
+            raise HTTPException(422,detail={"error":"schedule_future_required"})
         eligible=_eligible(cur,school_id)
         allowed={str(r["guardian_id"]) for r in eligible}
         if payload.audience_type=="school": targets=allowed
@@ -170,25 +233,20 @@ def create_post(school_id:str,payload:PostInput,authorization:Optional[str]=Head
             targets=ids
         else:
             field="grade_label" if payload.audience_type=="grade" else "class_label"
-            cur.execute(f"""SELECT DISTINCT g.guardian_id
-                FROM verifyd_safety_comms_student_groups a
-                JOIN verifyd_safety_training_guardians g
-                  ON g.school_id=a.school_id AND g.child_id=a.student_id
-                WHERE a.school_id=%s AND a.{field}=%s""",
-                (school_id,payload.audience_value.strip()))
-            targets={str(r["guardian_id"]) for r in cur.fetchall()} & allowed
+            targets={str(row["guardian_id"]) for row in eligible
+                     if row.get(field)==payload.audience_value.strip()}
         if not targets: raise HTTPException(422,detail={"error":"no_verified_recipients"})
         pid="sscom_"+uuid.uuid4().hex
         cur.execute("""INSERT INTO verifyd_safety_comms_posts
-          (post_id,school_id,author_id,title,body,audience_type,audience_value,publish_at)
-          VALUES(%s,%s,%s,%s,%s,%s,%s,%s)""",
+          (post_id,school_id,author_id,title,body,audience_type,audience_value,publish_at,request_id,request_hash)
+          VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
           (pid,school_id,str(actor["id"]),payload.title.strip(),payload.body.strip(),
-           payload.audience_type,payload.audience_value.strip(),scheduled))
+           payload.audience_type,payload.audience_value.strip(),scheduled,str(payload.request_id) if payload.request_id else None,fingerprint))
         for gid in sorted(targets):
             cur.execute("""INSERT INTO verifyd_safety_comms_recipients(post_id,guardian_id)
                VALUES(%s,%s)""",(pid,gid))
         _audit(cur,school_id,str(actor["id"]),"school_comms_post_created",pid)
-    return {"ok":True,"post_id":pid,"recipients":len(targets),
+    return {"ok":True,"post_id":pid,"recipients":len(targets),"revision":1,"duplicate":False,
             "scheduled":scheduled>datetime.now(timezone.utc),
             "in_app_only":True,"push_sent":False,"emergency_alerts_active":False}
 
@@ -198,7 +256,7 @@ def staff_posts(school_id:str,authorization:Optional[str]=Header(default=None)):
     with get_db() as conn:
         cur=conn.cursor();_school_admin(cur,school_id,str(actor["id"]))
         cur.execute("""SELECT p.post_id,p.title,p.body,p.audience_type,p.audience_value,
-             p.publish_at,p.created_at,
+             p.publish_at,p.created_at,p.revision,
              count(r.guardian_id)::int AS recipient_count,
              count(r.read_at)::int AS read_count
             FROM verifyd_safety_comms_posts p LEFT JOIN verifyd_safety_comms_recipients r
@@ -208,13 +266,52 @@ def staff_posts(school_id:str,authorization:Optional[str]=Header(default=None)):
         rows=[dict(r) for r in cur.fetchall()]
     return {"ok":True,"posts":rows,"training_only":True}
 
+def _mutate_scheduled(school_id,post_id,authorization,revision,edit=None):
+    actor=str(_actor(authorization)["id"])
+    _schema()
+    with get_db() as conn:
+        cur=conn.cursor()
+        if _school_admin(cur,school_id,actor)!="principal":
+            raise HTTPException(403,detail={"error":"school_principal_required_to_publish"})
+        if edit:
+            _validate_copy(edit)
+            scheduled=edit.publish_at
+            if scheduled.tzinfo is None or not datetime.now(timezone.utc)<scheduled<=datetime.now(timezone.utc)+timedelta(days=365):
+                raise HTTPException(422,detail={"error":"schedule_future_required"})
+            cur.execute("""UPDATE verifyd_safety_comms_posts SET title=%s,body=%s,publish_at=%s,revision=revision+1
+                 WHERE school_id=%s AND post_id=%s AND revision=%s AND archived_at IS NULL
+                   AND publish_at>clock_timestamp() AND %s>clock_timestamp()
+                 RETURNING revision""",(edit.title.strip(),edit.body.strip(),scheduled,school_id,post_id,revision,scheduled))
+            action="school_comms_post_rescheduled"
+        else:
+            cur.execute("""UPDATE verifyd_safety_comms_posts SET archived_at=clock_timestamp(),revision=revision+1
+                 WHERE school_id=%s AND post_id=%s AND revision=%s AND archived_at IS NULL
+                   AND publish_at>clock_timestamp() RETURNING revision""",(school_id,post_id,revision))
+            action="school_comms_post_cancelled"
+        row=cur.fetchone()
+        if not row:
+            raise HTTPException(409,detail={"error":"post_changed_or_already_published"})
+        _audit(cur,school_id,actor,action,post_id)
+        return {"ok":True,"post_id":post_id,"cancelled":edit is None,"revision":row["revision"],"in_app_only":True}
+
+
+@router.put("/schools/{school_id}/communications/posts/{post_id}")
+def edit_post(school_id:str,post_id:str,payload:ScheduledPostEdit,authorization:Optional[str]=Header(default=None)):
+    return _mutate_scheduled(school_id,post_id,authorization,payload.revision,payload)
+
+
+@router.delete("/schools/{school_id}/communications/posts/{post_id}")
+def cancel_post(school_id:str,post_id:str,revision:int,authorization:Optional[str]=Header(default=None)):
+    return _mutate_scheduled(school_id,post_id,authorization,revision)
+
+
 @router.get("/family/communications")
 def guardian_posts(authorization:Optional[str]=Header(default=None)):
     actor=_actor(authorization);_schema()
     gid=str(actor["id"])
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT p.post_id,p.title,p.body,p.publish_at,p.school_id,s.school_name,
+        cur.execute("""SELECT p.post_id,p.title,p.body,p.publish_at,p.school_id,s.school_name,p.audience_type,p.audience_value,
                r.read_at,p.created_at
             FROM verifyd_safety_comms_posts p
             JOIN verifyd_safety_comms_recipients r ON r.post_id=p.post_id
@@ -224,11 +321,11 @@ def guardian_posts(authorization:Optional[str]=Header(default=None)):
         result=[dict(r) for r in cur.fetchall()]
         # Revocation can happen after publication: filter by CURRENT family authority.
         schools={p["school_id"] for p in result}
-        approved=set()
-        for school in schools:
-            if any(str(r["guardian_id"])==gid for r in _eligible(cur,school)):
-                approved.add(school)
-        result=[p for p in result if p["school_id"] in approved]
+        current={school:_eligible(cur,school) for school in schools}
+        result=[p for p in result if _can_view(p,gid,current[p["school_id"]])]
+        for post in result:
+            post.pop("audience_value",None)
+            post.pop("audience_type",None)
         cur.execute("SELECT in_app_enabled,push_requested FROM verifyd_safety_comms_preferences WHERE guardian_id=%s",(gid,))
         pref=cur.fetchone()
     return {"ok":True,"posts":result,"unread_count":sum(1 for p in result if not p["read_at"]),
@@ -240,12 +337,12 @@ def mark_read(post_id:str,authorization:Optional[str]=Header(default=None)):
     actor=_actor(authorization);_schema();gid=str(actor["id"])
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT p.school_id FROM verifyd_safety_comms_posts p
+        cur.execute("""SELECT p.school_id,p.audience_type,p.audience_value FROM verifyd_safety_comms_posts p
           JOIN verifyd_safety_comms_recipients r ON r.post_id=p.post_id
           WHERE p.post_id=%s AND r.guardian_id=%s AND p.publish_at<=NOW()
             AND p.archived_at IS NULL""",(post_id,gid))
         row=cur.fetchone()
-        if not row or not any(str(r["guardian_id"])==gid for r in _eligible(cur,row["school_id"])):
+        if not row or not _can_view(row,gid,_eligible(cur,row["school_id"])):
             raise HTTPException(404,detail={"error":"announcement_unavailable"})
         cur.execute("""UPDATE verifyd_safety_comms_recipients SET read_at=COALESCE(read_at,NOW())
             WHERE post_id=%s AND guardian_id=%s""",(post_id,gid))
@@ -280,7 +377,7 @@ def attach(school_id:str,post_id:str,payload:AttachmentInput,authorization:Optio
         cur=conn.cursor()
         if _school_admin(cur,school_id,str(actor["id"])) != "principal":
             raise HTTPException(403, detail={"error": "school_principal_required_to_publish"})
-        cur.execute("SELECT publish_at FROM verifyd_safety_comms_posts WHERE school_id=%s AND post_id=%s AND archived_at IS NULL",(school_id,post_id))
+        cur.execute("SELECT publish_at FROM verifyd_safety_comms_posts WHERE school_id=%s AND post_id=%s AND archived_at IS NULL FOR UPDATE",(school_id,post_id))
         p=cur.fetchone()
         if not p: raise HTTPException(404,detail={"error":"post_not_found"})
         # Prevent recipient seeing a post before all attachments are complete.
@@ -300,11 +397,11 @@ def attachment_list(post_id:str,authorization:Optional[str]=Header(default=None)
     actor=_actor(authorization);_schema();gid=str(actor["id"])
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT p.school_id FROM verifyd_safety_comms_posts p JOIN verifyd_safety_comms_recipients r
+        cur.execute("""SELECT p.school_id,p.audience_type,p.audience_value FROM verifyd_safety_comms_posts p JOIN verifyd_safety_comms_recipients r
           ON r.post_id=p.post_id WHERE p.post_id=%s AND r.guardian_id=%s
             AND p.publish_at<=NOW() AND p.archived_at IS NULL""",(post_id,gid))
         row=cur.fetchone()
-        if not row or not any(str(x["guardian_id"])==gid for x in _eligible(cur,row["school_id"])):
+        if not row or not _can_view(row,gid,_eligible(cur,row["school_id"])):
             raise HTTPException(404,detail={"error":"announcement_unavailable"})
         cur.execute("SELECT attachment_id,filename,mime_type,octet_length(file_bytes) AS size FROM verifyd_safety_comms_attachments WHERE post_id=%s",(post_id,))
         files=[dict(r) for r in cur.fetchall()]
@@ -315,13 +412,13 @@ def download(attachment_id:str,authorization:Optional[str]=Header(default=None))
     actor=_actor(authorization);_schema();gid=str(actor["id"])
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("""SELECT a.filename,a.mime_type,a.file_bytes,p.school_id FROM verifyd_safety_comms_attachments a
+        cur.execute("""SELECT a.filename,a.mime_type,a.file_bytes,p.school_id,p.audience_type,p.audience_value FROM verifyd_safety_comms_attachments a
           JOIN verifyd_safety_comms_posts p ON p.post_id=a.post_id
           JOIN verifyd_safety_comms_recipients r ON r.post_id=p.post_id
           WHERE a.attachment_id=%s AND r.guardian_id=%s AND p.publish_at<=NOW()
           AND p.archived_at IS NULL""",(attachment_id,gid))
         row=cur.fetchone()
-        if not row or not any(str(x["guardian_id"])==gid for x in _eligible(cur,row["school_id"])):
+        if not row or not _can_view(row,gid,_eligible(cur,row["school_id"])):
             raise HTTPException(404,detail={"error":"attachment_unavailable"})
     return Response(bytes(row["file_bytes"]),media_type=row["mime_type"],headers={
         "Content-Disposition":'attachment; filename="'+row["filename"].replace('"','')+'"',

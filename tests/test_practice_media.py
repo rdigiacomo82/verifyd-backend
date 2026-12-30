@@ -46,8 +46,10 @@ class PracticeTransportTests(unittest.TestCase):
 
     def test_practice_rooms_are_school_specific(self):
         rooms = {media._room(school, CALL) for school in ("demo-school", "ccs-school", "ptg-school", "schoolfront-school", "novus-school", "clg-school", "pstech-school",
-            "vivacity-school", "edana-school", "ondatasuite-school", "mcci-school", "captech-school")}
-        self.assertEqual(len(rooms), 12)
+            "vivacity-school", "edana-school", "ondatasuite-school", "mcci-school", "captech-school",
+            "cpsi-school", "docunav-school", "resultant-school", "veracity-school", "learn-school",
+            "otop-school", "midtown-school", "upd-school", "leveldata-school", "vizor-school")}
+        self.assertEqual(len(rooms), 22)
         with self.assertRaises(ValueError):
             media._room("ordinary-school", CALL)
 

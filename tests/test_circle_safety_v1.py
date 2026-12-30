@@ -151,11 +151,18 @@ class CircleSafetyUnitTests(unittest.TestCase):
             self.assertEqual(c.exception.status_code, 403)
 
     def test_distress_cannot_be_started_without_pin(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = None
         with patch.object(safety, '_owner', return_value={'id': 'sender'}), \
-             patch.object(safety, '_schema'), patch.object(safety, '_settings', return_value={}):
+             patch.object(safety, '_schema'), \
+             patch.object(safety, 'get_db', return_value=FakeConnection(cursor)):
             with self.assertRaises(HTTPException) as c:
                 safety.start_distress(safety.DistressStart(latitude=None,longitude=None), None)
             self.assertEqual(c.exception.status_code, 409)
+            self.assertEqual(c.exception.detail["error"], "configure_distress_pin_first")
+            cursor.execute.assert_called_once()
+            self.assertIn("FOR UPDATE", cursor.execute.call_args.args[0])
+            self.assertEqual(cursor.execute.call_args.args[1], ("sender",))
 
     def test_failed_stop_pin_attempt_commits_lockout_counter(self):
         cursor = StopCursor(); connection = FakeConnection(cursor)

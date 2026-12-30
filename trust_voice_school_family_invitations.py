@@ -23,7 +23,9 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 from database import get_db, create_otp, verify_otp, is_valid_email
 from emailer import _send, FROM_NAME, FROM_ADDRESS, send_otp_email
-from trust_voice_identity import _ensure_identity_schema, _recent_otp_request
+from trust_voice_school_invitation_otp import check_invite_cooldown
+from trust_voice_school_guardian_ready import ensure_ready_schema, queue_approvals
+from trust_voice_identity import _ensure_identity_schema
 from trust_voice_school_safety_training import _actor, _audit, _membership, _schema as _training_schema
 from trust_voice_school_safety_registration import _school_admin
 from trust_voice_school_managed_roster import _schema as _roster_schema, _require_enrollment_enabled
@@ -63,6 +65,7 @@ def _schema():
             return
         with get_db() as conn:
             cur = conn.cursor()
+            ensure_ready_schema(cur)
             cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_family_invitations (
                 invite_id TEXT PRIMARY KEY,
                 school_id TEXT NOT NULL REFERENCES verifyd_safety_training_schools(school_id),
@@ -264,6 +267,25 @@ def send_invitation_batch(school_id: str, payload: InvitationBatch,
         if not school:
             raise HTTPException(404, detail={"error":"school_not_found"})
         for ref,slot,name,email,relationship in prepared:
+            # A deliberate repeat can recover an undelivered first link, never
+            # a received or claimed one. Reuse the same school, child, slot
+            # and address. The rolled-back transaction preserves prior rows
+            # if a later slot fails validation.
+            cur.execute("""SELECT invite_id FROM verifyd_safety_family_invitations
+                WHERE school_id=%s AND local_ref=%s AND slot=%s AND recipient_email=%s
+                  AND revoked_at IS NULL AND claimed_at IS NULL AND expires_at>NOW()
+                  AND delivery_status='failed' AND approval_status='awaiting_claim'
+                FOR UPDATE""",(school_id,ref,slot,email))
+            failed=cur.fetchone()
+            if failed:
+                cur.execute("""SELECT count(*) AS n FROM verifyd_safety_family_invitations
+                    WHERE school_id=%s AND local_ref=%s AND slot=%s AND recipient_email=%s
+                      AND issued_at>NOW()-INTERVAL '24 hours'""",(school_id,ref,slot,email))
+                if cur.fetchone()["n"] >= 5:
+                    raise HTTPException(429,detail={"error":"invitation_resend_limit_contact_school"})
+                cur.execute("""UPDATE verifyd_safety_family_invitations SET revoked_at=NOW()
+                    WHERE invite_id=%s""",(failed["invite_id"],))
+                _audit(cur,school_id,str(actor["id"]),"failed_family_invitation_replaced",failed["invite_id"])
             cur.execute("""SELECT slot,recipient_email,approval_status FROM verifyd_safety_family_invitations
                 WHERE school_id=%s AND local_ref=%s AND revoked_at IS NULL
                   AND (claimed_at IS NOT NULL OR expires_at>NOW())
@@ -293,7 +315,9 @@ def send_invitation_batch(school_id: str, payload: InvitationBatch,
                 WHERE invite_id=%s""",
                 ("sent" if sent else "failed",invite_id))
         results.append({"invitation_id":invite_id,"recipient":_mask(email),"email_accepted":sent})
-    return {"ok":True,"invitations":results,"individual_email_only":True,
+    failed=sum(not r["email_accepted"] for r in results)
+    return {"ok":failed==0,"sent":len(results)-failed,"failed":failed,"pending":0,
+            "invitations":results,"individual_email_only":True,
             "sms_sent":False,"guardian_access_granted":False}
 
 
@@ -303,18 +327,17 @@ def request_invitation_email_otp(payload: InvitationCode):
     with get_db() as conn:
         cur = conn.cursor()
         invite = _invite_locked(cur,payload.invitation_code)
+        email = invite["recipient_email"]
+        check_invite_cooldown(cur, email)
         if invite["otp_requests"] >= 6:
             raise HTTPException(429,detail={"error":"invite_verification_limit"})
         cur.execute("""UPDATE verifyd_safety_family_invitations
              SET otp_requests=otp_requests+1 WHERE invite_id=%s""", (invite["invite_id"],))
-        email = invite["recipient_email"]
-    if _recent_otp_request(email):
-        raise HTTPException(429, detail={"error":"verification_code_recently_sent"})
-    otp = create_otp(email)
+        otp = create_otp(email)
     if not send_otp_email(email, otp):
         raise HTTPException(503, detail={"error":"verification_email_not_sent"})
     return {"ok":True,"verification_code_sent":True,"to":_mask(email),
-            "expires_minutes":10,"student_information_disclosed":False}
+            "expires_minutes":10,"retry_after_seconds":60,"student_information_disclosed":False}
 
 
 @router.post("/family-invitations/verify")
@@ -343,7 +366,9 @@ def verify_family_invitation(payload: VerifyInvitation):
            JOIN verifyd_safety_training_schools s ON s.school_id=i.school_id
            JOIN verifyd_safety_managed_students r
             ON r.school_id=i.school_id AND r.local_ref=i.local_ref
-           WHERE i.invite_id=%s FOR UPDATE OF i""",(invitation_id,))
+           WHERE i.invite_id=%s AND i.token_hash=%s AND r.enrollment_status='school_approved'
+             AND r.student_identity_id=i.student_id FOR UPDATE OF i""",
+           (invitation_id,_hash(payload.invitation_code.strip())))
         row = cur.fetchone()
         if (not row or row["claimed_at"] or row["revoked_at"]
             or row["expires_at"]<=datetime.now(timezone.utc)
@@ -477,7 +502,8 @@ def confirm_family_claim(payload: ConfirmFamily):
         backup_sent = _send_invitation(backup_email,"Your school",backup_code)
         with get_db() as conn:
             conn.cursor().execute("""UPDATE verifyd_safety_family_invitations
-                SET delivery_status=%s WHERE invite_id=%s""",
+                SET delivery_status=%s,last_sent_at=NOW(),send_attempts=send_attempts+1
+                WHERE invite_id=%s""",
                 ("sent" if backup_sent else "failed",backup_id))
     return {"ok":True,"school_id":school_id,"status":"pending_final_school_authorization",
             "guardian_account_created":created,"guardian_account_handle_auto_generated":created,
@@ -496,7 +522,8 @@ def school_family_invitation_queue(school_id: str, authorization: Optional[str] 
         cur = conn.cursor()
         _school_admin(cur,school_id,str(actor["id"]))
         cur.execute("""SELECT i.invite_id,i.local_ref,i.slot,i.guardian_name,i.relationship,
-            i.recipient_email,i.delivery_status,i.issued_at,i.claimed_at,
+            i.recipient_email,i.delivery_status,i.issued_at,i.claimed_at,i.revoked_at,
+            i.last_sent_at,i.send_attempts,
             i.approval_status,i.acknowledged_policy,r.first_name,r.last_name,
             r.proposed_handle
           FROM verifyd_safety_family_invitations i
@@ -574,7 +601,10 @@ def approve_family_invitation_batch(school_id: str, payload: FinalBatchApproval,
             _audit(cur,school_id,str(actor["id"]),"guardian_invitation_final_approved",invite_id)
         _audit(cur,school_id,str(actor["id"]),
                "family_group_final_authorization",str(len(ids)))
+        notices=queue_approvals(cur,school_id,[
+            (i["claimed_by"],i["recipient_email"],i["student_id"]) for i in claims.values()])
     return {"ok":True,"approved":len(ids),"family_access_authorized":True,
+            "guardian_ready_emails_queued":notices,
             "live_emergency_dispatch_enabled":False,"school_only":True}
 
 
@@ -715,19 +745,26 @@ def send_saved_family_invitations(school_id: str,payload: SendSavedInvitations,
             WHERE school_id=%s AND local_ref=ANY(%s)
             ORDER BY local_ref,slot""",(school_id,refs))
         contacts=[dict(x) for x in cur.fetchall()]
-        cur.execute("""SELECT local_ref,slot,approval_status,revoked_at,expires_at,claimed_at
+        cur.execute("""SELECT local_ref,slot,approval_status,delivery_status,recipient_email,claimed_at
             FROM verifyd_safety_family_invitations
             WHERE school_id=%s AND local_ref=ANY(%s)
               AND revoked_at IS NULL AND (claimed_at IS NOT NULL OR expires_at>NOW())""",
             (school_id,refs))
-        occupied={(str(x["local_ref"]),int(x["slot"])) for x in cur.fetchall()}
+        existing=cur.fetchall()
+        occupied={(str(x["local_ref"]),int(x["slot"])) for x in existing
+                  if x["delivery_status"]!="failed" or x["claimed_at"]
+                  or x["approval_status"]!="awaiting_claim"}
+        pending=sum(x["delivery_status"]=="queued" for x in existing)
     prepared=[InvitationTarget(**x) for x in contacts
               if (str(x["local_ref"]),int(x["slot"])) not in occupied]
     skipped=len(contacts)-len(prepared)
+    missing=len(refs)-len({r["local_ref"] for r in contacts})
     if not prepared:
-        return {"ok":True,"sent":0,"existing_invitations":skipped,
-                "missing_contact_records":len(refs)-len({r["local_ref"] for r in contacts}),
-                "message":"No new invitations needed. Use Resend for an unclaimed email."}
+        return {"ok":not missing,"sent":0,"existing_invitations":skipped,
+                "pending":pending,"failed":0,"invitations":[],
+                "missing_contact_records":missing,
+                "message":"Review missing contacts." if missing else
+                          "No new invitations needed. Use Resend for an unclaimed email."}
     # Send in the existing size-bounded batches, with the usual school-admin
     # gate and contact list validation on every batch.
     deliveries=[]
@@ -738,10 +775,10 @@ def send_saved_family_invitations(school_id: str,payload: SendSavedInvitations,
             send_individual_invites=True,
         ),authorization)
         deliveries.extend(outcome["invitations"])
-    return {"ok":True,"sent":sum(1 for d in deliveries if d["email_accepted"]),
-            "failed":sum(1 for d in deliveries if not d["email_accepted"]),
-            "existing_invitations":skipped,
-            "missing_contact_records":len(refs)-len({r["local_ref"] for r in contacts}),
+    failed=sum(not d["email_accepted"] for d in deliveries)
+    return {"ok":not failed and not missing,"sent":len(deliveries)-failed,
+            "failed":failed,"pending":pending,
+            "existing_invitations":skipped,"missing_contact_records":missing,
             "invitations":deliveries,
             "guardian_access_granted":False}
 
@@ -751,8 +788,8 @@ def resend_school_family_invitation(school_id: str,invite_id: str,payload: Resen
                                     authorization: Optional[str]=Header(default=None)):
     """Rotate an unused invitation code and send another private email.
 
-    Never resend already claimed/approved/revoked invitations. Old codes are
-    invalidated immediately; new code is never returned to the browser.
+    Keep the previous code usable until the provider accepts the replacement.
+    Neither code is returned to the browser.
     """
     _enabled(school_id)
     actor=_actor(authorization)
@@ -763,8 +800,11 @@ def resend_school_family_invitation(school_id: str,invite_id: str,payload: Resen
         _school_admin(cur,school_id,str(actor["id"]))
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("family_invites:"+school_id,))
         cur.execute("""SELECT i.recipient_email,i.approval_status,i.claimed_at,
-                   i.revoked_at,i.send_attempts,i.last_sent_at,s.school_name
+                   i.revoked_at,i.send_attempts,i.last_sent_at,i.delivery_status,s.school_name
             FROM verifyd_safety_family_invitations i
+            JOIN verifyd_safety_managed_students r
+              ON r.school_id=i.school_id AND r.local_ref=i.local_ref
+              AND r.student_identity_id=i.student_id AND r.enrollment_status='school_approved'
             JOIN verifyd_safety_training_schools s ON s.school_id=i.school_id
             WHERE i.school_id=%s AND i.invite_id=%s FOR UPDATE OF i""",
             (school_id,invite_id))
@@ -775,26 +815,39 @@ def resend_school_family_invitation(school_id: str,invite_id: str,payload: Resen
             raise HTTPException(409,detail={"error":"only_unclaimed_invitations_can_be_resent"})
         if int(row["send_attempts"])>=5:
             raise HTTPException(429,detail={"error":"invitation_resend_limit_contact_school"})
+        # Reserve this attempt without replacing an existing working code.
         cur.execute("""UPDATE verifyd_safety_family_invitations
-            SET token_hash=%s,expires_at=NOW()+INTERVAL '7 days',
-                delivery_status='queued',
-                otp_requests=0,verification_attempts=0,
-                last_sent_at=NOW(),send_attempts=send_attempts+1
+            SET last_sent_at=NOW(),send_attempts=send_attempts+1
             WHERE school_id=%s AND invite_id=%s
               AND (last_sent_at IS NULL OR last_sent_at<NOW()-INTERVAL '2 minutes')
-            RETURNING recipient_email""",
-            (_hash(code),school_id,invite_id))
+              AND (delivery_status<>'queued' OR issued_at<NOW()-INTERVAL '10 minutes')
+            RETURNING send_attempts""",(school_id,invite_id))
         changed=cur.fetchone()
         if not changed:
             raise HTTPException(429,detail={"error":"wait_two_minutes_before_resending_invitation"})
-        school_name=row["school_name"]
         email=row["recipient_email"]
-        _audit(cur,school_id,str(actor["id"]),"school_family_invitation_resent",invite_id)
-    delivered=_send_invitation(email,school_name,code)
+        _audit(cur,school_id,str(actor["id"]),"school_family_invitation_resend_requested",invite_id)
+    delivered=_send_invitation(email,row["school_name"],code)
+    rotated=False
     with get_db() as conn:
-        conn.cursor().execute("""UPDATE verifyd_safety_family_invitations
-            SET delivery_status=%s WHERE school_id=%s AND invite_id=%s""",
-            ("sent" if delivered else "failed",school_id,invite_id))
-    return {"ok":True,"email_accepted":delivered,"recipient":_mask(email),
-            "prior_invitation_link_revoked":True,"new_code_emailed_not_displayed":True,
+        cur=conn.cursor()
+        if delivered:
+            # A concurrent claim, revocation or newer attempt must always win.
+            cur.execute("""UPDATE verifyd_safety_family_invitations i
+                SET token_hash=%s,expires_at=NOW()+INTERVAL '7 days',delivery_status='sent',
+                    otp_requests=0,verification_attempts=0
+                WHERE school_id=%s AND invite_id=%s AND send_attempts=%s
+                  AND approval_status='awaiting_claim' AND claimed_at IS NULL AND revoked_at IS NULL
+                  AND EXISTS (SELECT 1 FROM verifyd_safety_managed_students r
+                      WHERE r.school_id=i.school_id AND r.local_ref=i.local_ref
+                        AND r.student_identity_id=i.student_id AND r.enrollment_status='school_approved')
+                RETURNING invite_id""",(_hash(code),school_id,invite_id,changed["send_attempts"]))
+            rotated=bool(cur.fetchone())
+            if rotated:
+                cur.execute("""UPDATE verifyd_safety_family_invite_claim_sessions
+                    SET consumed_at=NOW() WHERE invite_id=%s AND consumed_at IS NULL""",(invite_id,))
+        _audit(cur,school_id,str(actor["id"]),"school_family_invitation_resent" if rotated
+               else "school_family_invitation_not_replaced",invite_id)
+    return {"ok":rotated,"email_accepted":delivered,"recipient":_mask(email),
+            "prior_invitation_link_revoked":rotated,"new_code_emailed_not_displayed":delivered,
             "guardian_access_granted":False}

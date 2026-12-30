@@ -22,6 +22,16 @@ import trust_voice_practice_media as media
 router = APIRouter(prefix="/trust-voice/school-safety", include_in_schema=False)
 CUTOFF = int(datetime(2027, 1, 21, 5, tzinfo=timezone.utc).timestamp())
 SITES = {
+    "vizor-school": ("https://vizor-safety.vfvid.com", "vizor_", "VIZ", "VIZOR Practice School"),
+    "leveldata-school": ("https://leveldata-safety.vfvid.com", "leveldata_", "LVD", "Level Data Practice School"),
+    "upd-school": ("https://upd-safety.vfvid.com", "upd_", "UPD", "UPD Consulting Practice School"),
+    "midtown-school": ("https://midtown-safety.vfvid.com", "midtown_", "MCG", "Midtown Consulting Group Practice School"),
+    "otop-school": ("https://otop-safety.vfvid.com", "otop_", "OTP", "One to One Plus Practice School"),
+    "learn-school": ("https://learn-safety.vfvid.com", "learn_", "LRN", "Learn21 Practice School"),
+    "veracity-school": ("https://veracity-safety.vfvid.com", "veracity_", "VRC", "Veracity Practice School"),
+    "resultant-school": ("https://resultant-safety.vfvid.com", "resultant_", "RSL", "Resultant Practice School"),
+    "docunav-school": ("https://docunav-safety.vfvid.com", "docunav_", "DNV", "DocuNav Solutions Practice School"),
+    "cpsi-school": ("https://cpsi-safety.vfvid.com", "cpsi_", "CPS", "CPSI Practice School"),
     "captech-school": ("https://captech-safety.vfvid.com", "captech_", "CTS", "Capitol Tech Solutions Practice School"),
     "mcci-school": ("https://mcci-safety.vfvid.com", "mcci_", "MCI", "MCCi Practice School"),
     "ondatasuite-school": ("https://ondatasuite-safety.vfvid.com", "ondatasuite_", "ODS", "OnDataSuite Practice School"),
@@ -37,7 +47,47 @@ SITES = {
 }
 # SHA-256 of the randomly generated high-entropy access addresses.
 # The corresponding site's active account and expiry are also mandatory.
-ALLOWED = {'captech-school': {'admin': '42dbaee65917ae3f9f5e100185cd611970cd0dd588f1e93bb44c1f45b7cfbfe3',
+ALLOWED = {'vizor-school': {'admin': '646d8762fddc08ba29b925c63f56b1b8b0b2b27b58b546f84ddb0dda139ff77a',
+                      'guardian': '66fe56474aeb024cbd55615d181b451e74e70d58eeb858feb4f1ad462f40365e',
+                      'principal': '010f1cddc20d82d93d1f305abcffdff385b91c8fe2389ce4918d426bb9b4df96',
+                      'student': '1a621fda1a5c432706903d57e037b0e710e0fffde0ceb17b9d1636ec0f50f36a'},
+ 'leveldata-school': {'admin': '58b3ce0fdc16ac63d3b0f087b80af89fc620d16dc5b9038aae7528e9d5473bff',
+                      'guardian': 'b3d5dcff5c82d16def34bc03cca9f44631f049f654cd9d117f034c5523be4b7f',
+                      'principal': '4eeb098f8d0684e4e9d593ba778fa22d1d2496bd6b0e5a02f2012b95993cb19f',
+                      'student': 'ed1459e6b0e9a6e4c97fdd326af4a3e31c8c1442541b6f7565f84218b26a9b89'},
+ 'upd-school': {'admin': '86b5cc009685a3830a11f8d55a3725c92f80cca5110964407a2c281441875d92',
+                      'guardian': 'c409256f757bbe8afaf61294e42e864e8262d7b62daae888a30892ad92095453',
+                      'principal': '258d5f41e009f06e6b47dd14762a004566c95d0ab3fb8761a3b8923fb0fdb6b3',
+                      'student': '177f882c642f150f99559c75b62a0bf5187fbc0cae5a48785211d2d5b764251b'},
+ 'midtown-school': {'admin': 'd535b871409d86e07368ea55d0cc1220a84233a636efc2fb987fe0740d2e8d00',
+                      'guardian': '20eaba9ec088ffa1124c2b208dfbacdf27eb9626690bc78646107719157a323d',
+                      'principal': '85ab744a6c31f36882d90fee9d5ac3fe9161b8677451c8d97ed1528498fd4fb4',
+                      'student': 'f3973115b15a55bdae279d5b9395571e3c6bf17dcea4df6a4fcbe24c09b54929'},
+ 'otop-school': {'admin': '10416db8caaf6b1b7fd1fbdd9c60a5bbc0e8e78c82bd26942a99fdeec2568031',
+                      'guardian': 'e80fd60c1a21ae2606be35edc5362be163157884039aed6e67abb5dce878e780',
+                      'principal': 'bf82fd7b374a241203e689307b839e6318139722a3339a730a7bfaee58e96d90',
+                      'student': '749bb2a718f6cf439f1474227072a6d1b4ff4b5ce250bb760d18c34a505844e8'},
+ 'learn-school': {'admin': '16c1e645fc27057885fd690e89fe0158dd8e36f82c457e7f389ceb6444b2d978',
+                      'guardian': '726ec11f80a83b324f7dd4e877312699ab7c97c9dbfc1cbc2d6195fcde00120d',
+                      'principal': '095a757efb1239c228edd4beccadd1d0d3a60807aefe04d77bab550c20d995d2',
+                      'student': 'a53d1ee380e213d708ed0d15c500732b4a2dd28fc3eb49d2f7f269f6c7a37827'},
+ 'veracity-school': {'admin': '630b2b4c0e23f0530804cc2187e20f3a17f039f2ffe440a6cc4941ef014b066d',
+                      'guardian': '87a7dc0a9248b02a5354b77629604ebe2c8927b0a8042b3d7afc3afc1f4cef98',
+                      'principal': 'c390556c33caf380daa5d55d3c6c58100093924658450b18cda39c6a429f4d91',
+                      'student': '19854b2ccf627caaaa8ebfbdb196775bab67838aa312c16a53645349260de99c'},
+ 'resultant-school': {'admin': 'e5b11d72ef5e47db24636f91b14d19a1ad27f60ee5c76f87fbc813ef84a65a84',
+                      'guardian': '90813234229b03374a3ca00b34711b7d2f1e6e439b79a2405f1ead18a53a4e33',
+                      'principal': 'c11c6ed13ef1f60b3e1f67e970c862e85804bd8016d74f03f571b22ded00891d',
+                      'student': '3f2fa425c8df6984d4643450e7a26c7cc58d67882e9da5104fe35ddce97ed15f'},
+ 'docunav-school': {'admin': '66151b748411c04eaf3d491c3e2288f426da6cd63a339a879db8de82f55f664b',
+                      'guardian': '99283196964aba5e3afe9dcdb1db59d3598288611c82b41fbf204f7916e1e5f1',
+                      'principal': 'f47f60679e25abc0067a7395e5ff57d8017303d9914ba001f867222562fa4bfa',
+                      'student': 'f39e47a6f1d86b3090ef7fb3df708f7c0e852e48b153d4a3643b877be37a2097'},
+ 'cpsi-school': {'admin': 'f24186a7601581d5e2ddfc3373c1233214e7cc3f2ca197acf939b05c594efb85',
+                      'guardian': '82db3c08a43692981f50ca6f5aa65ea352f4a2fb8e20c54f64b7ac8a9694a251',
+                      'principal': 'a538cd54a665e343c7e8761a9f58b4ad628a65084142359cb19565fd637611ef',
+                      'student': 'a655d265065f0b5a5e2b2dac31586e712acb84ad1d269204a041e9e0f4f3d900'},
+ 'captech-school': {'admin': '42dbaee65917ae3f9f5e100185cd611970cd0dd588f1e93bb44c1f45b7cfbfe3',
                       'guardian': 'b4b9139c94bac6614e0c0f4b33ee3808a7901d9671129a0044ab3f544e54c18e',
                       'principal': '2285219ef1088b1ec40ec02e95fe321e506a95b35195ed8e5917dacfb663d31f',
                       'student': '5110d425ce1253ab7d67cac1c117ba020ce532ea9bfddd9f40ebaeb9c118260b'},
@@ -149,7 +199,7 @@ def _auth(request, school=None, device=False):
         return True, _digest(keys[0])
     if len(values) != 1 or keys:
         _error(401)
-    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_|schoolfront_|novus_|clg_|pstech_|vivacity_|edana_|ondatasuite_|mcci_|captech_)"
+    prefix = SITES[school][1] if school else "(?:ccs_|schooldemo_|ptg_|schoolfront_|novus_|clg_|pstech_|vivacity_|edana_|ondatasuite_|mcci_|captech_|cpsi_|docunav_|resultant_|veracity_|learn_|otop_|midtown_|upd_|leveldata_|vizor_)"
     if not re.fullmatch("Bearer " + prefix + "[a-f0-9]{64}", values[0]):
         _error(401)
     return False, _digest(values[0][7:])
@@ -191,7 +241,7 @@ def app_entry(body: dict, response: Response):
     if not isinstance(address, str) or len(address) > 96 or set(body) != {"email"} or _now() >= CUTOFF:
         _error(401)
     address = address.strip().lower()
-    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg|schoolfront|novus|clg|pstech|vivacity|edana|ondatasuite|mcci|captech)\.test", address)
+    match = re.fullmatch(r"(principal|admin|guardian|student)\.[a-z2-7]{26}@(school-demo|ccs|ptg|schoolfront|novus|clg|pstech|vivacity|edana|ondatasuite|mcci|captech|cpsi|docunav|resultant|veracity|learn|otop|midtown|upd|leveldata|vizor)\.test", address)
     if not match:
         _error(401)
     role = match[1]

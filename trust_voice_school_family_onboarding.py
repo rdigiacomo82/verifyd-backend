@@ -96,6 +96,13 @@ def submit(payload:Intake,authorization:Optional[str]=Header(default=None)):
     guardian=_actor(authorization);_schema()
     if not payload.parental_authority_acknowledged:
         raise HTTPException(422,detail={'error':'parental_authority_confirmation_required'})
+    # Existing guardians must satisfy the same verification and activation
+    # gates as new parents. Avoid consuming handles for unusable schools.
+    from trust_voice_school_child_activation import _pilot_enabled, _activation_schools
+    from trust_voice_school_safety_consents import _school_accepted, _consent_schema
+    if not _pilot_enabled() or payload.school_id not in _activation_schools():
+        raise HTTPException(404,detail={'error':'school_not_open_for_registration'})
+    _consent_schema()
     # Optional for legacy clients; only TRUE permits automatic supervised creation.
     gid=str(guardian['id'])
     normalized=[]
@@ -110,8 +117,9 @@ def submit(payload:Intake,authorization:Optional[str]=Header(default=None)):
         cur=conn.cursor()
         cur.execute("""SELECT 1 FROM verifyd_safety_school_applications
              WHERE school_id=%s AND status='approved'""",(payload.school_id,))
-        if not cur.fetchone():raise HTTPException(404,detail={'error':'school_not_open_for_registration'})
-        cur.execute("SELECT email_lower FROM verifyd_identities WHERE id=%s AND status='active'",(gid,))
+        if not cur.fetchone() or not _school_accepted(cur,payload.school_id):
+            raise HTTPException(404,detail={'error':'school_not_open_for_registration'})
+        cur.execute("SELECT email_lower FROM verifyd_identities WHERE id=%s AND status='active' AND email_verified",(gid,))
         account=cur.fetchone()
         if not account or not account['email_lower']:
             raise HTTPException(403,detail={'error':'verified_guardian_email_required'})
