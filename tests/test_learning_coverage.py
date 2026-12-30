@@ -35,6 +35,10 @@ class CatalogCoverage(TestCase):
                             for game in GAMES:
                                 batch=game_rounds(game=game,**args)
                                 self.assertEqual(len(batch),4)
+                                self.assertEqual(len({
+                                    (q["prompt"].removeprefix("Bonus review · "), tuple(sorted(q["choices"])))
+                                    for q in batch
+                                }), 4)
                                 for q in batch:
                                     self.assertTrue(q['prompt'])
                                     self.assertEqual(len(set(q['choices'])),3)
