@@ -1,0 +1,53 @@
+name: Rewards shop isolated tests
+on:
+  pull_request:
+    paths:
+      - 'verifyd_rewards_shop.py'
+      - 'trust_voice_ranks.py'
+      - 'trust_voice_therapy_practice.py'
+      - 'trust_voice_therapy_achievements.py'
+      - 'trust_voice_therapy_professionals.py'
+      - 'tests/test_rewards_shop_*.py'
+      - 'web-integration/**'
+      - '.github/workflows/rewards-shop-tests.yml'
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: synthetic_test_only
+        ports:
+          - 55493:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'fastapi>=0.115,<1' 'httpx>=0.27,<1' 'psycopg2-binary>=2.9,<3' 'cryptography>=43,<50'
+      - run: python tests/test_rewards_shop_unit.py
+      - run: python tests/test_rewards_shop_pg.py
+        env:
+          PGPASSWORD: synthetic_test_only
+      - run: python tests/test_rewards_shop_therapy_pg.py
+        env:
+          PGPASSWORD: synthetic_test_only
+      - run: python tests/test_rewards_shop_k12_pg.py
+        env:
+          PGPASSWORD: synthetic_test_only
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save --no-package-lock --prefix web-integration react@18.3.1 react-dom@18.3.1 esbuild@0.25.0 playwright@1.51.1
+      - run: web-integration/node_modules/.bin/playwright install --with-deps chromium webkit
+      - run: python -m pip install 'uvicorn>=0.30,<1'
+      - run: node web-integration/browser-test.mjs
+        env:
+          PGPASSWORD: synthetic_test_only

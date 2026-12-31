@@ -1,0 +1,20 @@
+.vfr-shop{--vfr-border:#a7b4c5;--vfr-accent:#1d6e6b;padding:1rem;max-width:1100px;margin:auto;line-height:1.5}
+.vfr-shop h2,.vfr-shop h3{line-height:1.2;margin:.5rem 0}
+.vfr-credit{display:grid;gap:.25rem;margin:1rem 0;padding:.75rem 1rem;border:1px solid var(--vfr-border);border-radius:12px;overflow-wrap:anywhere}
+.vfr-shop p{margin:.5rem 0}
+.vfr-balances{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:.65rem;margin:1rem 0}
+.vfr-balances>div,.vfr-products article,.vfr-cart,.vfr-request{border:1px solid var(--vfr-border);border-radius:12px;padding:1rem}
+.vfr-balances span{display:block;font-size:.86rem}.vfr-balances strong{font-size:1.4rem;display:block}
+.vfr-products{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:1rem}
+.vfr-products article{display:flex;flex-direction:column;gap:.5rem}
+.vfr-products img,.vfr-photo-pending{width:100%;aspect-ratio:4/3;object-fit:contain;background:#f5f2eb;border-radius:8px;color:#343d49}
+.vfr-photo-pending{display:grid;place-items:center;text-align:center}
+.vfr-products button{margin-top:auto}
+.vfr-shop button{min-height:44px;padding:.55rem .9rem;border:1px solid var(--vfr-accent);border-radius:8px;color:white;background:var(--vfr-accent);font-weight:600}
+.vfr-shop button:disabled{background:#6b7280;border-color:#6b7280;cursor:not-allowed}.vfr-shop button:focus-visible{outline:3px solid #3182ce;outline-offset:3px}
+.vfr-cart,.vfr-request{margin:1rem 0}.vfr-line{display:flex;justify-content:space-between;align-items:center;gap:.4rem;margin:.5rem 0}
+
+.vfr-champion{border:2px solid #a88b3d;border-radius:12px;padding:1rem;margin:1rem 0}.vfr-progress-list{display:grid;gap:.65rem}.vfr-progress-list label{display:block;font-weight:600}.vfr-progress-list progress{width:100%;height:14px;accent-color:#a88b3d}.vfr-products article.vfr-premium{border:2px solid #a88b3d}
+
+.vfr-shop{box-sizing:border-box;overflow-wrap:anywhere}.vfr-shop *{box-sizing:border-box}.vfr-shop button+button{margin-inline-start:.35rem}.vfr-shop select{max-width:100%;min-height:44px}.vfr-shop img{max-width:100%}
+.vfr-shipping{display:grid;gap:.65rem;border:1px solid #ccdbe2;border-radius:12px;padding:1rem;margin:1rem 0;min-width:0}.vfr-shipping label{display:grid;gap:.25rem}.vfr-shipping input,.vfr-shipping select{font:inherit;min-height:44px;max-width:100%;border:1px solid #a9bdca;border-radius:8px;padding:.5rem;box-sizing:border-box}.vfr-request button{margin:.25rem .25rem .25rem 0;max-width:100%}.vfr-request h3{overflow-wrap:anywhere}
