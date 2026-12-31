@@ -459,6 +459,28 @@ def sync_champion(cur,user,awards=None):
     return True
 
 
+# PR #450 introduced a live reversible wallet alongside this disabled checkout
+# draft. Never ignore an active prior reservation or count it as fulfilled.
+# All callers that can change orders hold the existing per-user credits lock.
+MANUAL_HOLD_STATES = ("guardian", "requested", "reviewed")
+MANUAL_CHAMPION_IDS = ("ultimate-paddlezlam-pro-series-set", "spikeball-standard-kit")
+
+
+def _manual_wallet_usage(cur, user):
+    cur.execute("SELECT to_regclass('vf_wallet_holds') AS holds")
+    if not cur.fetchone()["holds"]:
+        return dict(points=0, active=0, recent=0, champions=0)
+    cur.execute("""SELECT
+        COALESCE(SUM(points) FILTER (WHERE state IN %s),0) AS points,
+        COUNT(*) FILTER (WHERE state IN %s) AS active,
+        COUNT(*) FILTER (WHERE created_at>=NOW()-INTERVAL '24 hours') AS recent,
+        COUNT(*) FILTER (WHERE state IN %s AND item_id IN %s) AS champions
+        FROM vf_wallet_holds WHERE owner_id=%s""",
+        (MANUAL_HOLD_STATES, MANUAL_HOLD_STATES, MANUAL_HOLD_STATES,
+         MANUAL_CHAMPION_IDS, user))
+    return {key:int(value) for key,value in cur.fetchone().items()}
+
+
 def balance(cur,user):
     _lock_user(cur,user)
     credits.lock(cur,user)
@@ -483,7 +505,8 @@ def balance(cur,user):
         COALESCE(SUM(points) FILTER (WHERE status='fulfilled'),0) AS points_spent
         FROM verifyd_shop_requests WHERE identity_id=%s""",(user,))
     data={k:int(v) for k,v in cur.fetchone().items()}
-    return {**summarize(rank_points+bonus_points,data["points_reserved"],data["points_spent"]),
+    manual=_manual_wallet_usage(cur,user)
+    return {**summarize(rank_points+bonus_points,data["points_reserved"]+manual["points"],data["points_spent"]),
             **schedule,"rank_points":rank_points,"shop_bonus_points":bonus_points,
             "rank_points_pending":rank_pending,"shop_bonus_pending":bonus_pending}
 
@@ -518,7 +541,8 @@ def champion_progress(cur,user,available):
         FROM verifyd_shop_requests r CROSS JOIN LATERAL jsonb_array_elements(r.items) item
         WHERE r.identity_id=%s AND r.status IN ('requested','approved','fulfilled')
         AND item->>'sku' IN ('paddlezlam-pro-set','spikeball-standard-kit')""",(user,))
-    return {**champion_goals(int(weeks["weeks"]),int(weeks["stretch"]),int(cur.fetchone()["claims"]),
+    claims=int(cur.fetchone()["claims"])+_manual_wallet_usage(cur,user)["champions"]
+    return {**champion_goals(int(weeks["weeks"]),int(weeks["stretch"]),claims,
                           available,start is not None),
             "therapy_practice_pilot":bool(start is not None and therapy_champion_pilot_eligible(user))}
 
@@ -790,12 +814,18 @@ def submit(payload: Cart, response: Response, background_tasks: BackgroundTasks,
                 fail(409,"champion_milestone_locked")
         if total > wallet["points_available"]:
             fail(409,"insufficient_points")
+        manual=_manual_wallet_usage(cur,user)
+        # Until there is an approved atomic hold-to-order conversion and unified
+        # role/guardian policy, do not create a second checkout while any manual
+        # reservation is outstanding. Existing holds stay in place.
+        if manual["active"]:
+            fail(409,"manual_wallet_request_pending")
         # Rate-limit even cancelled requests; otherwise a learner could repeatedly
         # reserve/cancel, hoard inventory and generate support mail. Safe replay
         # returned above, so it does not consume a new allowance.
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests
             WHERE identity_id=%s AND created_at >= NOW()-INTERVAL '24 hours'""",(user,))
-        if cur.fetchone()["n"]>=3:fail(409,"daily_request_limit")
+        if cur.fetchone()["n"]+manual["recent"]>=3:fail(409,"daily_request_limit")
         # Limit outstanding requests, including approved, to avoid hoarding stock.
         cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests WHERE identity_id=%s
                        AND status IN ('requested','approved')""",(user,))
