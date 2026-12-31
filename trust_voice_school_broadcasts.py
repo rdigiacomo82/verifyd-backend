@@ -1031,3 +1031,88 @@ def district_broadcast_close(district_id:str,alert_id:str,payload:DistrictClose,
             reason=row["district_closure_reason"]
     return {"ok":True,"closed":True,"alert_id":alert_id,"closed_at":closed_at,
         "closure_reason":reason,"all_clear_broadcast":False,"test_only":True}
+
+
+# School-scoped foreground/web distress sound preference only.
+# Never use this setting in APNs/FCM, lock-screen, all-clear, drill or dispatch paths.
+_DISTRESS_SOUNDS = (
+    ("original", "Current distress alert (default)"),
+    ("double_pulse", "Double pulse"),
+    ("rising_sweep", "Rising sweep"),
+    ("triple_pulse", "Triple pulse"),
+    ("alternating_tone", "Alternating tone"),
+)
+_DISTRESS_SOUND_IDS = frozenset(key for key, _ in _DISTRESS_SOUNDS)
+_distress_sound_ready = False
+_distress_sound_lock = threading.Lock()
+
+
+def _distress_sound_schema():
+    """Independent, additive preference storage; never alter live alert tables."""
+    global _distress_sound_ready
+    if _distress_sound_ready:
+        return
+    with _distress_sound_lock:
+        if _distress_sound_ready:
+            return
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('safety_distress_sound_settings_v1'))")
+            cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_distress_sound_settings(
+                school_id TEXT PRIMARY KEY REFERENCES verifyd_safety_training_schools(school_id),
+                sound_id TEXT NOT NULL DEFAULT 'original'
+                    CHECK(sound_id IN ('original','double_pulse','rising_sweep','triple_pulse','alternating_tone')),
+                updated_by TEXT NOT NULL REFERENCES verifyd_identities(id),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""")
+        _distress_sound_ready = True
+
+
+class DistressSoundPreference(BaseModel):
+    sound_id: Literal["original", "double_pulse", "rising_sweep", "triple_pulse", "alternating_tone"]
+
+    class Config:
+        extra = "forbid"
+
+
+def _distress_sound_response(sound_id, principal):
+    return {
+        "sound_id": sound_id if sound_id in _DISTRESS_SOUND_IDS else "original",
+        "choices": [{"id": key, "label": label} for key, label in _DISTRESS_SOUNDS],
+        "can_change": bool(principal),
+        "scope": "foreground_web_only",
+    }
+
+
+@router.get("/schools/{school_id}/distress-sound")
+def get_distress_sound(school_id: str, authorization: Optional[str] = Header(default=None)):
+    aid = str(_actor(authorization)["id"])
+    schema()
+    _distress_sound_schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        _, principal = role(cur, school_id, aid)
+        cur.execute("SELECT sound_id FROM verifyd_safety_distress_sound_settings WHERE school_id=%s",
+                    (school_id,))
+        saved = (cur.fetchone() or {}).get("sound_id")
+    return _distress_sound_response(saved, principal)
+
+
+@router.put("/schools/{school_id}/distress-sound")
+def set_distress_sound(school_id: str, payload: DistressSoundPreference,
+                       authorization: Optional[str] = Header(default=None)):
+    aid = str(_actor(authorization)["id"])
+    schema()
+    _distress_sound_schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        _, principal = role(cur, school_id, aid)
+        if not principal:
+            fail(403, "distress_sound_principal_required")
+        cur.execute("""INSERT INTO verifyd_safety_distress_sound_settings(school_id,sound_id,updated_by)
+            VALUES(%s,%s,%s)
+            ON CONFLICT(school_id) DO UPDATE SET sound_id=EXCLUDED.sound_id,
+                updated_by=EXCLUDED.updated_by,updated_at=NOW()""",
+                    (school_id, payload.sound_id, aid))
+        _audit(cur, school_id, aid, "school_distress_sound_preference_saved", school_id)
+    return _distress_sound_response(payload.sound_id, True)

@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Isolated Safety sound fixture</title>
+<main><h1>Fictional test only — no live emergency</h1><div id="settings"></div></main>
+<script type="module">
+import {mountDistressSoundSettings,CHOICES} from "./distress-sound-settings.mjs";
+const state={records:[],sounds:[],stops:0,role:true,failSave:false,failRead:false,school:"school-a",values:{"school-a":"original","school-b":"triple_pulse"}};
+let mounted;
+const fakeParam={setValueAtTime(){},linearRampToValueAtTime(){}};
+class FakeAudio {
+  constructor(){this.currentTime=1;this.destination={};}
+  async resume(){}
+  createOscillator(){const record={freq:[],time:[]};state.sounds.push(record);return {
+      frequency:{setValueAtTime(f,t){record.freq.push(f);},linearRampToValueAtTime(f,t){record.freq.push(f);}},
+      connect(){},disconnect(){},start(t){record.time.push(t);},stop(){}};}
+  createGain(){return {gain:fakeParam,connect(){}};}
+  close(){state.stops++;return Promise.resolve();}
+}
+function fakeRequest(path,opts){
+  state.records.push({path,method:opts.method,body:opts.body});
+  const id=path.split("/").at(-2);
+  if (opts.signal.aborted || !(id in state.values) || (opts.method==="GET"&&state.failRead)) return Promise.reject(new Error("denied"));
+  if(opts.method==="PUT"){
+    if(!state.role || state.failSave)return Promise.reject(new Error("denied"));
+    state.values[id]=opts.body.sound_id;
+  }
+  return Promise.resolve({can_change:state.role,scope:"foreground_web_only",sound_id:state.values[id],choices:CHOICES});
+}
+async function mount({school="school-a",role=true,original=true}={}){
+  mounted?.destroy(); state.school=school; state.role=role;
+  mounted=mountDistressSoundSettings(document.querySelector("#settings"),{schoolId:school,requestJson:fakeRequest,AudioContextClass:FakeAudio,
+    originalPreview:original?()=>{state.sounds.push({original:true});return ()=>state.stops++;}:undefined});
+  await mounted.ready;
+}
+window.fixture={state,mount,destroy(){mounted?.destroy();}};
+await mount();
+</script>
