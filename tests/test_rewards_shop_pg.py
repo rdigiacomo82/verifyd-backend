@@ -102,6 +102,66 @@ class Tests(unittest.TestCase):
         self.assertEqual(call("POST",f"/requests/{rid}/cancel").status_code,200)
         self.assertEqual(points("a")["points_available"],600)
         self.assertEqual(self.stock("notebook"),4)
+    def test_live_manual_hold_cannot_be_double_spent(self):
+        with db() as conn:
+            cur=conn.cursor()
+            cur.execute("""CREATE TABLE vf_wallet_holds(id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                item_id TEXT NOT NULL,points INTEGER NOT NULL,state TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            cur.execute("""INSERT INTO vf_wallet_holds(id,owner_id,item_id,points,state)
+                VALUES ('hold-a','a','a5-pocket-journal',300,'reviewed'),
+                       ('hold-b','b','mini-colored-pencils',200,'guardian')""")
+        try:
+            self.assertEqual(points("a")["points_available"],200)
+            self.assertEqual(points("a")["points_reserved"],300)
+            self.assertEqual(points("a")["points_spent"],0)
+            self.assertEqual(points("b")["points_available"],800)
+            over=call("POST","/requests",json=cart(("notebook",1)))
+            self.assertEqual(over.status_code,409)
+            self.assertEqual(over.json()["detail"]["error"],"insufficient_points")
+            separate=call("POST","/requests",json=cart(("pencils",1)))
+            self.assertEqual(separate.status_code,409)
+            self.assertEqual(separate.json()["detail"]["error"],"manual_wallet_request_pending")
+            self.assertEqual(self.stock("notebook"),4)
+            self.assertEqual(self.stock("pencils"),4)
+            with db() as conn:
+                conn.cursor().execute("UPDATE vf_wallet_holds SET state='cancelled' WHERE id='hold-a'")
+            self.assertEqual(points("a")["points_available"],500)
+            self.assertEqual(points("b")["points_available"],800)
+            result=call("POST","/requests",json=cart(("notebook",1)))
+            self.assertEqual(result.status_code,202,result.text)
+            self.assertEqual(points("a")["points_reserved"],300)
+            self.assertEqual(points("a")["points_available"],200)
+        finally:
+            with db() as conn:conn.cursor().execute("DROP TABLE vf_wallet_holds")
+
+    def test_manual_hold_champion_count_and_combined_daily_limit(self):
+        with db() as conn:
+            cur=conn.cursor()
+            cur.execute("""CREATE TABLE vf_wallet_holds(id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL REFERENCES verifyd_identities(id) ON DELETE CASCADE,
+                item_id TEXT NOT NULL,points INTEGER NOT NULL,state TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+            cur.execute("""INSERT INTO vf_wallet_holds(id,owner_id,item_id,points,state)
+                VALUES ('hold-a','a','ultimate-paddlezlam-pro-series-set',10000,'reviewed'),
+                       ('h1','b','mini-colored-pencils',200,'cancelled'),
+                       ('h2','b','mini-colored-pencils',200,'declined'),
+                       ('h3','b','mini-colored-pencils',200,'cancelled')""")
+        try:
+            with db() as conn:
+                cur=conn.cursor()
+                self.assertEqual(shop._manual_wallet_usage(cur,"a")["champions"],1)
+                self.assertEqual(shop._manual_wallet_usage(cur,"b")["points"],0)
+            self.assertEqual(points("a")["points_available"],0)
+            self.assertEqual(points("a")["points_reserved"],10000)
+            self.assertEqual(points("b")["points_available"],1000)
+            result=call("POST","/requests","b",json=cart(("pencils",1)))
+            self.assertEqual(result.status_code,409,result.text)
+            self.assertEqual(result.json()["detail"]["error"],"daily_request_limit")
+        finally:
+            with db() as conn:conn.cursor().execute("DROP TABLE vf_wallet_holds")
+
     def test_concurrent_no_overspend(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses=list(pool.map(lambda _:call("POST","/requests",json=cart(("notebook",1))),range(2)))
