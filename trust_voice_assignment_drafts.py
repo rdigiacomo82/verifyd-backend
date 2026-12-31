@@ -1,4 +1,4 @@
-"""Adult-only, opt-in draft generator. Neither saves nor assigns content."""
+"""Adult-only, opt-in draft generator. Only private draft keys persist. Never assigns content."""
 import json
 import os
 import re
@@ -10,9 +10,14 @@ from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from database import get_db
+from learning_reviews import remember_generated, router as grading_router
+from learning_games import router as learning_games_router
+from verifyd_learning import POINTS, audience_bands, curriculum, learning_catalog
 
 router = APIRouter(prefix="/trust-voice", tags=["Assignment drafts"])
-SUBJECTS = {
+router.include_router(learning_games_router)
+router.include_router(grading_router)
+LEGACY_SUBJECTS = {
     "classroom": {
         "Math": ["Fractions", "Equivalent fractions", "Adding fractions", "Decimals", "Multiplication", "Division", "Percentages", "Geometry", "Algebra", "Number lines", "Place value", "Addition", "Subtraction", "Ratios", "Probability", "Area and perimeter", "Measurement", "Patterns", "Data and graphs", "Negative numbers"],
         "Language arts": ["Reading comprehension", "Vocabulary", "Grammar", "Creative writing", "Sequencing", "Main idea", "Character traits", "Poetry", "Making inferences", "Fact and opinion", "Persuasive writing", "Punctuation", "Compare and contrast"],
@@ -39,12 +44,26 @@ SUBJECTS = {
     },
 }
 
+# Keep existing draft selections valid while exposing the same subject/topic
+# pairs as the built-in activities. Validate pairs, not two unrelated lists.
+CURRICULUM = {area: curriculum(area) for area in LEGACY_SUBJECTS}
+AGE_BANDS = {area: audience_bands(area) for area in LEGACY_SUBJECTS}
+
+
+def _topics(area):
+    merged = {subject: topics.copy() for subject, topics in LEGACY_SUBJECTS[area].items()}
+    for subject, topics in CURRICULUM[area].items():
+        merged[subject] = list(dict.fromkeys([*merged.get(subject, []), *topics]))
+    return merged
+
+
+SUBJECTS = {area: _topics(area) for area in LEGACY_SUBJECTS}
+
 # Further reading is editorial, never a model-generated citation.
 READING = {
     "Math": "OpenStax · Prealgebra 2e",
     "Everyday math": "OpenStax · Prealgebra 2e",
     "Language arts": "OpenStax · Writing Guide with Handbook",
-    "Science": "OpenStax · Concepts of Biology and College Physics 2e",
     "Social studies": "Library of Congress · Getting Started with Primary Sources",
     "Early literacy": "Reading Rockets · Phonological and Phonemic Awareness",
     "Computer science": "Code.org · Computer Science Fundamentals",
@@ -65,22 +84,42 @@ READING = {
 
 
 def further_reading(criteria):
+    if criteria.subject == "Communication & AAC" or criteria.topic in (
+            "AAC & Communication Boards", "AAC · Requests"):
+        return READING["Communication"]
+    if criteria.topic == "Executive Function" or criteria.subject == "Executive Function":
+        return READING["Planning and attention"]
     if "fractions" in criteria.topic.lower():
         return "OpenStax · Prealgebra 2e, Chapter 4, Introduction to Fractions"
-    if criteria.topic in ("Solar system", "Space"):
+    if criteria.subject == "Science" and criteria.topic in ("Solar system", "Space", "Astronomy"):
         return "NASA Science · Solar System"
-    if criteria.topic in ("Weather", "Water cycle"):
+    if criteria.subject == "Science" and criteria.topic in ("Weather", "Water cycle", "Earth science"):
         return "NASA Space Place · Earth"
-    if criteria.topic in ("Sequencing", "Ordering steps", "Following written steps"):
+    if criteria.subject == "Science" and criteria.topic in (
+            "Biology", "Ecology", "Life cycles", "Ecosystems", "Plants", "Food webs", "Animal adaptations",
+            "Cells", "Habitats"):
+        return "OpenStax · Concepts of Biology"
+    if criteria.subject == "Science" and criteria.topic in (
+            "Physics", "Forces", "Light and sound", "Energy", "Magnets", "States of matter"):
+        return "OpenStax · College Physics 2e"
+    if criteria.topic in ("Sequencing", "Ordering steps", "Following written steps", "Sequencing · Daily routines"):
         return "Reading Rockets · Teaching Sequence"
-    return READING[criteria.subject]
+    if criteria.topic in ("Articulation & Sounds", "Sound awareness · Syllables") or criteria.topic.startswith("Articulation · "):
+        return READING["Sound and word play"]
+    return READING.get(criteria.subject, f"Ask your activity leader for a reading about {criteria.topic}.")
 
 
-LEVELS = {"classroom": ["K-2", "Grades 3-5", "Grades 6-8", "Grades 9-12"],
+LEVELS = {"classroom": ["K-2", "Grades 3-5", "Grades 6-8", "Grades 9-12", "Adult", "Custom"],
           "therapy": ["Extra support", "Some support", "Independent"]}
 FORMATS = ["Short answer", "Multiple choice", "Everyday scenarios"]
 SUPPORTS = ["Plain language", "One step at a time", "Include a worked example"]
 COUNTS = [3, 5, 8, 10, 12, 15, 20]
+TASK_DESIGN = {
+    "Introductory": "Use a model to guide one-step identification or matching, then a close example.",
+    "Standard": "Have the learner apply one rule to a different example and choose a reason.",
+    "Advanced": "Link two decisions, compare alternatives and use a clue to justify the result.",
+    "Challenge": "Combine several clues, test a change to one condition and explain or select why the answer changes.",
+}
 
 
 class Criteria(BaseModel):
@@ -88,14 +127,16 @@ class Criteria(BaseModel):
     subject: str = Field(max_length=40)
     topic: str = Field(max_length=50)
     level: str = Field(max_length=32)
+    age_band: str | None = Field(default=None, max_length=64)
     format: str = Field(max_length=32)
     support: str = Field(max_length=40)
     count: StrictInt
-    difficulty: Literal["Introductory", "Standard", "Challenge"]
+    difficulty: Literal["Introductory", "Standard", "Advanced", "Challenge"]
 
 
 def validate(area, data):
     if (data.topic not in SUBJECTS[area].get(data.subject, [])
+            or (data.age_band is not None and data.age_band not in AGE_BANDS[area])
             or data.level not in LEVELS[area] or data.format not in FORMATS
             or data.support not in SUPPORTS or data.count not in COUNTS):
         raise HTTPException(422, "Choose one of the available options.")
@@ -139,10 +180,24 @@ def reserve(user):
 
 def request_body(area, criteria):
     validate(area, criteria)
-    context = ("Write an academic assignment appropriate to the selected grade band."
-               if area == "classroom" else
-               "Write a nonclinical, age-neutral practice activity. Use fictional examples. "
-               "Allow pointing, typing or speaking. Permit skipping. Never assess health or prescribe treatment.")
+    if area == "classroom":
+        context = ("Write an academic assignment using the selected grade level for prerequisite knowledge. "
+                   "Custom means teach any prerequisite before using it. For science use observations or "
+                   "supplied data only, with no lab procedures.")
+    else:
+        context = ("Write a nonclinical practice activity with fictional scenarios only. "
+                   "Use the selected support level independently of age. Allow pointing, typing, "
+                   "speaking or skipping. No assessment, diagnosis, exercises requiring movement, "
+                   "or treatment recommendations.")
+    if criteria.age_band is not None and criteria.age_band != "Custom":
+        context += (" Match examples and reading load to age_band. Use concrete picture or word choices "
+                    "that can be read aloud for early learners. Give teens and adults age-respectful "
+                    "scenarios at all support levels. Never ask for age or personal details.")
+    elif area == "therapy" or criteria.level == "Custom":
+        context += " Use age-neutral examples."
+    context += (" Focus on the exact topic within its subject. Keep all requested supports at every "
+                "difficulty. Increase reasoning rather than speed, motor demands or reading burden. "
+                + TASK_DESIGN[criteria.difficulty])
     prompt = (context + " Create a mini textbook page in English for this level. Open with an intriguing concrete "
               "scene, teach one concept accurately in a few sentences. Provide a figure with three SHORT "
               "meaningful connected labels in order (a process or concept path), plus a caption explaining "
@@ -151,7 +206,9 @@ def request_body(area, criteria):
               "hint per item and a memorable takeaway. Keep every prompt self-contained or supply a passage "
               "in the big idea. Multiple choice must include A) ... B) ... C) ... inline with one valid choice. "
               "Use one line per field. No numbering, markdown, angle brackets, links, citations, grades, "
-              "answer keys or points. No unsafe tasks, private information, diagnosis, medical advice or requests "
+              "answer keys or points in visible content. Only in each separate private_answer field, "
+              "give a concise answer (letter for choices), or just ? for written, ambiguous, "
+              "subjective, reflective or clinical prompts. No unsafe tasks, private information, diagnosis, medical advice or requests "
               "for personal experiences. Limit each label to 45 characters, each prompt to 240, each hint to 100, "
               "each other section to 450. Keep it accessible and concise.")
     def record(properties):
@@ -160,10 +217,10 @@ def request_body(area, criteria):
 
     string = {"type":"string"}
     schema = record({**{name:string for name in SECTIONS},
-                     "items":{"type":"array","items":record({"question":string,"hint":string})}})
+                     "items":{"type":"array","items":record({"question":string,"hint":string,"private_answer":string})}})
     return {"model":"gpt-5.4-mini", "store":False, "max_completion_tokens":1100 + 125*criteria.count,
             "messages":[{"role":"system","content":prompt},
-                        {"role":"user","content":json.dumps(criteria.model_dump())}],
+                        {"role":"user","content":json.dumps(criteria.model_dump(exclude_none=True))}],
             "response_format":{"type":"json_schema","json_schema":{
                 "name":"assignment","strict":True,"schema":schema}}}
 
@@ -225,19 +282,37 @@ def generate(area, group, data, response, auth):
         choice=result.json()["choices"][0]
         if choice["finish_reason"]!="stop" or choice["message"].get("refusal"):
             raise ValueError()
-        draft=render(json.loads(choice["message"]["content"]),data)
+        output=json.loads(choice["message"]["content"])
+        private = [row.pop("private_answer", None) for row in output["items"]]
+        draft=render(output,data)
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise HTTPException(503,"Could not generate a draft. Your existing work is unchanged.") from None
     if authorize(area,group,auth)!=user:
         raise HTTPException(403,"Access changed.")
+    # Never embed a proposed key in the authoring response or learner content.
+    if all(isinstance(v, str) and 0 < len(v.strip()) <= 500 and len(v.splitlines()) == 1
+           for v in private):
+        try:
+            remember_generated(user,area,group,draft["instructions"],private)
+        except Exception:
+            # A cache miss must not discard a completed draft or cause another paid request.
+            import logging
+            logging.getLogger(__name__).warning("Private key unavailable. Manual approval still available.")
     return draft
+
+
+@router.get("/learning-catalog/{area}")
+def catalog(area:Literal["classroom","therapy"]):
+    """Public educational content only. No group, participant or provider state."""
+    return learning_catalog(area)
 
 
 @router.get("/assignment-drafts/options/{area}")
 def options(area:Literal["classroom","therapy"], response:Response):
     response.headers["Cache-Control"]="no-store"
     return {"enabled":configured(),"subjects":SUBJECTS[area],"levels":LEVELS[area],"formats":FORMATS,
-            "supports":SUPPORTS,"counts":COUNTS,"difficulties":["Introductory","Standard","Challenge"]}
+            "supports":SUPPORTS,"counts":COUNTS,"difficulties":list(POINTS),
+            "curriculum":CURRICULUM[area],"age_bands":AGE_BANDS[area],"difficulty_points":POINTS}
 
 
 @router.post("/classroom/classes/{class_id}/ai-draft")
@@ -248,3 +323,13 @@ def lesson(class_id:str,data:Criteria,response:Response,authorization:str=Header
 @router.post("/therapy-practice/programs/{program_id}/ai-draft")
 def practice(program_id:str,data:Criteria,response:Response,authorization:str=Header(None)):
     return generate("therapy",program_id,data,response,authorization)
+
+
+@router.get("/learning-catalog/{area}/activities")
+def built_in_activities(area:Literal["classroom","therapy"], subject:str, topic:str,
+                        age_band:str, difficulty:str):
+    from verifyd_learning import activities
+    try:
+        return activities(area=area,subject=subject,topic=topic,age_band=age_band,difficulty=difficulty)
+    except ValueError:
+        raise HTTPException(422, "Choose one of the available options.") from None

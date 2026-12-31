@@ -205,3 +205,154 @@ def trust_voice_admin_product(
         raise HTTPException(status_code=404, detail="unknown product")
     with get_db() as conn:
         return _product_report(conn.cursor(), product)
+
+
+# These are organization-wide queue sizes. The admin key cannot identify a
+# particular reviewer or grant permission to read cases or take decisions.
+# Keep the predicates in sync with the individual products' review queues.
+def _review_sources():
+    def enabled(name):
+        return os.getenv(name, "").strip().lower() in {"1", "true", "on", "yes"}
+
+    yield "handle", "organizations", """
+        FROM public.vf_org_requests WHERE state = 'pending'"""
+    yield "safety", "schools", """
+        FROM public.verifyd_safety_school_applications a
+        JOIN public.verifyd_identities i ON i.id = a.applicant_id
+        WHERE a.status = 'pending'"""
+    yield "safety", "administrators", """
+        FROM public.verifyd_safety_school_admin_nominations n
+        JOIN public.verifyd_safety_training_schools s ON s.school_id = n.school_id
+        JOIN public.verifyd_identities i ON i.id = n.candidate_id
+        JOIN public.verifyd_identities nom ON nom.id = n.nominated_by
+        WHERE n.status = 'pending'"""
+    if enabled("VERIFYD_SAFETY_LIVE_COMMS_ENABLED") and enabled("VERIFYD_SAFETY_DISTRICT_CONNECT_ENABLED"):
+        yield "safety", "districts", """
+            FROM public.verifyd_safety_district_applications a
+            JOIN public.verifyd_identities i ON i.id = a.applicant_id
+            WHERE a.status = 'pending'"""
+        if enabled("VERIFYD_SAFETY_DISTRICT_INVITATIONS_ENABLED"):
+            yield "safety", "district_members", """
+                FROM public.verifyd_safety_district_member_requests q
+                JOIN public.verifyd_safety_district_invitations v USING(invitation_id)
+                JOIN public.verifyd_identities i ON i.id = q.identity_id
+                JOIN public.verifyd_safety_districts d ON d.district_id = q.district_id
+                JOIN public.verifyd_safety_district_school_links l
+                  ON l.school_id = v.school_id AND l.district_id = q.district_id
+                WHERE q.status = 'pending' AND v.revoked_at IS NULL AND v.expires_at > NOW()
+                  AND i.status = 'active' AND i.email_verified AND v.email = i.email_lower
+                  AND (v.handle_lower = '' OR v.handle_lower = i.handle_lower)
+                  AND l.verified_at IS NOT NULL AND l.revoked_at IS NULL AND d.revoked_at IS NULL"""
+            yield "safety", "school_links", """
+                FROM public.verifyd_safety_district_school_links l
+                JOIN public.verifyd_safety_training_schools s ON s.school_id = l.school_id
+                JOIN public.verifyd_safety_districts d ON d.district_id = l.district_id
+                WHERE l.school_id = ANY(%(schools)s) AND l.revoked_at IS NULL AND l.verified_at IS NULL
+                  AND l.school_accepted_at IS NOT NULL AND l.district_accepted_at IS NOT NULL
+                  AND d.verified_at IS NOT NULL AND d.verified_by IS NOT NULL AND d.revoked_at IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM public.verifyd_safety_district_invitations v
+                    JOIN public.verifyd_safety_training_members p ON p.school_id = v.school_id
+                      AND p.identity_id = v.approved_by AND p.role = 'principal'
+                    JOIN public.verifyd_identities pi ON pi.id = p.identity_id AND pi.status = 'active' AND pi.email_verified
+                    JOIN public.verifyd_safety_district_members m ON m.district_id = v.district_id
+                      AND m.identity_id = v.recipient_id AND m.role = v.role
+                    JOIN public.verifyd_identities i ON i.id = m.identity_id AND i.status = 'active' AND i.email_verified
+                    WHERE v.school_id = l.school_id AND v.district_id = l.district_id
+                      AND v.accepted_at IS NOT NULL AND v.approved_at IS NOT NULL AND v.revoked_at IS NULL
+                      AND v.email = i.email_lower AND (v.handle_lower = '' OR v.handle_lower = i.handle_lower)
+                      AND m.verified_at IS NOT NULL AND m.verified_by IS NOT NULL
+                      AND m.accepted_at IS NOT NULL AND m.revoked_at IS NULL)"""
+    if enabled("VERIFYD_CIRCLE_THERAPY_REGISTRATION_ENABLED"):
+        yield "therapy", "professionals", """
+            FROM public.verifyd_therapy_professional_applications a
+            JOIN public.verifyd_identities i ON i.id = a.identity_id
+            WHERE a.status = 'pending'"""
+    if enabled("VERIFYD_CIRCLE_CLASSROOM_ENABLED"):
+        yield "classroom", "teachers", """
+            FROM public.verifyd_classroom_checks v
+            JOIN public.verifyd_identities i ON i.id = v.identity_id
+            JOIN public.verifyd_circle_teacher_profiles p ON p.identity_id = v.identity_id
+            WHERE v.state = 'pending' AND v.expires_at > NOW()
+              AND p.status = 'active' AND i.status = 'active' AND i.email_verified"""
+    # Count each post once. Reports after a decision reopen the case.
+    yield "circle", "community", """
+        FROM public.verifyd_voice_community_posts p
+        LEFT JOIN public.verifyd_voice_community_moderation_cases mc ON mc.post_id = p.post_id
+        WHERE p.deleted_at IS NULL AND (mc.status = 'pending_public' OR EXISTS (
+            SELECT 1 FROM public.verifyd_voice_community_reports r WHERE r.post_id = p.post_id
+              AND (mc.updated_at IS NULL OR r.created_at > mc.updated_at)))"""
+    if enabled("VERIFYD_CIRCLE_RANKING_ENABLED"):
+        yield "circle", "rank_cards", """
+            FROM public.verifyd_circle_rank_card_requests WHERE status IN ('requested','review')"""
+        if (os.getenv("VERIFYD_WALLET_REQUESTS", "0").lower() in {"1", "true", "on"}
+                and os.getenv("VERIFYD_WALLET_DISABLED") != "1"):
+            yield "shop", "access", """
+                FROM public.vf_wallet_members m JOIN public.verifyd_identities i ON i.id = m.owner_id
+                WHERE m.state = 'pending' AND i.status = 'active' AND i.email_verified"""
+            yield "shop", "reservations", """
+                FROM public.vf_wallet_holds h JOIN public.verifyd_identities i ON i.id = h.owner_id
+                WHERE h.state = 'requested' AND i.status = 'active' AND i.email_verified"""
+
+
+def _review_counts(cur):
+    import re
+    from psycopg2 import DatabaseError
+
+    sources = list(_review_sources())
+    schools = [s.strip() for s in os.getenv("VERIFYD_SAFETY_LIVE_COMMS_SCHOOL_IDS", "").split(",") if s.strip()]
+    # Some features initialize storage only on first use. Check table presence
+    # once and batch the counts in one statement for the normal refresh path.
+    tables = [set(re.findall(r"public\.([a-z0-9_]+)", sql)) for _, _, sql in sources]
+    cur.execute("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND tablename = ANY(%s)",
+                (sorted(set().union(*tables)),))
+    present = {r["tablename"] for r in cur.fetchall()}
+    queries = {n: sql for n, (_, _, sql) in enumerate(sources) if tables[n] <= present}
+
+    def read(batch):
+        if not batch:
+            return {}
+        # SQL fragments and integer aliases are exclusively server-defined.
+        columns = [f"(SELECT COUNT(*) {sql}) AS q{n}" for n, sql in batch.items()]
+        cur.execute("SAVEPOINT review_counts")
+        try:
+            cur.execute("SELECT " + ", ".join(columns), {"schools": schools})
+            return dict(cur.fetchone())
+        except DatabaseError:
+            cur.execute("ROLLBACK TO SAVEPOINT review_counts")
+            if len(batch) == 1:
+                return {}
+        finally:
+            cur.execute("RELEASE SAVEPOINT review_counts")
+        # Isolate schema drift to the affected queue. A missing count is never zero.
+        result = {}
+        for n, sql in batch.items():
+            result.update(read({n: sql}))
+        return result
+
+    results = read(queries)
+    queues = {}
+    for n, (app, name, _) in enumerate(sources):
+        queues.setdefault(app, {})[name] = results.get(f"q{n}")
+    counts, incomplete = {}, []
+    for app, items in queues.items():
+        known = [value for value in items.values() if value is not None]
+        if len(known) != len(items):
+            incomplete.append(app)
+        counts[app] = sum(known) if known else None
+    return {"counts": counts, "queues": queues, "incomplete": incomplete,
+            "total": sum(value for value in counts.values() if value is not None),
+            "generated_at": datetime.now(timezone.utc).isoformat()}
+
+
+@router.get("/admin/pending-reviews")
+def pending_reviews(
+    response: Response,
+    x_verifyd_admin_key: str = Header(default="", alias="X-VeriFYD-Admin-Key"),
+):
+    """Owner-only aggregate counts. Partial totals are lower bounds."""
+    _require_admin(x_verifyd_admin_key)
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    with get_db() as conn:
+        return _review_counts(conn.cursor())

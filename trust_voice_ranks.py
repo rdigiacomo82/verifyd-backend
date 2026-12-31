@@ -324,6 +324,10 @@ def award_verified_challenge(identity_id: str, challenge_id: str, evidence_ref: 
 
 nova_rewards.install(router, _owner, _snapshot, get_db)
 
-# Shared physical rewards shop; routes and schema fail closed by default.
+# Owner-only shared reward balances. No shipping, checkout, or redemption routes.
+from verifyd_shared_wallet import router as shared_wallet_router
+router.include_router(shared_wallet_router)
+
+# Disabled full rewards checkout, alongside the existing reversible shared wallet.
 from verifyd_rewards_shop import router as rewards_shop_router
 router.include_router(rewards_shop_router)

@@ -1,0 +1,612 @@
+{
+  "Mathematics": {
+    "Number sense": [
+      ["Zero","How many apples are in an empty bag?"],
+      ["Five","The number just after four"],
+      ["Ten","How many fingers and thumbs on a pair of five-finger gloves?"],
+      ["Even number","An integer divisible by two with no remainder"],
+      ["Hundreds place","Where the 6 sits in 643"],
+      ["Prime number","Whole number above 1 with exactly two positive factors"]
+    ],
+    "Addition and subtraction": [
+      ["3","Two red blocks and one blue block in all"],
+      ["4","Five ducks on a pond and one swims away. How many stay?"],
+      ["7","The total when three friends join four others"],
+      ["12","What number must you subtract from 19 to get 7?"],
+      ["28","A shelf holds 45 books. After lending 17, how many remain?"],
+      ["115","A train starts with 93 people, 14 get off and 36 get on. How many ride now?"]
+    ],
+    "Fractions": [
+      ["One half","One piece of a pie cut into two equal parts"],
+      ["One third","One piece of a bar split equally among three friends"],
+      ["One quarter","One square of a sheet split into four equal squares"],
+      ["Three quarters","The part left after one of four equal slices is eaten"],
+      ["Two thirds","Four of six equal tiles, written in simplest form"],
+      ["Five sixths","The sum of one half and one third"]
+    ],
+    "Geometry": [
+      ["Circle","A round, flat shape with no corners"],
+      ["Triangle","A flat shape with three straight sides"],
+      ["Square","A flat shape with four equal sides and four right angles"],
+      ["Cube","A solid with six square faces"],
+      ["Perimeter","The total distance around the edge of a flat shape"],
+      ["Volume","How much space a solid takes up, measured in cubic units"]
+    ],
+    "Multiplication and division": [
+      ["6","Three pairs of socks. How many socks?"],
+      ["8","Four bikes with two wheels each. How many wheels?"],
+      ["3","Share nine pears equally among three baskets. How many in each?"],
+      ["24","Four rows of six chairs. How many seats?"],
+      ["15","How many groups of eight fit into 120?"],
+      ["42","Seven teams split 294 tickets equally. How many tickets per team?"]
+    ],
+    "Patterns and algebra": [
+      ["Red","Red, blue, red, blue. Which color comes next?"],
+      ["12","Count by twos from 6. What comes just after 10?"],
+      ["Triangle","Square, square, triangle, square, square. Which shape is next?"],
+      ["19","Start at 3 and add 4 four times. Where do you land?"],
+      ["7","Tripling a mystery number and adding 2 gives 23. Find the number."],
+      ["11","Twice a number plus 9 equals five times that number minus 24. Find it."]
+    ],
+    "Data and chance": [
+      ["Tally marks","Count one pencil stroke for each vote"],
+      ["Bar graph","Compare how many using the heights of separate columns"],
+      ["Picture graph","Show the number of pets using a row of little cat symbols"],
+      ["Median","The middle value in an ordered list with an odd number of entries"],
+      ["Range","The greatest value minus the least"],
+      ["Probability","A measure from 0 to 1 that describes how likely an event is"]
+    ]
+  },
+  "Literacy & Reading": {
+    "Story elements": [
+      ["Character","Who takes part in the story?"],
+      ["Setting","Where and when does the story happen?"],
+      ["Problem","The trouble or challenge that the hero faces"],
+      ["Resolution","The way the main trouble is settled"],
+      ["Narrator","The voice telling the story"],
+      ["Theme","A deeper idea such as the value of honesty"]
+    ],
+    "Reading for clues": [
+      ["Title","The name on the front of a book"],
+      ["Picture","A drawing that helps show what a scene looks like"],
+      ["Sequence","The order things happen in a story, like planting a seed before a sprout appears"],
+      ["Prediction","Using clues to guess what will happen later"],
+      ["Inference","Wet umbrellas by the door suggest rain even though the story never says so"],
+      ["Evidence","A line from the text that supports your interpretation"]
+    ],
+    "Text features": [
+      ["Cover","The outside of a book that protects its pages"],
+      ["Page number","A digit or set of digits that helps you find a page"],
+      ["Map","A drawing showing where the story's places are"],
+      ["Caption","A short explanation printed under a photograph"],
+      ["Glossary","A list explaining special words used in the book"],
+      ["Index","An alphabetical list of topics with the pages where they appear"]
+    ]
+  },
+  "Writing & Language": {
+    "Punctuation": [
+      ["Period","The dot at the end of a sentence like I like cats"],
+      ["Question mark","The end mark for Where is my kite"],
+      ["Exclamation point","The end mark for an excited shout like Hooray"],
+      ["Comma","The mark after apples in the list apples, pears and plums"],
+      ["Apostrophe","The mark replacing the missing letter in don't"],
+      ["Quotation marks","Paired marks around the exact words a character says"]
+    ],
+    "Parts of speech": [
+      ["Noun","A word that names a person, place or thing"],
+      ["Verb","The word jumps in The rabbit jumps"],
+      ["Adjective","The word yellow in a yellow hat"],
+      ["Adverb","The word gently in She hummed gently"],
+      ["Pronoun","A word like they that can stand in for a noun"],
+      ["Conjunction","A joining word like but in small but mighty"]
+    ],
+    "Writing a story": [
+      ["Opening","The part that welcomes readers into a story"],
+      ["Middle","The part between the start and the ending"],
+      ["Ending","The last part of a story"],
+      ["Dialogue","The actual words characters say to each other"],
+      ["Sensory detail","A description that evokes a sense, like warm sand between the toes"],
+      ["Foreshadowing","An early clue hinting at an event that comes much later"]
+    ]
+  },
+  "Science": {
+    "Biology": [
+      ["Roots","Plant parts that take up water from the soil"],
+      ["Leaf","A flat green plant part that uses sunlight to make food"],
+      ["Flower","This part of a plant often has petals"],
+      ["Cell","The smallest living unit of a plant or animal"],
+      ["Organ","A body part made of tissues working together, like the heart"],
+      ["Photosynthesis","The process that uses light energy to make sugars in green plants"]
+    ],
+    "Physics": [
+      ["Push","Move a toy car away by pressing on its back"],
+      ["Pull","Bring a wagon toward you with its handle"],
+      ["Gravity","What makes a dropped ball fall toward Earth?"],
+      ["Friction","A force that slows a book sliding across a table"],
+      ["Inertia","An object's tendency to resist a change in its motion"],
+      ["Momentum","A quantity calculated by multiplying mass by velocity"]
+    ],
+    "Chemistry": [
+      ["Solid","A block of ice keeps its own shape"],
+      ["Liquid","Water takes the shape of its cup and can be poured"],
+      ["Gas","Air spreads out to fill a balloon"],
+      ["Melting","A change from the state of an ice cube to the state of water in a cup"],
+      ["Element","A pure substance containing just one kind of atom"],
+      ["Compound","A substance made of two or more different elements chemically joined"]
+    ],
+    "Earth science": [
+      ["Rain","Drops of water falling from clouds"],
+      ["Snow","Ice crystals that fall as soft white flakes"],
+      ["Wind","Air moving past you outdoors"],
+      ["Erosion","Water or wind carries bits of soil and rock away"],
+      ["Sediment","Small pieces of rock or soil that settle at the bottom of a river"],
+      ["Tectonic plate","A large moving piece of Earth's outer rocky shell"]
+    ],
+    "Astronomy": [
+      ["Sun","The star that lights our days"],
+      ["Moon","Earth's natural companion in orbit"],
+      ["Earth","The planet we live on"],
+      ["Orbit","The path a planet follows around a star"],
+      ["Rotation","A planet spinning on its axis, giving us day and night"],
+      ["Galaxy","A vast system of stars held together by gravity"]
+    ],
+    "Ecology": [
+      ["Pond","A small body of fresh water where frogs might live"],
+      ["Forest","A habitat filled with trees"],
+      ["Desert","A dry habitat that gets very little rain"],
+      ["Producer","A living thing such as grass that makes its own food"],
+      ["Consumer","A rabbit eats grass. What role does the rabbit play in its food chain?"],
+      ["Food web","A diagram of connected feeding relationships in an ecosystem"]
+    ]
+  },
+  "Social Studies": {
+    "Geography": [
+      ["Island","Land with water all around it"],
+      ["Mountain","Land that rises high above the land around it"],
+      ["River","Water that flows along a channel toward a sea, lake or another stream"],
+      ["Peninsula","Land joined to a larger area on one side and surrounded by water on the others"],
+      ["Equator","An imaginary line dividing Earth into northern and southern halves"],
+      ["Longitude","An east or west position given in degrees from the prime meridian"]
+    ],
+    "Maps and directions": [
+      ["North","The direction marked N on a map"],
+      ["South","The direction opposite north"],
+      ["East","The direction marked E on a compass"],
+      ["Legend","A box that explains what a map's symbols mean"],
+      ["Scale","The guide showing how distances on a map compare with real distances"],
+      ["Coordinates","A pair of values used to identify a location on a grid"]
+    ],
+    "Communities and civics": [
+      ["Library","A place where people can borrow books"],
+      ["Post office","A place where people can mail a package"],
+      ["Park","A public green space where neighbors can play"],
+      ["Ballot","A paper or screen on which a voter marks a choice"],
+      ["Council","A group of people who meet to make local decisions"],
+      ["Public hearing","A meeting where residents can comment on a proposal before a decision"]
+    ],
+    "History and sources": [
+      ["Past","Time that has already happened"],
+      ["Present","The time we are in right now"],
+      ["Future","Time that has yet to come"],
+      ["Timeline","A line of events placed in order by date"],
+      ["Primary source","A diary written by someone who witnessed an event"],
+      ["Secondary source","A later history book that interprets eyewitness accounts"]
+    ]
+  },
+  "Digital Literacy": {
+    "Using a device": [
+      ["Keyboard","Rows of keys you can use to type"],
+      ["Screen","The part of a device that displays words and pictures"],
+      ["Speaker","A device that plays sounds for you to hear"],
+      ["Cursor","The blinking marker that shows where new text will appear"],
+      ["Undo","A command that reverses your last change"],
+      ["Zoom","Adjust how large a page looks without changing the saved file"]
+    ],
+    "Files and folders": [
+      ["Photo","A still picture made with a camera"],
+      ["Video","A recording that shows moving pictures"],
+      ["Folder","A place to keep related files together"],
+      ["Rename","Change the label of a file without changing its contents"],
+      ["Backup","A separate copy kept in case the original is lost"],
+      ["Version history","A record that lets you revisit earlier edits to a document"]
+    ],
+    "Finding information": [
+      ["Search box","The space where you type the words you want to look up"],
+      ["Link","A word or picture you can select to go to another page"],
+      ["Back button","A control that returns to the page you just visited"],
+      ["Author","The person who wrote an article"],
+      ["Publication date","A clue about how recently an article first appeared"],
+      ["Cross-check","Compare a claim with independent sources to see if they agree"]
+    ]
+  },
+  "Communication & AAC": {
+    "Expressing needs": [
+      ["Help","Which word asks someone to assist with a puzzle?"],
+      ["Break","Which word asks for a rest before continuing?"],
+      ["More","Which word asks for another turn?"],
+      ["Finished","A way to say the activity is complete"],
+      ["Different","A way to ask for a choice that is unlike the one offered"],
+      ["Please wait","A request for extra time to prepare a message"]
+    ],
+    "Building messages": [
+      ["I","The word that names the speaker in I like books"],
+      ["Want","The word that shows a wish in I want music"],
+      ["Book","The thing being asked for in I want a book"],
+      ["Who","A question word that asks about a person"],
+      ["Where","A question word that asks about a place"],
+      ["Because","A connecting word that introduces a reason for a choice"]
+    ],
+    "Ways to share ideas": [
+      ["Point","Show a choice by aiming a finger at it"],
+      ["Type","Use letter keys to create a message"],
+      ["Draw","Make a picture to share an idea"],
+      ["Communication board","A set of symbols or words laid out for someone to select"],
+      ["Text to speech","A tool that turns written words into a voice"],
+      ["Switch scanning","Options are highlighted in turn and a switch selects the chosen one"]
+    ]
+  },
+  "Executive Function": {
+    "Planning a project": [
+      ["Goal","The thing you want to get done"],
+      ["Supplies","The things you need to do a project"],
+      ["First step","The action that begins a plan"],
+      ["Deadline","The latest time a task is due"],
+      ["Milestone","An important checkpoint reached along the way"],
+      ["Contingency plan","An alternative prepared in case the original approach fails"]
+    ],
+    "Remembering a task": [
+      ["List","A set of things to do, written one per line"],
+      ["Reminder","A note or alert that helps you remember an upcoming task"],
+      ["Check mark","A little tick next to a job you have finished"],
+      ["Grouping","Sort a long list into related sets so there is less to remember at once"],
+      ["Rehearsal","Repeat a message to keep it in mind"],
+      ["Retrieval","Bring a fact to mind without looking at the original note"]
+    ],
+    "Flexible thinking": [
+      ["Pause","Stop briefly before choosing a new move"],
+      ["Swap","Trade one item for another"],
+      ["Try again","Make another attempt after a mistake"],
+      ["New rule","Yesterday we sorted by color. Today we sort by size. What changed?"],
+      ["Alternative","A different route that reaches the same goal"],
+      ["Trade-off","A faster route is noisier. What describes gaining one benefit at a cost?"]
+    ]
+  },
+  "Social Skills": {
+    "Sharing a conversation": [
+      ["Hello","A friendly way to greet someone"],
+      ["Goodbye","A way to say you are leaving"],
+      ["Thank you","A way to show that you appreciate a kind act"],
+      ["Invitation","Would you like to join our game?"],
+      ["Clarification","Do you mean the blue piece or the green one?"],
+      ["Follow-up question","You said you saw a play. What was your favorite scene?"]
+    ],
+    "Working together": [
+      ["Share","Let a partner use some of the crayons"],
+      ["Take turns","One person goes first and another goes next"],
+      ["Ask first","Check that it is okay before borrowing a friend's marker"],
+      ["Shared goal","Both teams want to finish one mural. What is the mural to them?"],
+      ["Division of labor","One person gathers paper while another sketches the design"],
+      ["Compromise","Two people adjust their original plans to agree on a third option"]
+    ],
+    "Different viewpoints": [
+      ["Like","A word that means something is enjoyable to you"],
+      ["Dislike","A word that means something is unpleasant to you"],
+      ["Unsure","A word for still deciding how you feel"],
+      ["Preference","A choice of one option over another, such as music over silence"],
+      ["Perspective","The same parade looks different to a marcher and a spectator"],
+      ["Respectful disagreement","I see why you chose that. I would choose a different ending."]
+    ]
+  },
+  "Independent Living": {
+    "Getting organized": [
+      ["Hook","A place to hang a coat"],
+      ["Shelf","A flat surface for a row of books"],
+      ["Hamper","A basket that holds clothes waiting to be washed"],
+      ["Label","A tag on a bin that tells you what goes inside"],
+      ["Inventory","A record of what you have and how many of each"],
+      ["Restock","Replace supplies that are running low"]
+    ],
+    "Time and schedules": [
+      ["Morning","The early part of the day before noon"],
+      ["Afternoon","The part of the day after noon and before evening"],
+      ["Evening","The part of the day between afternoon and night"],
+      ["Calendar","A chart that shows the dates in each month"],
+      ["Duration","How long a task lasts from start to finish"],
+      ["Time conflict","Two planned events overlap so a person cannot attend both in full"]
+    ],
+    "Shopping": [
+      ["Basket","A container with handles to carry a few grocery items"],
+      ["Price tag","A label that tells how much an item costs"],
+      ["Receipt","A record of the items bought and the amount paid"],
+      ["Shopping list","A note of what to get before going to the store"],
+      ["Unit price","The cost per ounce or per item used to compare different pack sizes"],
+      ["Subtotal","The combined cost of items before tax or later adjustments"]
+    ]
+  },
+  "Creative Arts": {
+    "Color and light": [
+      ["Green","The color of fresh grass"],
+      ["Blue","The color of a clear daytime sky"],
+      ["Orange","The color named after a citrus fruit with the same name"],
+      ["Tint","A color made lighter by mixing in white paint"],
+      ["Shade","A color made darker by mixing in black paint"],
+      ["Complementary colors","Colors opposite each other on a color wheel"]
+    ],
+    "Lines and shapes": [
+      ["Straight line","A line drawn along the edge of a ruler"],
+      ["Zigzag","A line that changes direction in sharp turns again and again"],
+      ["Spiral","A line that curls around a center like a snail shell"],
+      ["Outline","A line tracing just the outer edge of an object"],
+      ["Symmetry","The two halves of a design match when folded along a line"],
+      ["Negative space","The area around and between the main shapes in a design"]
+    ],
+    "Making art": [
+      ["Brush","A tool with bristles for spreading paint"],
+      ["Clay","A soft material you can shape into a pot"],
+      ["Crayon","A colored wax stick for drawing"],
+      ["Collage","Artwork made by attaching different pieces to one surface"],
+      ["Sculpture","Art you can walk around and see from different sides"],
+      ["Printmaking","Transferring an image from an inked surface onto paper"]
+    ]
+  },
+  "Health & Wellbeing": {
+    "Talking about feelings": [
+      ["Happy","A word for feeling glad"],
+      ["Sad","A word for feeling unhappy"],
+      ["Angry","A word for feeling mad"],
+      ["Surprised","A character says, Wow, I never saw that coming!"],
+      ["Disappointed","A character feels let down when a much hoped-for event is canceled"],
+      ["Relieved","A character's worry eases when a missing bag is found"]
+    ],
+    "Choices and boundaries": [
+      ["Yes","A word for accepting an offer"],
+      ["No","A word for turning down an offer"],
+      ["Later","A word for choosing a time after now"],
+      ["Permission","The agreement someone asks for before borrowing a book"],
+      ["Boundary","A limit someone sets on what is okay for them"],
+      ["Change of mind","A character first agrees to a game and then decides to stop"]
+    ],
+    "Environments and senses": [
+      ["Sight","Which sense tells a character that a kite is red?"],
+      ["Hearing","Which sense lets a character notice music playing?"],
+      ["Touch","Which sense lets a character tell that a blanket feels soft?"],
+      ["Smell","Which sense notices the scent of flowers?"],
+      ["Contrast","A clear difference between light letters and a dark background"],
+      ["Background noise","Other sounds in a room that can make a speaker hard to hear"]
+    ]
+  },
+  "Other": {
+    "Curiosity and discovery": [
+      ["What","A question word for asking about a thing"],
+      ["When","A question word for asking about time"],
+      ["Why","A question word for asking about a reason"],
+      ["Observation","A detail noticed directly, such as three birds on a wire"],
+      ["Hypothesis","An explanation that can be checked against evidence"],
+      ["Conclusion","A judgment reached after looking at the results"]
+    ],
+    "Word puzzles": [
+      ["Bee","An insect that sounds like the letter B"],
+      ["Sea","A large body of water that sounds like the letter C"],
+      ["Eye","A body part that sounds like the letter I"],
+      ["Anagram","Listen becomes silent by rearranging its letters"],
+      ["Palindrome","A word such as level that reads the same in either direction"],
+      ["Acrostic","A poem whose first letters spell a hidden message down the page"]
+    ],
+    "Travel and exploration": [
+      ["Boat","A vehicle that floats on water"],
+      ["Train","A row of cars that travels on rails"],
+      ["Airplane","A vehicle with fixed wings that flies through the sky"],
+      ["Destination","The place a traveler plans to reach"],
+      ["Itinerary","A plan listing the stops and times for a trip"],
+      ["Transfer","Leaving one bus to board a different bus on the same trip"]
+    ]
+  },
+  "Computer science": {
+    "Giving instructions": [
+      ["Start","A signal to begin"],
+      ["Stop","A signal to end the action"],
+      ["Repeat","Do the same step again"],
+      ["Algorithm","A clear sequence of steps for solving a problem"],
+      ["Condition","The test in a rule such as if the light is green, move"],
+      ["Debugging","Finding and fixing an error in a set of instructions"]
+    ],
+    "Coding a story": [
+      ["Scene","A part of a story that happens at one time and place"],
+      ["Sound","A bark or a bell you add for someone to hear"],
+      ["Move","Change a character's position on screen"],
+      ["Sprite","A programmable character or object in a game"],
+      ["Event","An action such as a tap that triggers a block of code"],
+      ["Variable","A named place that can hold a changing value such as a score"]
+    ],
+    "Sorting information": [
+      ["Color","The rule for putting red pieces here and blue pieces there"],
+      ["Size","The rule for putting big blocks here and little blocks there"],
+      ["Shape","The rule for putting circles here and squares there"],
+      ["Ascending order","Arranging numbers from smallest to largest"],
+      ["Filter","Show only rows that meet a chosen rule"],
+      ["Binary search","Check the middle of a sorted list and discard half of the remaining possibilities"]
+    ]
+  },
+  "Music": {
+    "Rhythm and tempo": [
+      ["Beat","The steady pulse you can tap along to"],
+      ["Fast","How a song goes when its beats come very close together"],
+      ["Slow","How a song goes when its beats are far apart"],
+      ["Rhythm","A pattern of long and short sounds and silences"],
+      ["Rest","A symbol telling a musician to leave a period of silence"],
+      ["Tempo","The speed of the underlying pulse, often given in beats per minute"]
+    ],
+    "Pitch and dynamics": [
+      ["High","The kind of pitch made by a tiny whistle"],
+      ["Low","The kind of pitch made by a deep rumble"],
+      ["Loud","A sound with a lot of volume"],
+      ["Crescendo","Music gradually grows louder"],
+      ["Decrescendo","Music gradually grows softer"],
+      ["Octave","The gap between two notes when one frequency is twice the other"]
+    ],
+    "Instruments": [
+      ["Drum","An instrument with a stretched surface played by tapping it"],
+      ["Piano","An instrument with black and white keys that move hammers against strings"],
+      ["Violin","A small string instrument often held under the chin and played with a bow"],
+      ["Flute","A woodwind often held sideways with air blown across a hole"],
+      ["Trombone","A brass instrument best known for its long moving slide"],
+      ["Clarinet","A woodwind that uses one reed and has a long, mostly cylindrical body"]
+    ]
+  },
+  "Study skills": {
+    "Taking notes": [
+      ["Heading","A title at the top of a section"],
+      ["Key word","One important word you want to remember"],
+      ["Sketch","A quick drawing that captures an idea"],
+      ["Summary","A short version of the main points"],
+      ["Paraphrase","Restating an idea in your own words while keeping its meaning"],
+      ["Citation","A note showing where a fact or quotation came from"]
+    ],
+    "Checking work": [
+      ["Circle","Which action puts a round line around the answer you chose?"],
+      ["Count","Find out how many questions there are"],
+      ["Reread","Go through the directions a second time"],
+      ["Estimate","Find an approximate result to compare with the exact one"],
+      ["Proofread","Look for errors in spelling and punctuation"],
+      ["Rubric","A guide that describes what different levels of work should include"]
+    ],
+    "Learning strategies": [
+      ["Ask","Use a question to get help"],
+      ["Listen","Pay attention to the sounds in a spoken story"],
+      ["Practice","Try a skill several times to become more familiar with it"],
+      ["Self-test","Answer questions from memory before checking the notes"],
+      ["Spacing","Spread practice over several days instead of one long session"],
+      ["Interleaving","Mix different types of problems within one practice period"]
+    ]
+  },
+  "Money skills": {
+    "U.S. coins and bills": [
+      ["Penny","A U.S. coin worth one cent"],
+      ["Nickel","A U.S. coin worth five cents"],
+      ["Dime","A U.S. coin worth ten cents"],
+      ["Quarter","A U.S. coin worth twenty-five cents"],
+      ["Half dollar","A U.S. coin with the same value as two quarters"],
+      ["One-dollar bill","A U.S. paper note worth the same as ten dimes"]
+    ],
+    "Making change": [
+      ["1 cent","Give 5 cents for a 4-cent item in a pretend shop. What comes back?"],
+      ["2 cents","Give 10 cents for an 8-cent item. What comes back?"],
+      ["5 cents","Give 10 cents for a 5-cent item. What comes back?"],
+      ["35 cents","A card costs 65 cents. How much is left from one dollar?"],
+      ["75 cents","A notebook costs $2.25. What change comes from $3?"],
+      ["$3.40","Pay $10 for two tickets at $3.30 each. How much change is due?"]
+    ],
+    "Budgeting": [
+      ["Earn","Get money for doing a job"],
+      ["Spend","Use money to buy something"],
+      ["Save","Set money aside for later"],
+      ["Budget","A plan for how to use money over a period of time"],
+      ["Shortfall","The amount by which planned costs exceed available money"],
+      ["Surplus","The amount left when income is greater than expenses"]
+    ]
+  },
+  "Early literacy": {
+    "Beginning sounds": [
+      ["Sun","Which word begins with the same sound as sock?"],
+      ["Ball","Which word begins with the same sound as bear?"],
+      ["Moon","Which word begins with the same sound as milk?"],
+      ["Fish","Which word begins with the same sound as fan?"],
+      ["Ship","Which word begins with the same sound as shoe?"],
+      ["Chair","Which word begins with the same sound as cheese?"]
+    ],
+    "Rhyming pairs": [
+      ["Cat","Which pet rhymes with hat?"],
+      ["Bee","Which insect rhymes with tree?"],
+      ["Boat","Which vehicle rhymes with coat?"],
+      ["Light","Which word for brightness rhymes with night?"],
+      ["Clock","Which timekeeper rhymes with rock?"],
+      ["Whale","Which ocean animal rhymes with snail?"]
+    ],
+    "Compound words": [
+      ["Sunflower","Put sun and flower together"],
+      ["Sandbox","Put sand and box together"],
+      ["Raincoat","Put rain and coat together"],
+      ["Toothbrush","A brush for teeth, written as one word"],
+      ["Bookshelf","A shelf for books, written as one word"],
+      ["Playground","The place to play made by joining play and ground"]
+    ]
+  },
+  "Engineering & Art": {
+    "Shapes in buildings": [
+      ["Roof","The top cover of a house"],
+      ["Door","The part of a wall you open to walk into a room"],
+      ["Window","A glass opening that lets you look outside"],
+      ["Arch","A curved structure spanning an opening"],
+      ["Column","An upright support that carries weight from above"],
+      ["Beam","A long horizontal support that carries loads across a gap"]
+    ],
+    "Designing a solution": [
+      ["Idea","A new thought about something to make"],
+      ["Drawing","A picture of the plan on paper"],
+      ["Model","A small version of the real thing"],
+      ["Constraint","A limit such as having only three sheets of paper"],
+      ["Prototype","A trial version built to check how a design works"],
+      ["Iteration","Another cycle of designing, testing and improving"]
+    ],
+    "Materials and tools": [
+      ["Paper","A thin sheet often used for drawing and folding"],
+      ["Tape","A sticky strip that holds two pieces together"],
+      ["Ruler","A straight tool with marks for measuring length"],
+      ["Flexible","A description for a material that bends easily"],
+      ["Transparent","Light passes through and you can see a clear image on the other side"],
+      ["Waterproof","Describes a layer that keeps water from passing through"]
+    ]
+  },
+  "Critical Thinking": {
+    "Facts and opinions": [
+      ["Counting","How could you check a claim that a jar holds five buttons?"],
+      ["Measuring","How could you check a claim that a ribbon is ten inches long?"],
+      ["Opinion","Someone says blue is the best color. What kind of statement is this?"],
+      ["Fact","A true statement that can be checked, such as a week has seven days"],
+      ["Assumption","A belief taken for granted without first checking it"],
+      ["Counterexample","One square button disproves the claim that all buttons are round"]
+    ],
+    "Cause and effect": [
+      ["Cause","Rain filled the bucket. What role did the rain play?"],
+      ["Effect","Rain filled the bucket. What role did the higher water level play?"],
+      ["Before","If the bus left first and the train left second, when did the bus leave?"],
+      ["Prediction","A best guess about the next result based on a pattern"],
+      ["Alternative explanation","The grass could be wet from a sprinkler instead of rain"],
+      ["Correlation","Two measures change together, which alone does not show that one caused the other"]
+    ],
+    "Comparing ideas": [
+      ["Same","Two red blocks match in color. How are their colors related?"],
+      ["Different","One bag has stripes and one has dots. How do their patterns compare?"],
+      ["Both","Which word means the two together?"],
+      ["Criterion","A rule for comparing choices, such as how much each costs"],
+      ["Venn diagram","Overlapping circles that show shared and distinct traits"],
+      ["Priority","The factor you decide matters most when weighing choices"]
+    ]
+  },
+  "Logic & Strategy": {
+    "Sequences": [
+      ["Blue","Blue, green, blue, green. What color comes next?"],
+      ["Clap","Clap, tap, tap, clap, tap, tap. Which action is next?"],
+      ["9","Count by ones from 6. Which number comes after 8?"],
+      ["16","Double each number in 1, 2, 4, 8. What comes next?"],
+      ["21","Starting at 1, add 2, then 3, then 4, then 5, then 6. What is the total?"],
+      ["34","Add the two previous terms in 3, 5, 8, 13, 21. Which term comes next?"]
+    ],
+    "Rule puzzles": [
+      ["Cat","A pet has whiskers and says meow. Which animal fits?"],
+      ["Duck","Which animal has feathers and says quack?"],
+      ["Fish","Which animal has fins and breathes with gills?"],
+      ["Elimination","Rule out every choice that fails one of the clues"],
+      ["Contradiction","A rule says all tiles are red, yet one tile is blue"],
+      ["Deduction","All round tokens win. This token is round. What kind of reasoning says it wins?"]
+    ],
+    "Grid routes": [
+      ["Up","Move one square toward the top of the board"],
+      ["Down","Move one square toward the bottom of the board"],
+      ["Right","Move one square toward the edge opposite the left side"],
+      ["Diagonal","A move between squares that touch only at a corner"],
+      ["Detour","A path around a blocked square"],
+      ["Shortest path","A route that reaches the goal in the fewest allowed moves"]
+    ]
+  }
+}

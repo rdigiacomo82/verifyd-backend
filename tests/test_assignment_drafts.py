@@ -188,3 +188,109 @@ class DraftTests(unittest.TestCase):
             self.assertRaises(ValidationError,self.p.PracticeTaskCreate,title="abc",instructions="try",
                               recipient_ids=["learner"],rank_points=v)
         self.assertEqual(self.p.PracticeTaskCreate(title="abc",instructions="try",recipient_ids=["learner"]).rank_points,0)
+
+    def test_curriculum_options_keep_legacy_topics_and_all_difficulties(self):
+        expected = {"Introductory": 1, "Standard": 2, "Advanced": 3, "Challenge": 5}
+        for area in ("classroom", "therapy"):
+            response = Response()
+            opts = self.ai.options(area, response)
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(opts["difficulty_points"], expected)
+            self.assertEqual(opts["difficulties"], list(expected))
+            self.assertEqual(opts["curriculum"], self.ai.curriculum(area))
+            self.assertEqual(opts["age_bands"], self.ai.audience_bands(area))
+            self.assertTrue(opts["curriculum"] and opts["age_bands"])
+            if area == "classroom":
+                self.assertTrue({"Adult", "Custom"}.issubset(opts["levels"]))
+            else:
+                self.assertEqual(opts["levels"], ["Extra support", "Some support", "Independent"])
+            for subject, topics in self.ai.LEGACY_SUBJECTS[area].items():
+                self.assertTrue(set(topics).issubset(opts["subjects"][subject]))
+            for subject, topics in opts["curriculum"].items():
+                allowed = opts["subjects"][subject]
+                self.assertEqual(len(allowed), len(set(allowed)))
+                self.assertTrue(topics and set(topics).issubset(allowed))
+                for topic in topics:
+                    for band in opts["age_bands"]:
+                        for difficulty in expected:
+                            data = self.ai.Criteria(**{**self.data, "subject": subject,
+                                "topic": topic, "age_band": band, "level": opts["levels"][0],
+                                "difficulty": difficulty})
+                            self.ai.validate(area, data)
+        self.post.assert_not_called()
+
+    def test_public_catalog_is_read_only_and_independent_of_ai(self):
+        import asyncio
+        from fastapi import FastAPI
+
+        app = FastAPI()
+        app.include_router(self.ai.router)
+        os.environ["VERIFYD_AI_ASSIGNMENT_DRAFTS_ENABLED"] = "0"
+
+        async def check_routes():
+            transport = self.ai.httpx.ASGITransport(app=app)
+            async with self.ai.httpx.AsyncClient(transport=transport, base_url="http://local.test") as client:
+                for area in ("classroom", "therapy"):
+                    url = f"/trust-voice/learning-catalog/{area}"
+                    result = await client.get(url)
+                    self.assertEqual(result.status_code, 200)
+                    self.assertEqual(result.json(), json.loads(json.dumps(self.ai.learning_catalog(area))))
+                    self.assertEqual((await client.post(url, json={})).status_code, 405)
+                    opts = await client.get(f"/trust-voice/assignment-drafts/options/{area}")
+                    self.assertEqual(opts.status_code, 200)
+                    self.assertFalse(opts.json()["enabled"])
+                    self.assertTrue(opts.json()["curriculum"])
+                self.assertEqual((await client.get("/trust-voice/learning-catalog/unknown")).status_code, 422)
+
+        with patch.object(self.ai, "get_db", side_effect=AssertionError("Catalog queried private data")):
+            asyncio.run(check_routes())
+        self.post.assert_not_called()
+
+    def test_audience_and_difficulty_reach_only_authorized_drafts(self):
+        self.fixture()
+        for area, handler in (("classroom", self.ai.lesson), ("therapy", self.ai.practice)):
+            opts = self.ai.options(area, Response())
+            subject, topics = next(iter(opts["curriculum"].items()))
+            params = dict(self.data, subject=subject, topic=topics[0], level=opts["levels"][-1],
+                          age_band=opts["age_bands"][0])
+            prompts = set()
+            for difficulty in opts["difficulties"]:
+                params["difficulty"] = difficulty
+                result = handler("private", self.ai.Criteria(**params), Response(), "owner")
+                self.assertEqual(set(result), {"title", "instructions"})
+                self.assertIn(f"{subject} · {topics[0]}", result["instructions"])
+                body = self.post.call_args.kwargs["json"]
+                self.assertFalse(body["store"])
+                self.assertEqual(json.loads(body["messages"][1]["content"]), params)
+                prompt = body["messages"][0]["content"]
+                self.assertIn("age_band", prompt)
+                self.assertIn("nonclinical" if area == "therapy" else "grade level", prompt)
+                prompts.add(prompt)
+            self.assertEqual(len(prompts), 4)
+        self.assertEqual(self.post.call_count, 8)
+        legacy = self.ai.Criteria(**dict(self.data, subject="Communication",
+            topic="Making choices", level="Extra support"))
+        messages = self.ai.request_body("therapy", legacy)["messages"]
+        self.assertIn("age-neutral", messages[0]["content"])
+        self.assertNotIn("age_band", json.loads(messages[1]["content"]))
+
+    def test_cross_subjects_and_private_age_inputs_fail_before_quota(self):
+        self.fixture()
+        for area, handler in (("classroom", self.ai.lesson), ("therapy", self.ai.practice)):
+            opts = self.ai.options(area, Response())
+            subject, topics = next(iter(opts["curriculum"].items()))
+            params = dict(self.data, subject=subject, topic=topics[0], level=opts["levels"][0],
+                          age_band=opts["age_bands"][0])
+            cross_topic = next(t for values in opts["subjects"].values() for t in values
+                               if t not in opts["subjects"][subject])
+            for change in ({"age_band": "Sam, age 8"}, {"age_band": ""}, {"topic": cross_topic}):
+                data = self.ai.Criteria(**{**params, **change})
+                with self.assertRaises(HTTPException) as exc:
+                    handler("private", data, Response(), "owner")
+                self.assertEqual(exc.exception.status_code, 422)
+            for change in ({"age_band": 7}, {"rank_points": 5}, {"difficulty": "bonus"}):
+                self.assertRaises(ValidationError, self.ai.Criteria, **{**params, **change})
+        self.post.assert_not_called()
+        self.assertIsNone(self.db.execute(
+            "SELECT name FROM sqlite_master WHERE name='verifyd_assignment_draft_usage'"
+        ).fetchone())
