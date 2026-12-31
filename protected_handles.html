@@ -8,24 +8,47 @@ label{display:block;margin:16px 0;font-weight:600}input,textarea,select,button{f
 button{cursor:pointer;background:#075d53;color:white;border:0;width:auto;margin:4px 6px 4px 0}button:disabled{opacity:.6}
 article{border-top:1px solid #bcccd9;padding:20px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit}
 #notice{position:sticky;bottom:0;background:#e1f6f2;padding:14px;overflow-wrap:anywhere}#notice:empty{display:none}
+#application button{font-weight:650;box-shadow:0 3px 0 #033c35;touch-action:manipulation}
+#application button:enabled:active{transform:translateY(3px);box-shadow:none;background:#033c35}
+#application button:disabled{opacity:1;background:#526779;box-shadow:none;cursor:default}
+#application button[aria-busy=true]{cursor:progress;background:#06473f}
+#application :is(button,input,select,textarea):focus-visible,#receipt:focus{outline:3px solid #98600b;outline-offset:3px}
+#application input:not([type=checkbox]),#application select,#application textarea{display:block;margin-top:7px}
+#application [aria-invalid=true]{border-color:#ae2520;box-shadow:0 0 0 1px #ae2520}
+.field-error{display:block;color:#a11e1a;font-weight:600;margin:-7px 0 16px}
+.feedback{padding:12px 14px;margin:12px 0;border-radius:8px;background:#edf6fa;overflow-wrap:anywhere}
+.feedback:empty{padding:0;margin:0}
+.feedback[data-kind=error]{color:#881c18;background:#fff0ed;border-left:4px solid #ae2520}
+.feedback[data-kind=success]{color:#06473f;background:#e1f6f2;border-left:4px solid #087564}
+#verification{border-top:1px solid #bcccd9;padding-top:16px;margin:20px 0}
+#verification input{max-width:14em;letter-spacing:.16em}
+#submit{width:100%}
+@media(max-width:500px){main{margin:0 auto;border-radius:0}#code{width:100%}}
 [hidden]{display:none!important}button:hover{background:#06473f}button:focus-visible,input:focus-visible{outline:3px solid #c57911}small{display:block;color:#40576a}article{padding:18px 0}article h3{margin:0;color:#08584f;overflow-wrap:anywhere}article p{overflow-wrap:anywhere;margin:6px 0}article button{font-size:15px}details{margin:16px 0}summary{cursor:pointer;font-weight:600}#summary,#info{background:#edf6fa;border-radius:12px;padding:14px}#summary{font-weight:bold}#review button#lock{background:#364960}#review h2{font-size:21px}#audit{overflow-wrap:anywhere}
 </style><main><strong>VeriFYD / Handle</strong><h1 id="title">Request an organization handle</h1>
 <section id="applicant"><p>Only authorized adult representatives may apply. A work email code confirms mailbox access. VeriFYD reviews your authority before activation.</p>
-<form id="application"><label>Requested handle<input name="handle" required pattern="@?[A-Za-z][A-Za-z0-9_]{2,23}" placeholder="@Organization"></label>
-<label>Work email<input name="email" required type="email"></label>
+<form id="application"><label>Requested handle<input name="handle" required pattern="@?[A-Za-z][A-Za-z0-9_]{2,23}" autocapitalize="none" spellcheck="false" placeholder="@Organization"></label>
+<label>Work email<input name="email" required type="email" autocomplete="email" maxlength="254"></label>
 <div id="details">
 <label>Legal organization name<input name="organization" required maxlength="140"></label>
 <label>Organization type<select name="category"><option>Business</option><option>Government</option><option>Education</option><option>Healthcare</option><option>Nonprofit</option><option>Other</option></select></label>
-<label>Official website matching your email domain<input type="url" name="website" required placeholder="https://example.org"></label>
-<label>Your full name<input name="representative" required></label><label>Your role<input name="role" required></label>
-<label>Business phone<input name="phone" type="tel" required></label><label>Country and jurisdiction<input name="jurisdiction" required></label>
-<label>Registration number, if applicable<input name="registration"></label>
+<label>Official website matching your email domain<input type="url" name="website" required maxlength="250" placeholder="https://example.org"></label>
+<label>Your full name<input name="representative" required maxlength="120"></label><label>Your role<input name="role" required maxlength="100"></label>
+<label>Business phone<input name="phone" type="tel" required maxlength="40"></label><label>Country and jurisdiction<input name="jurisdiction" required maxlength="100"></label>
+<label>Registration number, if applicable<input name="registration" maxlength="120"></label>
 <label>Authority and supporting records<textarea rows="5" required name="evidence" maxlength="2500" placeholder="Describe your authorization and include public registry, trademark or agency references."></textarea></label>
 <p>VeriFYD stores your application for administrative review. Do not include personal IDs, credentials, financial details or private document links. For corrections contact support@vfvid.com.</p></div>
 <label><input type="checkbox" name="authorized" required> I am 18 or older and authorized to represent this organization.</label>
+<div id="verification">
 <button type="button" id="code">Send work email code</button>
+<div id="codeStatus" class="feedback" role="status" aria-atomic="true"></div>
 <label>Six-digit code<input name="code" required inputmode="numeric" pattern="[0-9]{6}" autocomplete="one-time-code"></label>
-<button id="submit">Submit for review</button></form></section>
+</div>
+<button type="submit" id="submit">Submit for review</button>
+<div id="submitStatus" class="feedback" role="status" aria-atomic="true"></div>
+</form>
+<div id="receipt" class="feedback" tabindex="-1" hidden></div>
+</section>
 <section id="review" hidden>
 <div id="login">
 <p id="info">Sign in with your reviewer password and a code sent to support@vfvid.com. For your first visit, select setup below.</p>
@@ -46,4 +69,4 @@ article{border-top:1px solid #bcccd9;padding:20px 0}pre{white-space:pre-wrap;ove
 <details><summary>Registry coverage and reservations</summary><p id="feeds"></p><label>Protect another handle<input id="reserve"></label><button id="protect">Reserve name</button></details>
 <p>Check the legal entity and representative independently. Matching email and website domains alone do not prove authority. Treat all submitted links as untrusted.</p>
 <div id="cases"></div><h2>Existing matches for review</h2><p id="audit"></p></div></section>
-<p id="notice" role="status"></p></main><script src="/trust-voice/organization/ui.js?v=3"></script></html>
+<p id="notice" role="status"></p></main><script src="/trust-voice/organization/ui.js?v=4"></script></html>
