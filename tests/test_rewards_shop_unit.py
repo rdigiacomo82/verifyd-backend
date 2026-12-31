@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 from datetime import datetime, timezone
 from cryptography.fernet import Fernet
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 from fastapi import HTTPException
 from pydantic import ValidationError
 if __name__ != "__main__": raise unittest.SkipTest("Standalone rewards shop unit tests")
@@ -15,6 +15,23 @@ sys.modules["database"]=db
 import verifyd_rewards_shop as shop
 
 class Tests(unittest.TestCase):
+    def test_manual_wallet_usage_optional_schema(self):
+        cur=Mock()
+        cur.fetchone.return_value={"holds":None}
+        self.assertEqual(shop._manual_wallet_usage(cur,"owner"),dict(points=0,active=0,recent=0,champions=0))
+        self.assertEqual(cur.execute.call_count,1)
+
+    def test_manual_wallet_usage_owner_scoped(self):
+        cur=Mock()
+        cur.fetchone.side_effect=[{"holds":"vf_wallet_holds"},{"points":300,"active":1,"recent":2,"champions":0}]
+        self.assertEqual(shop._manual_wallet_usage(cur,"owner"),dict(points=300,active=1,recent=2,champions=0))
+        query,args=cur.execute.call_args.args
+        self.assertIn("WHERE owner_id=%s",query)
+        self.assertEqual(args[-1],"owner")
+        self.assertIn("guardian",args[0])
+        self.assertIn("reviewed",args[0])
+        self.assertNotIn("cancelled",args[0])
+
     def test_balance(self):
         self.assertEqual(shop.summarize(500,125,100), dict(points_earned=500,points_reserved=125,
                          points_spent=100,points_used=225,points_available=275))
