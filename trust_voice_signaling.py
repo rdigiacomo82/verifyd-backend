@@ -47,6 +47,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     WebSocket,
     WebSocketDisconnect,
 )
@@ -1671,6 +1672,7 @@ async def signaling_health():
 )
 def request_session_code(
     payload: SessionCodeRequest,
+    request: Request,
 ):
     _require_enabled()
     _secret()
@@ -1696,19 +1698,10 @@ def request_session_code(
     )
 
     if not identity:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": (
-                    "identity_not_found"
-                ),
-                "message": (
-                    "Create a VeriFYD Identity "
-                    "before starting a Trust "
-                    "Voice session."
-                ),
-            },
-        )
+        # Legacy clients treat every 2xx as an OTP challenge. Registration
+        # guidance must never move those clients into the code entry screen.
+        from trust_voice_registration_help import missing_identity_response
+        return missing_identity_response(email, request.client.host if request.client else "")
 
     # Reviewers use an explicitly configured password sign-in. No email code
     # is sent to the review mailbox while that feature is enabled.
