@@ -290,6 +290,12 @@ def _tables(cur):
     return cur.fetchone()
 
 
+def _designated_learner(user):
+    # Preserve the learner boundary even before a pilot enrollment exists or
+    # while the pilot is paused. A cohort entry cannot grant permission.
+    return user in {v.strip() for v in os.getenv("VERIFYD_REWARDS_K12_TEST_IDS", "").split(",") if v.strip()}
+
+
 def _totals(cur, user, member):
     # Preserve released installments, including older receipts without a calendar.
     # Read any existing redemption ledger without creating orders or bonus credits.
@@ -304,7 +310,9 @@ def _totals(cur, user, member):
             or not enrollment["guardian_id"]
         ):
             _reject(403, "guardian_consent_required")
-    if not enrollment and member and member["state"] in ("student", "invited"):
+    if not enrollment and (
+        _designated_learner(user) or (member and member["state"] in ("student", "invited"))
+    ):
         # Do not include adult-only reviewed Therapy receipts for linked learners.
         enrollment = {"consented_at": None}
     awards = verified_awards(cur, user, enrollment)
@@ -378,6 +386,45 @@ def _manual_enabled():
 def _membership(cur, user):
     cur.execute("SELECT * FROM vf_wallet_members WHERE owner_id=%s", (user,))
     return cur.fetchone()
+
+
+def _checkout_usage(cur, user):
+    # The manual wallet also works on installations with no checkout schema.
+    if not _tables(cur)["requests"]:
+        return {"active": 0, "recent": 0}
+    cur.execute(
+        """SELECT COUNT(*) FILTER (WHERE status IN ('requested','approved')) AS active,
+                  COUNT(*) FILTER (WHERE created_at >= NOW()-INTERVAL '24 hours') AS recent
+           FROM verifyd_shop_requests WHERE identity_id=%s""",
+        (user,),
+    )
+    return cur.fetchone()
+
+
+def _checkout_relationship(cur, owner, guardian, *, enrolling=False):
+    """Do not let a pilot allowlist override a guardian or closed membership."""
+    cur.execute("SELECT to_regclass('vf_wallet_members') AS members")
+    if not cur.fetchone()["members"]:
+        return
+    member = _membership(cur, owner)
+    # A pending manual application may obtain its first consent in either
+    # order. Spending remains blocked until the linked membership is active.
+    pending = enrolling and member and member["state"] == "pending" and not member["guardian_id"]
+    if member and not pending and (
+        member["state"] != ("student" if guardian else "adult")
+        or member["guardian_id"] != guardian
+    ):
+        _reject(403, "wallet_relationship_required")
+    if guardian:
+        parent = _membership(cur, guardian)
+        if parent and parent["state"] in ("student", "invited"):
+            _reject(403, "invalid_guardian")
+        cur.execute(
+            "SELECT 1 FROM vf_wallet_members WHERE guardian_id=%s AND state IN ('student','invited')",
+            (owner,),
+        )
+        if cur.fetchone():
+            _reject(403, "guardian_role_conflict")
 
 
 def _queue(cur, user, operator):
@@ -487,6 +534,8 @@ def _enroll(cur, user):
     existing = _membership(cur, user)
     if existing and existing["state"] != "closed":
         return
+    if _checkout_usage(cur, user)["active"]:
+        _reject(409, "checkout_request_pending")
     cur.execute(
         """SELECT count(*) AS n FROM vf_wallet_audit WHERE actor_id=%s
                    AND action='enroll' AND created_at>NOW()-INTERVAL '24 hours'""",
@@ -514,6 +563,10 @@ def _learner(cur, user):
 def _check_relationship(cur, owner, guardian):
     # A reviewed relationship may not override an existing learner restriction.
     _identity(cur, owner)
+    if _designated_learner(owner) and not guardian:
+        _reject(403, "guardian_required")
+    if guardian and _designated_learner(guardian):
+        _reject(403, "invalid_guardian")
     prior = _learner(cur, owner)
     if prior and (
         not guardian
@@ -523,6 +576,13 @@ def _check_relationship(cur, owner, guardian):
     ):
         _reject(403, "prior_consent_required")
     if guardian:
+        if _tables(cur)["k12"]:
+            cur.execute(
+                "SELECT 1 FROM verifyd_shop_k12_enrollment WHERE guardian_id=%s AND revoked_at IS NULL",
+                (owner,),
+            )
+            if cur.fetchone():
+                _reject(403, "guardian_role_conflict")
         _identity(cur, guardian)
         parent = _membership(cur, guardian)
         if _learner(cur, guardian) or (parent and parent["state"] in ("student", "invited")):
@@ -533,6 +593,22 @@ def _check_relationship(cur, owner, guardian):
         )
         if cur.fetchone():
             _reject(403, "guardian_role_conflict")
+
+
+def _close_membership(cur, user, member, action):
+    cur.execute(
+        """UPDATE vf_wallet_holds SET state='cancelled',updated_at=NOW()
+                   WHERE owner_id=%s AND state IN %s RETURNING id""",
+        (member["owner_id"], ACTIVE),
+    )
+    for row in cur.fetchall():
+        _audit(cur, user, row["id"], "release")
+    cur.execute(
+        """UPDATE vf_wallet_members SET state='closed',guardian_id=NULL,updated_at=NOW()
+                   WHERE id=%s""",
+        (member["id"],),
+    )
+    _audit(cur, user, member["id"], action)
 
 
 def _change_access(cur, user, owner, payload, operator):
@@ -572,17 +648,20 @@ def _change_access(cur, user, owner, payload, operator):
             _reject(422, "verification_required")
     else:
         _reject(403, "not_permitted")
-    if state != "closed":
-        _check_relationship(cur, owner, guardian)
     if state == "closed":
-        guardian = None
-        cur.execute(
-            """UPDATE vf_wallet_holds SET state='cancelled',updated_at=NOW()
-                       WHERE owner_id=%s AND state IN %s RETURNING id""",
-            (owner, ACTIVE),
-        )
-        for row in cur.fetchall():
-            _audit(cur, user, row["id"], "release")
+        _close_membership(cur, user, member, action)
+        if action in ("cancel_access", "revoke") and _tables(cur)["requests"]:
+            prior = _learner(cur, owner)
+            if prior and (user == owner or user == prior["guardian_id"]):
+                from verifyd_rewards_shop import _revoke
+
+                _revoke(cur, owner, user)
+            elif _checkout_usage(cur, owner)["active"]:
+                # Adult cancellation is allowed only before operator approval.
+                # Do not turn a membership change into an operator decline.
+                _reject(409, "checkout_request_pending")
+        return
+    _check_relationship(cur, owner, guardian)
     cur.execute(
         """UPDATE vf_wallet_members SET state=%s,guardian_id=%s,updated_at=NOW()
                    WHERE id=%s""",
@@ -610,7 +689,7 @@ def _reserve(cur, user, payload):
     _check_relationship(cur, user, member["guardian_id"])
     cur.execute(
         """SELECT count(*) FILTER (WHERE state IN %s) AS open_count,
-                   count(*) FILTER (WHERE created_at>NOW()-INTERVAL '24 hours') AS recent,
+                   count(*) FILTER (WHERE created_at>=NOW()-INTERVAL '24 hours') AS recent,
                    bool_or(item_id=%s AND state IN %s) AS same_item
                    FROM vf_wallet_holds WHERE owner_id=%s""",
         (ACTIVE, item, ACTIVE, user),
@@ -618,7 +697,10 @@ def _reserve(cur, user, payload):
     limits = cur.fetchone()
     if limits["same_item"]:
         _reject(409, "already_reserved")
-    if limits["open_count"] >= 3 or limits["recent"] >= 3:
+    checkout = _checkout_usage(cur, user)
+    if checkout["active"]:
+        _reject(409, "checkout_request_pending")
+    if limits["open_count"] >= 3 or limits["recent"] + checkout["recent"] >= 3:
         _reject(429, "daily_request_limit")
     balance, champ = _totals(cur, user, member)
     if balance["points_available"] < PRICES[item]:
@@ -736,6 +818,11 @@ def wallet_action(
         if action in ("adult", "link", "consent", "cancel_access", "revoke", "reject_access"):
             # Avoid races assigning the same person as both learner and guardian.
             cur.execute("SELECT pg_advisory_xact_lock(hashtext('vf:wallet:relationships'))")
+        # Checkout takes the identity lock before the shared credit lock. Keep
+        # that order for withdrawals that also restore checkout stock.
+        cur.execute("SELECT id FROM verifyd_identities WHERE id=%s FOR NO KEY UPDATE", (owner,))
+        if not cur.fetchone():
+            _reject(404, "unavailable")
         credits.lock(cur, owner)
         actor = _identity(cur, user)
         operator = _is_operator(cur, actor)

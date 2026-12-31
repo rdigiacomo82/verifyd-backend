@@ -19,6 +19,7 @@ from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Re
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from database import get_db
 import trust_point_credits as credits
+import verifyd_shared_wallet as manual_wallet
 
 router = APIRouter(prefix="/shop", tags=["VeriFYD Rewards Shop"])
 FLAG = "VERIFYD_REWARDS_SHOP_ENABLED"
@@ -483,7 +484,6 @@ def _manual_wallet_usage(cur, user):
 
 def balance(cur,user):
     _lock_user(cur,user)
-    credits.lock(cur,user)
     enrollment=_access(cur,user)
     awards=verified_awards(cur,user,enrollment)
     sync_champion(cur,user,awards)
@@ -554,6 +554,7 @@ def _lock_user(cur, user):
     row = cur.fetchone()
     if not row or row["status"] != "active" or row["email_verified"] is not True:
         fail(401,"session_required")
+    credits.lock(cur, user)
 
 
 def _enrollment(cur,user):
@@ -573,9 +574,11 @@ def _access(cur,user):
         guardian=cur.fetchone()
         if not guardian or guardian["status"] != "active" or guardian["email_verified"] is not True:
             fail(403,"guardian_consent_required")
+        manual_wallet._checkout_relationship(cur, user, enrollment["guardian_id"])
         return enrollment
     if not _eligible(user):
         fail(403,"rewards_shop_pilot_only")
+    manual_wallet._checkout_relationship(cur, user, None)
     return None
 
 
@@ -823,13 +826,10 @@ def submit(payload: Cart, response: Response, background_tasks: BackgroundTasks,
         # Rate-limit even cancelled requests; otherwise a learner could repeatedly
         # reserve/cancel, hoard inventory and generate support mail. Safe replay
         # returned above, so it does not consume a new allowance.
-        cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests
-            WHERE identity_id=%s AND created_at >= NOW()-INTERVAL '24 hours'""",(user,))
-        if cur.fetchone()["n"]+manual["recent"]>=3:fail(409,"daily_request_limit")
+        checkout=manual_wallet._checkout_usage(cur,user)
+        if checkout["recent"]+manual["recent"]>=3:fail(409,"daily_request_limit")
         # Limit outstanding requests, including approved, to avoid hoarding stock.
-        cur.execute("""SELECT COUNT(*) AS n FROM verifyd_shop_requests WHERE identity_id=%s
-                       AND status IN ('requested','approved')""",(user,))
-        if cur.fetchone()["n"] >= 3:
+        if checkout["active"] >= 3:
             fail(409,"pending_request_limit")
         snapshots = []
         for sku,qty in lines.items():
@@ -865,8 +865,9 @@ def transition(cur, rid, actor, target, owner_only):
     if owner_only:
         _lock_user(cur,user)
     else:
-        cur.execute("SELECT id FROM verifyd_identities WHERE id=%s FOR UPDATE",(user,))
+        cur.execute("SELECT id FROM verifyd_identities WHERE id=%s FOR NO KEY UPDATE",(user,))
         if not cur.fetchone(): fail(404,"request_not_found")
+        credits.lock(cur, user)
     cur.execute("SELECT * FROM verifyd_shop_requests WHERE request_id=%s FOR UPDATE",(rid,))
     row=cur.fetchone()
     if target in {"approved","fulfilled"}:
@@ -906,7 +907,17 @@ def cancel(rid: uuid.UUID, response: Response, authorization: str | None = Heade
     with get_db() as conn:
         cur=conn.cursor()
         row=transition(cur,str(rid),user,"cancelled",True)
-        return dict(request=_receipt(row),balance=balance(cur,user))
+        # A legacy mixed membership can lose balance access after checkout.
+        # Commit the owner's authorized cancellation without exposing totals.
+        try:
+            updated_balance=balance(cur,user)
+        except HTTPException as exc:
+            if exc.status_code != 403 or not isinstance(exc.detail,dict) or exc.detail.get("error") not in {
+                    "wallet_relationship_required", "guardian_role_conflict",
+                    "invalid_guardian", "guardian_consent_required"}:
+                raise
+            return dict(request=_receipt(row))
+        return dict(request=_receipt(row),balance=updated_balance)
 
 
 class Review(Strict):
@@ -1011,8 +1022,12 @@ def enroll(payload: Enrollment,response: Response,authorization: str | None = He
         fail(403,"fictional_cohort_required")
     with get_db() as conn:
         cur=conn.cursor()
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('vf:wallet:relationships'))")
         _lock_user(cur,payload.learner_id)
         _lock_user(cur,payload.guardian_id)
+        manual_wallet._checkout_relationship(cur, payload.learner_id, payload.guardian_id, enrolling=True)
+        if _manual_wallet_usage(cur, payload.learner_id)["active"]:
+            fail(409,"manual_wallet_request_pending")
         # Do not convert an adult pilot with any previous shop activity.
         cur.execute("SELECT 1 FROM verifyd_shop_requests WHERE identity_id=%s UNION ALL SELECT 1 FROM verifyd_shop_champion_weeks WHERE identity_id=%s LIMIT 1",(payload.learner_id,payload.learner_id))
         if cur.fetchone():fail(409,"prior_shop_activity")
@@ -1100,8 +1115,9 @@ def guardian_decline(learner: str,rid: uuid.UUID,response: Response,authorizatio
         return {"request":_receipt(transition(cur,str(rid),guardian,"declined",False))}
 
 
-def _revoke(cur,learner,actor):
-    cur.execute("UPDATE verifyd_shop_k12_enrollment SET revoked_at=COALESCE(revoked_at,NOW()) WHERE identity_id=%s",(learner,))
+def _release_requests(cur,learner,actor):
+    # Both withdrawal routes hold the owner and credit locks. Release all
+    # reservations, protected addresses and pending alerts in that transaction.
     cur.execute("SELECT request_id FROM verifyd_shop_requests WHERE identity_id=%s AND status IN ('requested','approved') ORDER BY request_id",(learner,))
     pending=cur.fetchall()
     # Lock all involved stock in SKU order before releasing any of it.
@@ -1110,7 +1126,20 @@ def _revoke(cur,learner,actor):
        WHERE r.identity_id=%s AND r.status IN ('requested','approved')) ORDER BY sku FOR UPDATE""",(learner,))
     cur.fetchall()
     for row in pending:transition(cur,row["request_id"],actor,"declined",False)
-    return {"state":"revoked","released_requests":len(pending)}
+    return len(pending)
+
+
+def _revoke(cur,learner,actor):
+    cur.execute("""UPDATE verifyd_shop_k12_enrollment SET revoked_at=COALESCE(revoked_at,NOW())
+                   WHERE identity_id=%s RETURNING guardian_id""",(learner,))
+    guardian=cur.fetchone()["guardian_id"]
+    cur.execute("SELECT to_regclass('vf_wallet_members') AS members")
+    if cur.fetchone()["members"]:
+        member=manual_wallet._membership(cur, learner)
+        if member and member["state"] in ("invited","student") and (
+                actor == learner or member["guardian_id"] == guardian):
+            manual_wallet._close_membership(cur, actor, member, "revoke")
+    return {"state":"revoked","released_requests":_release_requests(cur,learner,actor)}
 
 
 @router.post("/k12/opt-out")
