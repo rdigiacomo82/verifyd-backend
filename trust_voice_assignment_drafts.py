@@ -1,4 +1,4 @@
-"""Adult-only, opt-in draft generator. Neither saves nor assigns content."""
+"""Adult-only, opt-in draft generator. Only private draft keys persist. Never assigns content."""
 import json
 import os
 import re
@@ -10,11 +10,13 @@ from fastapi import APIRouter, Header, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from database import get_db
+from learning_reviews import remember_generated, router as grading_router
 from learning_games import router as learning_games_router
 from verifyd_learning import POINTS, audience_bands, curriculum, learning_catalog
 
 router = APIRouter(prefix="/trust-voice", tags=["Assignment drafts"])
 router.include_router(learning_games_router)
+router.include_router(grading_router)
 LEGACY_SUBJECTS = {
     "classroom": {
         "Math": ["Fractions", "Equivalent fractions", "Adding fractions", "Decimals", "Multiplication", "Division", "Percentages", "Geometry", "Algebra", "Number lines", "Place value", "Addition", "Subtraction", "Ratios", "Probability", "Area and perimeter", "Measurement", "Patterns", "Data and graphs", "Negative numbers"],
@@ -204,7 +206,9 @@ def request_body(area, criteria):
               "hint per item and a memorable takeaway. Keep every prompt self-contained or supply a passage "
               "in the big idea. Multiple choice must include A) ... B) ... C) ... inline with one valid choice. "
               "Use one line per field. No numbering, markdown, angle brackets, links, citations, grades, "
-              "answer keys or points. No unsafe tasks, private information, diagnosis, medical advice or requests "
+              "answer keys or points in visible content. Only in each separate private_answer field, "
+              "give a concise answer (letter for choices), or just ? for written, ambiguous, "
+              "subjective, reflective or clinical prompts. No unsafe tasks, private information, diagnosis, medical advice or requests "
               "for personal experiences. Limit each label to 45 characters, each prompt to 240, each hint to 100, "
               "each other section to 450. Keep it accessible and concise.")
     def record(properties):
@@ -213,7 +217,7 @@ def request_body(area, criteria):
 
     string = {"type":"string"}
     schema = record({**{name:string for name in SECTIONS},
-                     "items":{"type":"array","items":record({"question":string,"hint":string})}})
+                     "items":{"type":"array","items":record({"question":string,"hint":string,"private_answer":string})}})
     return {"model":"gpt-5.4-mini", "store":False, "max_completion_tokens":1100 + 125*criteria.count,
             "messages":[{"role":"system","content":prompt},
                         {"role":"user","content":json.dumps(criteria.model_dump(exclude_none=True))}],
@@ -278,11 +282,22 @@ def generate(area, group, data, response, auth):
         choice=result.json()["choices"][0]
         if choice["finish_reason"]!="stop" or choice["message"].get("refusal"):
             raise ValueError()
-        draft=render(json.loads(choice["message"]["content"]),data)
+        output=json.loads(choice["message"]["content"])
+        private = [row.pop("private_answer", None) for row in output["items"]]
+        draft=render(output,data)
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError):
         raise HTTPException(503,"Could not generate a draft. Your existing work is unchanged.") from None
     if authorize(area,group,auth)!=user:
         raise HTTPException(403,"Access changed.")
+    # Never embed a proposed key in the authoring response or learner content.
+    if all(isinstance(v, str) and 0 < len(v.strip()) <= 500 and len(v.splitlines()) == 1
+           for v in private):
+        try:
+            remember_generated(user,area,group,draft["instructions"],private)
+        except Exception:
+            # A cache miss must not discard a completed draft or cause another paid request.
+            import logging
+            logging.getLogger(__name__).warning("Private key unavailable. Manual approval still available.")
     return draft
 
 
