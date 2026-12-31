@@ -106,7 +106,7 @@ function ShopSession({identityKey,token,apiBase,profileOnly,onOptOut}) {
       if(!live.current||generation.current!==g)return;
       if(e.status===409||e.status===422){
         pending.current=null;
-        setNotice(e.message==="insufficient_points"?"Not enough available points.":e.message==="product_unavailable"?"One or more items are no longer available.":e.message==="champion_milestone_locked"?"The Champion milestone is not yet unlocked.":e.message==="daily_request_limit"?"Daily request limit reached. Try again after 24 hours.":e.message==="one_champion_reward_per_request"?"Request a Champion game set on its own.":"Request could not be accepted. Check your balance and try again.");
+        setNotice(e.message==="insufficient_points"?"Not enough available points.":e.message==="product_unavailable"?"One or more items are no longer available.":e.message==="champion_milestone_locked"?"The Champion milestone is not yet unlocked.":e.message==="manual_wallet_request_pending"?"A previous reward request is still reserved in your wallet. Resolve it before creating another checkout request.":e.message==="daily_request_limit"?"Daily request limit reached. Try again after 24 hours.":e.message==="one_champion_reward_per_request"?"Request a Champion game set on its own.":"Request could not be accepted. Check your balance and try again.");
         await refresh();
       }else{
         // Keep exact key and cart. Retrying can only return existing receipt or create once.
