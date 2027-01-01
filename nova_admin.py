@@ -92,7 +92,8 @@ def pending():
 def send_code():
     # The existing sender rate limits this purpose separately from Handle review.
     from trust_voice_handle_registration import _send_challenge
-    return _send_challenge("support@vfvid.com", _OWNER, "nova-code", "owner")
+    from trust_voice_admin import dashboard_review_email
+    return _send_challenge(dashboard_review_email(), _OWNER, "nova-code", "owner")
 
 
 def _digest(token):

@@ -386,7 +386,7 @@ def decide(applicant_id:str,payload:Decision,authorization:Optional[str]=Header(
         return _record_decision(conn.cursor(), user, applicant_id, payload)
 
 
-def _record_decision(cur, user, applicant_id, payload, submitted_at=None):
+def _record_decision(cur, user, applicant_id, payload, submitted_at=None, reviewer_email=None):
     # Both channels share status transitions, self-review protection, audit and notice.
     _admin(user)
     if applicant_id==user:
@@ -395,13 +395,15 @@ def _record_decision(cur, user, applicant_id, payload, submitted_at=None):
         raise HTTPException(422,detail={'error':'independent_verification_required'})
     if payload.action in ('reject','revoke') and len(payload.reason.strip())<3:
         raise HTTPException(422,detail={'error':'reason_required'})
-    cur.execute('''SELECT a.status,a.submitted_at,i.email_verified,i.status AS account_status
+    cur.execute('''SELECT a.status,a.submitted_at,i.email_lower,i.email_verified,i.status AS account_status
         FROM verifyd_therapy_professional_applications a
         JOIN verifyd_identities i ON i.id=a.identity_id
         WHERE a.identity_id=%s FOR UPDATE''',(applicant_id,))
     prior=cur.fetchone()
     if not prior:
         raise HTTPException(404,detail={'error':'application_not_found'})
+    if reviewer_email and prior['email_lower'] == reviewer_email:
+        raise HTTPException(403, detail={'error': 'self_approval_prohibited'})
     if submitted_at is not None and _display(prior)['submitted_at'] != submitted_at:
         raise HTTPException(409, detail={'error': 'application_changed'})
     state=prior['status']

@@ -1,5 +1,6 @@
 """Owner dashboard access for existing, independent Therapy reviewers only."""
 import hashlib
+import os
 import re
 import secrets
 from typing import Literal
@@ -12,7 +13,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from database import get_db
 from legacy_security import matches_otp
-from trust_voice_admin import _require_admin
+from trust_voice_admin import _require_admin, dashboard_review_email
 
 _HEADERS = {"Cache-Control": "private, no-store", "Pragma": "no-cache"}
 _PREFIX = "therapy-review:"
@@ -69,8 +70,17 @@ def _digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _destination(person):
+    # A dashboard alias is only a delivery preference for a pre-authorized owner.
+    # It never adds an ID to the allowlist or reroutes independent reviewers.
+    owner = os.getenv("VERIFYD_DASHBOARD_THERAPY_REVIEWER", "").strip()
+    if owner and owner == person["handle"]:
+        return dashboard_review_email()
+    return person["email_lower"]
+
+
 def _binding(person):
-    return _digest(person["email_lower"] + "\n" + person["handle"])
+    return _digest(person["email_lower"] + "\n" + person["handle"] + "\n" + _destination(person))
 
 
 def _eligible(cur):
@@ -97,8 +107,8 @@ def reviewers():
     # Only the fixed, verified destinations may receive a challenge.
     with get_db() as conn:
         people = _eligible(conn.cursor())
-    return {"reviewers": [{"handle": p["handle"], "email_hint": p["email_lower"][:1]
-                           + "•••@" + p["email_lower"].split("@")[1]} for p in people]}
+    return {"reviewers": [{"handle": p["handle"], "email_hint": _destination(p)[:1]
+                           + "•••@" + _destination(p).split("@")[1]} for p in people]}
 
 
 @router.post("/code")
@@ -106,7 +116,7 @@ def send_code(data: Reviewer):
     from trust_voice_handle_registration import _send_challenge
     with get_db() as conn:
         person = _find(conn.cursor(), data.handle)
-    return _send_challenge(person["email_lower"], _PREFIX + person["id"],
+    return _send_challenge(_destination(person), _PREFIX + person["id"],
                            "therapy-code", _binding(person))
 
 
@@ -146,7 +156,7 @@ def _actor(cur, token):
                 WHERE id=%s AND status='active' AND email_verified=TRUE FOR SHARE""", (actor,))
             person = cur.fetchone()
             if person and row["handle_lower"] == _binding(person):
-                return actor
+                return actor, _destination(person)
     raise HTTPException(403, "Verify the reviewer again.")
 
 
@@ -154,7 +164,7 @@ def _actor(cur, token):
 def lock(token: str = Header("", alias=_SESSION)):
     with get_db() as conn:
         cur = conn.cursor()
-        actor = _actor(cur, token)
+        actor, destination = _actor(cur, token)
         cur.execute("DELETE FROM verifyd_handle_challenges WHERE owner_key=%s", (_PREFIX + actor,))
     return {"locked": True}
 
@@ -165,15 +175,20 @@ def pending(token: str = Header("", alias=_SESSION)):
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        actor = _actor(cur, token)
-        cur.execute("""SELECT a.identity_id,i.handle,i.display_name AS account_name,
+        actor, destination = _actor(cur, token)
+        cur.execute("""SELECT a.identity_id,i.email_lower,i.handle,i.display_name AS account_name,
             i.status AS account_status,i.email_verified,a.display_name,a.professional_role,
             a.specialty,a.organization,a.license_jurisdiction,a.licensing_board,
             a.license_number,a.npi,a.status,a.submitted_at
             FROM verifyd_therapy_professional_applications a
             JOIN verifyd_identities i ON i.id=a.identity_id
             WHERE a.status='pending' ORDER BY a.submitted_at,a.identity_id""")
-        rows = [dict(_display(r), can_review=r["identity_id"] != actor) for r in cur.fetchall()]
+        rows = []
+        for record in cur.fetchall():
+            row = _display(record)
+            email = row.pop("email_lower")
+            row["can_review"] = row["identity_id"] != actor and email != destination
+            rows.append(row)
     return {"applications": rows, "total": len(rows)}
 
 
@@ -183,11 +198,11 @@ def decide(data: Resolution, token: str = Header("", alias=_SESSION)):
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        actor = _actor(cur, token)
+        actor, destination = _actor(cur, token)
         if not data.confirmed:
             raise HTTPException(422, "Confirm your decision.")
         approve = data.action == "approve"
         payload = Decision(action=data.action, credential_verified=approve and data.credential_verified,
                            adult_test_only_confirmed=approve and data.adult_test_only_confirmed,
                            reason="" if approve else data.reason)
-        return _record_decision(cur, actor, data.identity_id, payload, data.submitted_at)
+        return _record_decision(cur, actor, data.identity_id, payload, data.submitted_at, destination)

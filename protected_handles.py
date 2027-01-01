@@ -164,9 +164,11 @@ def reviewer(x_verifyd_admin_key: str = Header(default="",alias="X-VeriFYD-Admin
     raise HTTPException(401,"Check your reviewer password or use initial setup.")
 
 @router.post("/review-code",dependencies=[Depends(reviewer)])
-def review_code():
+def review_code(x_verifyd_admin_key: str = Header(default="", alias="X-VeriFYD-Admin-Key")):
     from trust_voice_handle_registration import _send_challenge
-    return _send_challenge(SUPPORT,"org-review:owner","org-review","owner")
+    from trust_voice_admin import dashboard_review_email
+    recipient = dashboard_review_email() if isinstance(x_verifyd_admin_key, str) and x_verifyd_admin_key else SUPPORT
+    return _send_challenge(recipient,"org-review:owner","org-review","owner")
 
 class ReviewCode(BaseModel):
     code: str = Field(pattern=r"^[0-9]{6}$")
