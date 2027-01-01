@@ -340,6 +340,16 @@ def _review_counts(cur):
     queues = {}
     for n, (app, name, _) in enumerate(sources):
         queues.setdefault(app, {})[name] = results.get(f"q{n}")
+    from admin_review_trials import enabled as trials_enabled
+    if trials_enabled():
+        cur.execute("SELECT to_regclass('public.verifyd_dashboard_trials') AS installed")
+        if cur.fetchone()["installed"]:
+            cur.execute("SELECT product FROM verifyd_dashboard_trials WHERE status='pending'")
+            for row in cur.fetchall():
+                product = row["product"]
+                key = {"therapy":"professionals","handle":"organizations"}.get(product)
+                if key and queues.get(product,{}).get(key) is not None:
+                    queues[product][key] += 1
     counts, incomplete = {}, []
     for app, items in queues.items():
         known = [value for value in items.values() if value is not None]

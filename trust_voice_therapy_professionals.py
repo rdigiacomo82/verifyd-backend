@@ -28,13 +28,32 @@ from pydantic import BaseModel, Field
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 
+def approval_mail_enabled(automatic=False):
+    mode = os.getenv("VERIFYD_THERAPY_APPROVAL_EMAIL", "").strip().lower()
+    return screening.enabled() and (mode == "all" or (mode == "manual" and not automatic))
+
+
 async def _retry_alerts():
     from therapy_review_alerts import deliver
+    import admin_review_trials as trials
+    initialized = False
     while True:
+        try:
+            if trials.enabled():
+                if not initialized:
+                    await asyncio.to_thread(trials.start)
+                    initialized = True
+                else:
+                    await asyncio.to_thread(trials.deliver)
+        except Exception:
+            logging.getLogger(__name__).warning("Dashboard test initialization or mail retry unavailable")
         await asyncio.sleep(120)
         try:
             await asyncio.to_thread(_schema)
             await asyncio.to_thread(deliver)
+            if approval_mail_enabled():
+                from therapy_approval_mail import deliver as deliver_approvals
+                await asyncio.to_thread(deliver_approvals)
         except Exception:
             logging.getLogger(__name__).warning("Therapy reminder retry unavailable")
 
@@ -146,6 +165,9 @@ def _schema():
             if screening.enabled():
                 from therapy_review_alerts import schema as alert_schema
                 alert_schema(cur)
+                if approval_mail_enabled():
+                    from therapy_approval_mail import schema as approval_schema
+                    approval_schema(cur)
         _READY = True
 
 
@@ -391,6 +413,9 @@ def apply(payload: Application, authorization: Optional[str] = Header(default=No
             VALUES (%s,%s,'submitted')""",(notice,user))
         if validate:
             if screening.finish(cur,user,payload,submission["submitted_at"],result):
+                if approval_mail_enabled(automatic=True) and background_tasks is not None:
+                    from therapy_approval_mail import deliver as deliver_approvals
+                    background_tasks.add_task(deliver_approvals)
                 return {"status":"approved","message":"Professional verification approved for adult testing only."}
             enqueue(cur,user,notice)
     if validate:
@@ -449,15 +474,20 @@ def admin_applications(status:Literal['pending','approved','rejected','revoked',
 
 
 @router.post('/admin/applications/{applicant_id}/decision')
-def decide(applicant_id:str,payload:Decision,authorization:Optional[str]=Header(default=None)):
+def decide(applicant_id:str,payload:Decision,authorization:Optional[str]=Header(default=None),
+           background_tasks: BackgroundTasks = None):
     user=_auth(authorization)
     _admin(user)
     _schema()
     with get_db() as conn:
-        return _record_decision(conn.cursor(), user, applicant_id, payload)
+        result = _record_decision(conn.cursor(), user, applicant_id, payload)
+    if background_tasks is not None and result.get("applicant_email") == "queued":
+        from therapy_approval_mail import deliver
+        background_tasks.add_task(deliver)
+    return result
 
 
-def _record_decision(cur, user, applicant_id, payload, submitted_at=None, reviewer_email=None):
+def _record_decision(cur, user, applicant_id, payload, submitted_at=None, reviewer_email=None, *, automatic=False):
     # Both channels share status transitions, self-review protection, audit and notice.
     _admin(user)
     if applicant_id==user:
@@ -502,9 +532,14 @@ def _record_decision(cur, user, applicant_id, payload, submitted_at=None, review
          reason,credential_check_attested)
         VALUES(%s,%s,%s,%s,%s,%s,%s)''',
         (str(uuid.uuid4()),applicant_id,user,state,new,reason,payload.credential_verified))
+    notice_id = str(uuid.uuid4())
     cur.execute('''INSERT INTO verifyd_therapy_professional_notices(notice_id,identity_id,kind)
-        VALUES (%s,%s,%s)''',(str(uuid.uuid4()),applicant_id,new))
-    return {'status':new,'applicant_id':applicant_id,'notification_created':True,
+        VALUES (%s,%s,%s)''',(notice_id,applicant_id,new))
+    extra = {}
+    if new == 'approved' and approval_mail_enabled(automatic):
+        from therapy_approval_mail import enqueue
+        extra["applicant_email"] = "queued" if enqueue(cur,applicant_id,notice_id) else "skipped"
+    return {**extra,'status':new,'applicant_id':applicant_id,'notification_created':True,
             'practice_enabled':os.getenv('VERIFYD_CIRCLE_THERAPY_PRACTICE_ENABLED','0').strip().lower() in _YES}
 
 
