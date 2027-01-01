@@ -21,6 +21,7 @@ from typing import Literal, Optional
 from trust_voice_school_enrollment_access import in_enrollment_scope
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
+from psycopg2.errors import ForeignKeyViolation
 from database import get_db, is_valid_email
 from trust_voice_identity import _validate_handle
 from trust_voice_school_safety_training import _actor, _audit
@@ -310,10 +311,13 @@ def get_managed_roster_settings(school_id: str, authorization: Optional[str] = H
         cur.execute("""SELECT school_code,handle_style FROM verifyd_safety_managed_roster_settings
             WHERE school_id=%s""", (school_id,))
         config = cur.fetchone()
-        cur.execute("SELECT COUNT(*) AS n FROM verifyd_safety_managed_students WHERE school_id=%s", (school_id,))
-        count = int(cur.fetchone()["n"])
+        cur.execute("""SELECT COUNT(*) AS total,
+            COUNT(*) FILTER (WHERE enrollment_status='staged') AS staged
+            FROM verifyd_safety_managed_students WHERE school_id=%s""", (school_id,))
+        counts = cur.fetchone()
     return {"ok": True, "school_managed_enrollment": True, "configured": bool(config),
-            "config": dict(config) if config else None, "staged_count": count,
+            "config": dict(config) if config else None, "staged_count": int(counts["staged"]),
+            "roster_count": int(counts["total"]), "settings_locked": bool(counts["total"]),
             "identities_created": 0, "guardian_access_granted": False}
 
 
@@ -461,6 +465,10 @@ def commit_managed_roster(school_id: str, payload: ManagedRosterCommit,
                     raise HTTPException(409, detail={"error": "roster_changed_since_preview_repreview"})
                 skipped += 1
                 continue
+            # Another administrator discarded the record that this preview
+            # identified as existing. Do not silently stage it a second time.
+            if row.get("action") == "already_staged":
+                raise HTTPException(409, detail={"error": "roster_changed_since_preview_repreview"})
             cur.execute("""SELECT 1 FROM verifyd_identities WHERE handle_lower=%s
                     UNION SELECT 1 FROM verifyd_safety_managed_students
                     WHERE handle_lower=%s LIMIT 1""",
@@ -714,10 +722,18 @@ def discard_unapproved_managed_student(school_id: str, local_ref: str,
         record = cur.fetchone()
         if not record:
             raise HTTPException(404, detail={"error": "staged_student_not_found"})
-        if record["student_identity_id"] or record["enrollment_status"] != "staged":
+        if record["student_identity_id"] is not None or record["enrollment_status"] != "staged":
             raise HTTPException(409, detail={"error": "approved_student_use_authorized_roster_deactivation"})
-        cur.execute("""DELETE FROM verifyd_safety_managed_students
+        # Only the unverified contact fields imported with a pending row belong
+        # to this discard. A linked family record or evidence must prevent it.
+        cur.execute("""DELETE FROM verifyd_safety_managed_student_contacts
             WHERE school_id=%s AND local_ref=%s""", (school_id, ref))
+        try:
+            cur.execute("""DELETE FROM verifyd_safety_managed_students
+                WHERE school_id=%s AND local_ref=%s""", (school_id, ref))
+        except ForeignKeyViolation:
+            # Let get_db roll back both statements, including the contact fields.
+            raise HTTPException(409, detail={"error": "student_has_linked_records_review_before_discard"}) from None
         _audit(cur, school_id, str(actor["id"]), "managed_staged_student_discarded", ref)
     return {"ok": True, "staged_record_removed": True,
             "global_verifyd_account_deleted": False,
@@ -778,21 +794,27 @@ def update_school_student_contact_fields(school_id:str,local_ref:str,
             WHERE school_id=%s AND local_ref=%s""",(school_id,ref))
         if not cur.fetchone():
             raise HTTPException(404,detail={"error":"school_student_not_found"})
-        values=[getattr(payload,k) for k in SchoolStudentContacts.model_fields]
-        cur.execute("""INSERT INTO verifyd_safety_managed_student_contacts
+        # PATCH must distinguish an omitted field from an explicit clear.
+        fields=("student_email","student_phone","primary_guardian_email",
+                "primary_guardian_phone","backup_guardian_email","backup_guardian_phone")
+        if not payload.model_fields_set.intersection(fields):
+            raise HTTPException(422,detail={"error":"select_contact_fields_to_update"})
+        values=[getattr(payload,k) for k in fields]
+        provided=[k in payload.model_fields_set for k in fields]
+        cur.execute("""INSERT INTO verifyd_safety_managed_student_contacts AS saved
            (school_id,local_ref,student_email,student_phone,
             primary_guardian_email,primary_guardian_phone,
             backup_guardian_email,backup_guardian_phone,last_recorded_by)
            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)
            ON CONFLICT(school_id,local_ref) DO UPDATE SET
-            student_email=EXCLUDED.student_email,
-            student_phone=EXCLUDED.student_phone,
-            primary_guardian_email=EXCLUDED.primary_guardian_email,
-            primary_guardian_phone=EXCLUDED.primary_guardian_phone,
-            backup_guardian_email=EXCLUDED.backup_guardian_email,
-            backup_guardian_phone=EXCLUDED.backup_guardian_phone,
+            student_email=CASE WHEN %s THEN EXCLUDED.student_email ELSE saved.student_email END,
+            student_phone=CASE WHEN %s THEN EXCLUDED.student_phone ELSE saved.student_phone END,
+            primary_guardian_email=CASE WHEN %s THEN EXCLUDED.primary_guardian_email ELSE saved.primary_guardian_email END,
+            primary_guardian_phone=CASE WHEN %s THEN EXCLUDED.primary_guardian_phone ELSE saved.primary_guardian_phone END,
+            backup_guardian_email=CASE WHEN %s THEN EXCLUDED.backup_guardian_email ELSE saved.backup_guardian_email END,
+            backup_guardian_phone=CASE WHEN %s THEN EXCLUDED.backup_guardian_phone ELSE saved.backup_guardian_phone END,
             last_recorded_by=EXCLUDED.last_recorded_by,updated_at=NOW()""",
-           (school_id,ref,*values,str(actor["id"])))
+           (school_id,ref,*values,str(actor["id"]),*provided))
         _audit(cur,school_id,str(actor["id"]),"school_contact_details_recorded",ref)
     return {"ok":True,"local_ref":ref,"contact_details_saved":True,
        "verified_guardian_relationship":False,

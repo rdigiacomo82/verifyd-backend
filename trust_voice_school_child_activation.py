@@ -238,11 +238,14 @@ def _notify_parent_after_approval(school_id:str, request_ids:list[str]):
         "subject":"VeriFYD Safety — school verification completed; parent action needed",
         "html":("<p>Your school, <strong>"+school+"</strong>, has verified the "
           "guardian relationship for these requested child handles: "+handles+".</p>"
-          "<p><strong>Your next step:</strong> sign in to "
-          '<a href="https://vfvid.com/voice">VeriFYD Circle</a>, open VeriFYD Safety, '
-          "then select the approved children and request a fresh parent activation code.</p>"
-          "<p>Approval does not activate a child account. The parent must complete "
-          "the separate confirmation step. Emergency delivery is not enabled.</p>"
+          "<p>Sign in to "
+          '<a href="https://vfvid.com/Safety">VeriFYD Safety</a> with the guardian account '
+          "that submitted the request.</p>"
+          "<ol><li>Under <strong>Parent / Guardian setup</strong>, choose <strong>Open family tools</strong>.</li>"
+          "<li>Go to <strong>My children</strong> and open <strong>Additional enrollment tools</strong>.</li>"
+          "<li>Open the child registration section to <strong>check earlier requests</strong>.</li>"
+          "<li>Select the approved children, request a parent activation code and enter it in Safety to confirm.</li></ol>"
+          "<p>Your child’s account stays inactive until you confirm. Emergency delivery is not enabled.</p>"
           "<p>If you did not submit these requests, contact the school directly.</p>")
     })
     with get_db() as conn:
@@ -437,7 +440,8 @@ def request_activation_code(authorization:Optional[str]=Header(default=None)):
                      "subject":"VeriFYD Safety supervised child activation code",
                      "html":"<p>Your one-time school-supervised child activation code is <strong>"+
                          html.escape(code)+"</strong>.</p><p>It expires in 10 minutes. "+
-                         "Do not share it. This code cannot sign you into VeriFYD Circle.</p>"})
+                         "Enter it only in the child activation form in VeriFYD Safety. "
+                         "Do not share it or use it as a sign-in code.</p>"})
     if not delivered:
         with get_db() as conn:
             conn.cursor().execute("DELETE FROM verifyd_safety_child_activation_codes WHERE guardian_id=%s AND code_hash=%s",

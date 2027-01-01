@@ -114,8 +114,9 @@ def _collect_rows(table_rows, *, source="Roster", locations=None, separators=Non
             raise ValueError(f"{location} is missing {', '.join(missing)}. Complete the row or remove it.")
         if not SAFE_REF.fullmatch(row["local_ref"]):
             raise ValueError(f"{location} has an invalid student ID. Use 3–64 letters, numbers, underscores or hyphens.")
-        if any(len(row[k])>80 for k in ("first_name","last_name")):
-            raise ValueError(f"{location} has a student name longer than 80 characters.")
+        # Match the managed roster preview so a bad row is identified in the source document.
+        if any(len(row[k])>60 for k in ("first_name","last_name")):
+            raise ValueError(f"{location} has a first or last name longer than 60 characters.")
         parsed.append({field:row.get(field,"") for field in COLUMNS})
         if len(parsed)>_MAX_STUDENTS:
             raise ValueError("roster_too_large_split_into_files")
@@ -133,6 +134,8 @@ def _docx_rows(raw):
         parsed=_collect_rows(([cell.text for cell in row.cells] for row in table.rows),
                              source=f"Word table {number}")
         rows.extend(parsed)
+        if len(rows)>_MAX_STUDENTS:
+            raise ValueError("roster_too_large_split_into_files")
     return rows
 
 

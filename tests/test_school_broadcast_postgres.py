@@ -259,6 +259,79 @@ class Integration(unittest.TestCase):
             self.assertTrue(m.release_coordination('a',next_alert,m.Confirm(confirmed=True),'t2')['coordination_released'])
             self.assertTrue(m.coordinate('a',next_alert,m.Confirm(confirmed=True),'p')['coordination_accepted'])
 
+    def test_unavailable_lead_concurrent_backups_and_staff_follow_up(self):
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        spec = importlib.util.spec_from_file_location("reach_pg_under_test", ROOT / "trust_voice_safety_reach.py")
+        reach = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reach)
+        with patch.dict(os.environ, {"VERIFYD_SAFETY_BROADCAST_EXTENSIONS_ENABLED":"true"}), patch.dict(sys.modules, {
+            "database": stub(get_db=self.db),
+            "trust_voice_school_broadcasts": m,
+            "trust_voice_school_safety_training": stub(_actor=m._actor, _audit=m._audit),
+            "trust_voice_school_safety_consents": stub(POLICY_VERSION=m.POLICY_VERSION),
+        }):
+            self.rows("UPDATE verifyd_safety_training_members SET response_accepted_at=NOW() WHERE school_id='a' AND identity_id IN ('t','t2')")
+            self.authorise()
+            backups = ("t", "t2")
+            policy = m.BroadcastResponsePolicy(enabled=True, delay_seconds=120,
+                responder_ids=list(backups), independently_verified=True)
+            m.save_response_team("a", policy, "p")
+            first, second = [self.send("p", "staff")["alert_id"] for _ in range(2)]
+            for incident in (first, second):
+                m.coordinate("a", incident, m.Confirm(confirmed=True), "p")
+            m.ack_for("a", "a1", first)
+
+            def pending(who):
+                response = reach.staff_follow_up("a", first, who)
+                self.assertIn("no-store", response.headers["Cache-Control"])
+                data = json.loads(response.body)
+                self.assertEqual(data["count"], 2)
+                self.assertEqual([x["handle"] for x in data["staff"]], list(backups))
+                self.assertTrue(all(set(x) == {"display_name", "handle"} for x in data["staff"]))
+
+            def request(who):
+                alert = next(x for x in m.read_for("a", who)["alerts"] if x["alert_id"] == first)
+                return m.BackupTakeover(confirmed=True, lead_unavailable=True,
+                                         takeover_version=alert["takeover_version"])
+
+            pending("p")
+            for who in backups:
+                self.denied(404, reach.staff_follow_up, "a", first, who)
+            requests = {who:request(who) for who in backups}
+            barrier = Barrier(2, timeout=10)
+
+            def compete(who):
+                barrier.wait()
+                try:
+                    result = m.take_over_coordination("a", first, requests[who], who)
+                    self.assertFalse(result["notifications_sent"])
+                    return 200
+                except HTTPException as exc:
+                    return exc.status_code
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = dict(zip(backups, pool.map(compete, backups)))
+            self.assertEqual(sorted(results.values()), [200,409])
+            winner, other = sorted(backups, key=results.get)
+            pending(winner)
+            self.denied(404, reach.staff_follow_up, "a", first, other)
+            self.denied(404, reach.staff_follow_up, "a", second, winner)
+            self.denied(409, m.take_over_coordination, "a", first, requests[winner], winner)
+            self.denied(409, m.take_over_coordination, "a", second, requests[other], other)
+            # A separately reviewed handoff immediately removes the prior response lead's access.
+            m.take_over_coordination("a", first, request(other), other)
+            self.denied(404, reach.staff_follow_up, "a", first, winner)
+            pending(other)
+            m.all_clear("a", first, m.AllClear(client_id=uuid.uuid4(), hold_confirmed=True),
+                        BackgroundTasks(), "p")
+            self.denied(404, reach.staff_follow_up, "a", first, "p")
+            untouched = self.rows("SELECT coordinator_id,closed_at FROM verifyd_safety_broadcasts WHERE alert_id=%s", (second,))
+            self.assertEqual(untouched, [{"coordinator_id":"p","closed_at":None}])
+            m.notify_identity_push.assert_not_called()
+
     def test_supervised_student_and_guardian_receive_without_adult_privileges(self):
         self.authorise()
         self.assertEqual(m.read_for('a','s')['role'],'student')
