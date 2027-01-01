@@ -11,6 +11,9 @@ a separately verified, short-lived reviewer session bound to a vetted identity.
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
+import logging
 import os
 import re
 import threading
@@ -18,13 +21,37 @@ import uuid
 from datetime import datetime
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
+import therapy_screening as screening
 from pydantic import BaseModel, Field
 
 from database import get_db
 from trust_voice_messages import _identity_from_bearer
 
-router = APIRouter(prefix='/trust-voice/therapy-professionals', tags=['Therapy Professional Registration'])
+async def _retry_alerts():
+    from therapy_review_alerts import deliver
+    while True:
+        await asyncio.sleep(120)
+        try:
+            await asyncio.to_thread(_schema)
+            await asyncio.to_thread(deliver)
+        except Exception:
+            logging.getLogger(__name__).warning("Therapy reminder retry unavailable")
+
+
+@asynccontextmanager
+async def _lifespan(app):
+    worker = asyncio.create_task(_retry_alerts()) if enabled() and screening.enabled() else None
+    try:
+        yield
+    finally:
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
+router = APIRouter(prefix='/trust-voice/therapy-professionals',
+                   tags=['Therapy Professional Registration'], lifespan=_lifespan)
 _LOCK = threading.Lock()
 _READY = False
 _YES = ('1', 'true', 'yes', 'on')
@@ -115,6 +142,10 @@ def _schema():
             )''')
             cur.execute('''CREATE INDEX IF NOT EXISTS idx_therapy_pro_notices_unread
                 ON verifyd_therapy_professional_notices(identity_id,created_at DESC)''')
+            screening.schema(cur)
+            if screening.enabled():
+                from therapy_review_alerts import schema as alert_schema
+                alert_schema(cur)
         _READY = True
 
 
@@ -144,6 +175,8 @@ def professional_status(identity_id):
             JOIN verifyd_identities i ON i.id=a.identity_id
             WHERE a.identity_id=%s''', (identity_id,))
         result = cur.fetchone()
+        if result and result["status"] == "approved" and screening.expired(cur, identity_id):
+            return "revoked"
     if result and (result['account_status']!='active' or not result['email_verified']):
         return 'revoked'  # fail closed when account verification is lost
     return result['status'] if result else None
@@ -231,17 +264,21 @@ def _npi_result(data, number, name):
 @router.post('/check-npi')
 def check_npi(payload: NpiCheck, authorization: Optional[str] = Header(default=None)):
     """Advisory public-directory comparison only. Never changes access or stores a result."""
-    import httpx
     from fastapi.responses import JSONResponse
 
     user = _auth(authorization)
     if not re.fullmatch('[0-9]{10}', payload.npi) or len(payload.display_name.strip()) < 2:
         raise HTTPException(422, detail={'error':'invalid_registry_input'})
     _npi_limit(user)
-    status = 'unavailable'
+    status = _npi_result(_registry_lookup(payload.npi), payload.npi, payload.display_name)
+    return JSONResponse({'status':status}, headers={'Cache-Control':'no-store'})
+
+
+def _registry_lookup(number):
+    import httpx
     try:
         with httpx.stream('GET', 'https://npiregistry.cms.hhs.gov/api/',
-                          params={'version':'2.1', 'number':payload.npi},
+                          params={'version':'2.1', 'number':number},
                           follow_redirects=False, timeout=5.0) as response:
             if response.status_code == 200:
                 import json
@@ -251,10 +288,10 @@ def check_npi(payload: NpiCheck, authorization: Optional[str] = Header(default=N
                         break
                     buf.extend(chunk)
                 else:
-                    status = _npi_result(json.loads(buf), payload.npi, payload.display_name)
+                    return json.loads(buf)
     except (httpx.HTTPError, ValueError, RecursionError):
         pass
-    return JSONResponse({'status':status}, headers={'Cache-Control':'no-store'})
+    return None
 
 
 @router.get('/me')
@@ -268,6 +305,8 @@ def my_application(authorization: Optional[str] = Header(default=None)):
             submitted_at,updated_at,reviewed_at,review_note
             FROM verifyd_therapy_professional_applications WHERE identity_id=%s''',(user,))
         application = _display(cur.fetchone())
+        if application and application["status"] == "approved" and screening.expired(cur, user):
+            application.update(status="revoked",review_note="License verification expired. Contact support for a new review.")
         cur.execute('''SELECT COUNT(*) AS n FROM verifyd_therapy_professional_notices
             WHERE identity_id=%s AND read_at IS NULL''', (user,))
         unread = int(cur.fetchone()['n'])
@@ -278,19 +317,40 @@ def my_application(authorization: Optional[str] = Header(default=None)):
 
 
 @router.post('/apply', status_code=202)
-def apply(payload: Application, authorization: Optional[str] = Header(default=None)):
+def apply(payload: Application, authorization: Optional[str] = Header(default=None),
+          background_tasks: BackgroundTasks = None):
     user = _auth(authorization)
     if not (payload.adult_attestation and payload.no_patient_data_acknowledgment
             and payload.truthful_information_acknowledgment):
         raise HTTPException(422,detail={'error':'application_attestations_required'})
-    if payload.npi and not re.fullmatch(r'\d{10}',payload.npi):
+    if payload.npi and not re.fullmatch(r'[0-9]{10}',payload.npi):
         raise HTTPException(422,detail={'error':'invalid_npi_format'})
     license_number=payload.license_number.strip()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.\- /#]{2,79}', license_number):
         raise HTTPException(422,detail={'error':'invalid_license_number_format'})
     _schema()
+    validate = screening.enabled()
+    if validate:
+        from therapy_review_alerts import deliver, enqueue
+        # Only submit a public number for verified, eligible accounts.
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("""SELECT i.status,i.email_verified,a.status AS prior FROM verifyd_identities i
+                LEFT JOIN verifyd_therapy_professional_applications a ON a.identity_id=i.id
+                WHERE i.id=%s""", (user,))
+            check = cur.fetchone()
+        if not check or check["status"]!="active":
+            raise HTTPException(401,detail={"error":"session_required"})
+        if not check["email_verified"]:
+            raise HTTPException(403,detail={"error":"email_verification_required"})
+        if check["prior"] not in (None,"rejected"):
+            raise HTTPException(409,detail={"error":"application_already_exists","status":check["prior"]})
+        result = screening.screen(user,payload)
     with get_db() as conn:
         cur=conn.cursor()
+        if validate:
+            # Serialize submissions through duplicate detection, never during network calls.
+            cur.execute("SELECT pg_advisory_xact_lock(541821531)")
         cur.execute('''SELECT status,email_verified FROM verifyd_identities
             WHERE id=%s FOR UPDATE''',(user,))
         account=cur.fetchone()
@@ -322,11 +382,22 @@ def apply(payload: Application, authorization: Optional[str] = Header(default=No
                 status='pending',submitted_at=NOW(),updated_at=NOW(),
                 reviewed_by=NULL,reviewed_at=NULL,review_note=''
             WHERE verifyd_therapy_professional_applications.status='rejected'
-            RETURNING identity_id''',values)
-        if not cur.fetchone():
+            RETURNING identity_id,submitted_at''',values)
+        submission=cur.fetchone()
+        if not submission:
             raise HTTPException(409,detail={'error':'application_already_exists'})
-        cur.execute('''INSERT INTO verifyd_therapy_professional_notices(notice_id,identity_id,kind)
-            VALUES (%s,%s,'submitted')''',(str(uuid.uuid4()),user))
+        notice = str(uuid.uuid4())
+        cur.execute("""INSERT INTO verifyd_therapy_professional_notices(notice_id,identity_id,kind)
+            VALUES (%s,%s,'submitted')""",(notice,user))
+        if validate:
+            if screening.finish(cur,user,payload,submission["submitted_at"],result):
+                return {"status":"approved","message":"Professional verification approved for adult testing only."}
+            enqueue(cur,user,notice)
+    if validate:
+        if background_tasks is not None:
+            background_tasks.add_task(deliver)
+        else:
+            deliver()
     return {'status':'pending','message':'Submitted for manual professional review. No patient data may be entered.'}
 
 

@@ -284,6 +284,11 @@ def notify(rid):
             conn.cursor().execute("UPDATE vf_org_requests SET notified=true WHERE id=%s",(rid,))
     return bool(accepted)
 
+def _identity_conflict(cur,name,email):
+    cur.execute("SELECT 1 FROM verifyd_identities WHERE handle_lower=%s OR email_lower IN (%s,%s)",
+                (name,email,"handle-only:"+hashlib.sha256(email.encode()).hexdigest()))
+    return bool(cur.fetchone())
+
 def activate(cur,name,email):
     from trust_voice_identity import _now_iso,_handle_history_reserved,_school_managed_handle_reserved
     cur.execute("""SELECT id FROM vf_org_requests WHERE name=%s AND email=%s
@@ -291,9 +296,7 @@ def activate(cur,name,email):
     row=cur.fetchone()
     if not row or _handle_history_reserved(cur,name) or _school_managed_handle_reserved(cur,name):
         raise HTTPException(409,"No eligible approval for this name and address.")
-    cur.execute("SELECT 1 FROM verifyd_identities WHERE handle_lower=%s OR email_lower IN (%s,%s)",
-                (name,email,"handle-only:"+hashlib.sha256(email.encode()).hexdigest()))
-    if cur.fetchone():
+    if _identity_conflict(cur,name,email):
         raise HTTPException(409,"Existing account or reservation. Contact support. No account was changed.")
     display="VeriFYD" if name=="verifyd" else name
     uid="vfyd_usr_"+uuid.uuid4().hex
@@ -353,7 +356,18 @@ def submit(data: Proof):
 def cases():
     with get_db() as conn:
         cur=conn.cursor()
-        cur.execute("SELECT id,name,email,evidence,state,notified FROM vf_org_requests ORDER BY created DESC")
+        # A hint only. Recheck all conflicts inside the decision transaction.
+        cur.execute("""SELECT r.id,r.name,r.email,r.evidence,r.state,r.notified,
+            CASE WHEN r.state<>'pending' THEN NULL
+              WHEN EXISTS (SELECT 1 FROM verifyd_identities i
+                  WHERE i.email_lower IN (r.email,
+                    'handle-only:' || encode(sha256(convert_to(r.email,'UTF8')),'hex'))) THEN 'email'
+              WHEN EXISTS (SELECT 1 FROM verifyd_identities i
+                  WHERE i.handle_lower=r.name) THEN 'handle'
+              WHEN EXISTS (SELECT 1 FROM vf_org_requests other
+                  WHERE other.name=r.name AND other.state IN ('active','approved')) THEN 'reserved'
+            END AS approval_block
+            FROM vf_org_requests r ORDER BY r.created DESC""")
         rows=cur.fetchall()
         cur.execute("SELECT count(*) AS n FROM vf_org_names")
         total=cur.fetchone()['n']
@@ -399,8 +413,7 @@ def decide(data: Decision):
             organization_name(name,row["email"])
             if _school_managed_handle_reserved(cur,name) or _handle_history_reserved(cur,name):
                 raise HTTPException(409,"Protected by another reservation.")
-            cur.execute("SELECT 1 FROM verifyd_identities WHERE handle_lower=%s OR email_lower=%s",(name,row["email"]))
-            if cur.fetchone():
+            if _identity_conflict(cur,name,row["email"]):
                 raise HTTPException(409,"Existing identity requires separate review.")
             cur.execute("SELECT 1 FROM vf_org_requests WHERE name=%s AND state IN ('active','approved')",(name,))
             if cur.fetchone():
