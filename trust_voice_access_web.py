@@ -45,3 +45,9 @@ def browser_vera_v2():
 def browser_access_v2():
     """Offer a camera alignment step without changing the v1 passkey flow."""
     return _javascript("access-v2.js")
+
+
+@router.get("/v3/vera.js")
+def browser_vera_v3():
+    """Serve current Safety help while preserving existing client integrity pins."""
+    return _javascript("vera-v3.js")
