@@ -224,14 +224,19 @@ def update_token(body: UpdateToken, grant: Optional[str] = Header(None, alias=_G
     # All Clear may have reached the server before iOS woke the app with the update token.
     if ended and changed:
         _safe_send(installation, key, "end")
+    if ended:
+        return _reply(registered=True, ended=True, ended_at=int(item["ended"]))
     return _reply(registered=True, ended=ended)
 
 
 def _payload(item, event, now):
     test = bool(item["is_test"])
+    # ActivityKit orders pushes by send time. A delayed or rotated token
+    # must never give an old All Clear a fresh minute on the Lock Screen.
     stamp = max(now, item["started"] + int(event == "end"))
+    event_time = int(item["ended"]) if event == "end" else stamp
     aps = {"timestamp": stamp, "event": event,
-           "content-state": {"phase": "active" if event == "start" else "all_clear", "sentAt": stamp}}
+           "content-state": {"phase": "active" if event == "start" else "all_clear", "sentAt": event_time}}
     if event == "start":
         aps["attributes-type"] = "SafetyActivityAttributes"
         aps["attributes"] = {"key": str(item["activity_key"]), "isTest": test}
@@ -242,7 +247,7 @@ def _payload(item, event, now):
         aps["alert"] = ({"title": "TEST ONLY · Safety", "body": "This is a private test. No school alert was sent."}
                         if test else {"title": "Safety alert", "body": "Open Safety for current instructions."})
     else:
-        aps["dismissal-date"] = stamp + 60
+        aps["dismissal-date"] = event_time + 60
     return {"aps": aps}
 
 
