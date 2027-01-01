@@ -245,7 +245,7 @@ def _notify_parent_after_approval(school_id:str, request_ids:list[str]):
           "<li>Go to <strong>My children</strong> and open <strong>Additional enrollment tools</strong>.</li>"
           "<li>Open the child registration section to <strong>check earlier requests</strong>.</li>"
           "<li>Select the approved children, request a parent activation code and enter it in Safety to confirm.</li></ol>"
-          "<p>Your child’s account stays inactive until you confirm. Emergency delivery is not enabled.</p>"
+          "<p>A parent must complete this confirmation before the child’s account can be activated. Emergency delivery is not enabled.</p>"
           "<p>If you did not submit these requests, contact the school directly.</p>")
     })
     with get_db() as conn:
