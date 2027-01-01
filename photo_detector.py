@@ -467,7 +467,8 @@ def _convert_heic_to_jpg(image_path: str) -> str:
     if ext not in ('.heic', '.heif'):
         return image_path  # not HEIC, nothing to do
 
-    tmp_jpg = _tf.mktemp(suffix='.jpg')
+    with _tf.NamedTemporaryFile(suffix='.jpg', delete=False) as _jpg_file:
+        tmp_jpg = _jpg_file.name
 
     # Method 1: ffmpeg (fastest, already on the server)
     try:

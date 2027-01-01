@@ -83,14 +83,15 @@ def _extract_photo_frames(image_path: str, n_crops: int = 4) -> list:
     Returns list of base64-encoded JPEG strings.
     """
     frames = []
+    _heic_tmp_fe = None
     try:
         # HEIC conversion for frame extraction — cv2 and GPT both need JPEG
-        _heic_tmp_fe = None
         _fe_ext = os.path.splitext(image_path)[1].lower()
         if _fe_ext in ('.heic', '.heif'):
             try:
                 import subprocess as _sp, tempfile as _tf2
-                _tmp = _tf2.mktemp(suffix='.jpg')
+                with _tf2.NamedTemporaryFile(suffix='.jpg', delete=False) as _jpg_file:
+                    _tmp = _heic_tmp_fe = _jpg_file.name
                 # Try ffmpeg first (fastest)
                 _r = _sp.run(['ffmpeg', '-y', '-i', image_path, '-q:v', '2', _tmp],
                              capture_output=True, timeout=30)
@@ -146,13 +147,19 @@ def _extract_photo_frames(image_path: str, n_crops: int = 4) -> list:
             frames.append(base64.b64encode(cbuf.tobytes()).decode("utf-8"))
 
         log.info("photo_detection: extracted %d frames/crops from %s", len(frames), image_path)
-        if _heic_tmp_fe and os.path.exists(_heic_tmp_fe):
-            os.remove(_heic_tmp_fe)
         return frames
 
     except Exception as e:
         log.error("photo_detection: frame extraction error: %s", e)
         return []
+    finally:
+        if _heic_tmp_fe:
+            try:
+                os.remove(_heic_tmp_fe)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                log.warning("photo_detection: temporary conversion cleanup failed")
 
 
 # ─────────────────────────────────────────────────────────────
