@@ -191,6 +191,11 @@ def pending(token: str = Header("", alias=_SESSION), background_tasks: Backgroun
             row["can_review"] = row["identity_id"] != actor and email != destination
             rows.append(row)
         extra = screening.dashboard(cur, actor, rows) if screening.enabled() else {}
+        from admin_review_trials import card
+        from trust_voice_therapy_professionals import approval_mail_enabled
+        if approval_mail_enabled():
+            extra["approval_email"] = True
+        rows = card(cur,"therapy") + rows
     if extra and background_tasks is not None:
         from therapy_review_alerts import deliver
         background_tasks.add_task(deliver)
@@ -219,7 +224,7 @@ def cancel_preverification(data: screening.Cancellation, token: str = Header("",
 
 
 @router.post("/decision")
-def decide(data: Resolution, token: str = Header("", alias=_SESSION)):
+def decide(data: Resolution, token: str = Header("", alias=_SESSION), background_tasks: BackgroundTasks = None):
     from trust_voice_therapy_professionals import _schema, _record_decision, Decision
     _schema()
     with get_db() as conn:
@@ -231,4 +236,20 @@ def decide(data: Resolution, token: str = Header("", alias=_SESSION)):
         payload = Decision(action=data.action, credential_verified=approve and data.credential_verified,
                            adult_test_only_confirmed=approve and data.adult_test_only_confirmed,
                            reason="" if approve else data.reason)
-        return _record_decision(cur, actor, data.identity_id, payload, data.submitted_at, destination)
+        from admin_review_trials import THERAPY, record, delivery_status
+        if data.identity_id == THERAPY:
+            if approve and not (data.credential_verified and data.adult_test_only_confirmed):
+                raise HTTPException(422, "Confirm both test acknowledgments.")
+            if not approve and len(data.reason.strip()) < 3:
+                raise HTTPException(422, "Provide a test reason.")
+            status = record(cur,"therapy",actor,data.action,data.submitted_at)
+            result = None
+        else:
+            result = _record_decision(cur, actor, data.identity_id, payload, data.submitted_at, destination)
+    if result is None:
+        return {"status":status,"applicant_id":THERAPY,"notification_created":False,
+                "applicant_email":delivery_status("therapy"),"is_test":True}
+    if background_tasks is not None and result.get("applicant_email") == "queued":
+        from therapy_approval_mail import deliver
+        background_tasks.add_task(deliver)
+    return result

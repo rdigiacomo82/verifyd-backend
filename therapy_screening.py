@@ -214,7 +214,7 @@ def finish(cur, user, app, submitted_at, result):
                     decision = Decision(action="approve",credential_verified=c["license_confirmed"],
                         adult_test_only_confirmed=c["adult_test_only_confirmed"],
                         reason="Automatic approval following independent identity and board verification and a matching NPI check.")
-                    _record_decision(cur, actor, user, decision, submitted_at.isoformat(), _destination(reviewer))
+                    _record_decision(cur, actor, user, decision, submitted_at.isoformat(), _destination(reviewer), automatic=True)
                     result, approved = 'approved', True
             else:
                 result = 'verification_changed'

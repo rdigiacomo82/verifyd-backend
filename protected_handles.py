@@ -368,7 +368,9 @@ def cases():
                   WHERE other.name=r.name AND other.state IN ('active','approved')) THEN 'reserved'
             END AS approval_block
             FROM vf_org_requests r ORDER BY r.created DESC""")
-        rows=cur.fetchall()
+        from admin_review_trials import card
+        rows=list(cur.fetchall())
+        rows=card(cur,"handle")+rows
         cur.execute("SELECT count(*) AS n FROM vf_org_names")
         total=cur.fetchone()['n']
         cur.execute("SELECT source,entries,updated::text AS updated FROM vf_org_updates ORDER BY source")
@@ -385,6 +387,14 @@ class Decision(BaseModel):
 @router.post("/decision",dependencies=[Depends(owner)])
 def decide(data: Decision):
     action,rid=data.action,data.target
+    from admin_review_trials import HANDLE, record, delivery_status
+    if rid==HANDLE:
+        with get_db() as conn:
+            record(conn.cursor(),"handle","org-review:owner",action)
+        mail=delivery_status("handle")
+        return {"message":"TEST decision saved. No account or handle changed. " +
+                ("Test email accepted by the provider." if mail=="accepted" else "Test email queued."),
+                "applicant_email":mail}
     with get_db() as conn:
         cur=conn.cursor()
         if action=="reserve":
