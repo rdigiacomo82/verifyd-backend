@@ -8,6 +8,9 @@ on:
       - 'requirements.txt'
       - '.github/workflows/circle-apple-iap.yml'
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   apple-iap:
     runs-on: ubuntu-latest

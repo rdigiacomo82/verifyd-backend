@@ -8,6 +8,9 @@ on:
       - 'main.py'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   therapy-pilot:
     runs-on: ubuntu-latest

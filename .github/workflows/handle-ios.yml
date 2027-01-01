@@ -4,6 +4,9 @@ on:
     paths:
       - 'ios/Handle/**'
       - '.github/workflows/handle-ios.yml'
+permissions:
+  contents: read
+
 jobs:
   simulator:
     runs-on: macos-15-intel

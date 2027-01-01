@@ -8,6 +8,9 @@ on:
       - '.github/workflows/docs-bulk-auth.yml'
   push:
     branches: [codex/docs-bulk-intake-20261206]
+permissions:
+  contents: read
+
 jobs:
   postgres:
     runs-on: ubuntu-latest

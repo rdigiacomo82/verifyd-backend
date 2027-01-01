@@ -18,6 +18,9 @@ on:
       - 'tests/test_account_erasure_pg.py'
       - 'tests/test_circle_apple_deletion_intake.py'
   workflow_dispatch:
+permissions:
+  contents: read
+
 jobs:
   verified-deletion-intake:
     runs-on: ubuntu-latest

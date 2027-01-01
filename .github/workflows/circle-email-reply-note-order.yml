@@ -10,6 +10,9 @@ on:
       - 'trust_voice_circle_email.py'
       - 'tests/test_circle_email_outbound_reply_note_order.py'
       - '.github/workflows/circle-email-reply-note-order.yml'
+permissions:
+  contents: read
+
 jobs:
   reply-note-order:
     runs-on: ubuntu-latest

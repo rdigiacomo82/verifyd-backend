@@ -14,6 +14,9 @@ on:
       - 'main.py'
       - 'tests/test_therapy_professional_registration_postgres.py'
       - '.github/workflows/therapy-professional-approval.yml'
+permissions:
+  contents: read
+
 jobs:
   adult-professional-registration:
     runs-on: ubuntu-latest

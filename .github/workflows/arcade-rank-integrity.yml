@@ -18,6 +18,9 @@ on:
       - 'main.py'
       - 'tests/test_arcade_ranked_postgres.py'
       - '.github/workflows/arcade-rank-integrity.yml'
+permissions:
+  contents: read
+
 jobs:
   rank:
     runs-on: ubuntu-latest

@@ -12,6 +12,9 @@ on:
       - 'trust_voice_circle_email_inbound.py'
       - 'tests/test_trust_voice_circle_email_resend_apex.py'
       - '.github/workflows/resend-apex-inbound-tests.yml'
+permissions:
+  contents: read
+
 jobs:
   gated-route:
     runs-on: ubuntu-latest

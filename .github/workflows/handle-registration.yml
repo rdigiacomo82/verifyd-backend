@@ -5,6 +5,9 @@ on:
       - 'trust_voice_handle_registration.py'
       - 'tests/test_handle_registration_postgres.py'
       - '.github/workflows/handle-registration.yml'
+permissions:
+  contents: read
+
 jobs:
   postgres:
     runs-on: ubuntu-latest

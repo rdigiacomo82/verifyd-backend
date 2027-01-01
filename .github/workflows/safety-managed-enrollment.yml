@@ -6,6 +6,9 @@ on:
       - 'trust_voice_school_comms_setup.py'
       - 'test_safety_managed_enrollment_intercom_isolated.py'
       - '.github/workflows/safety-managed-enrollment.yml'
+permissions:
+  contents: read
+
 jobs:
   isolated-policy:
     runs-on: ubuntu-latest
