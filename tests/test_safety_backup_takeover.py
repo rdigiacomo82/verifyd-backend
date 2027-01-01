@@ -87,6 +87,7 @@ class BackupTakeoverTest(unittest.TestCase):
             spec.loader.exec_module(b)
         b.schema = Mock()
         b.enabled = b.extensions_enabled = b.acknowledged = lambda *_: True
+        self.readiness_details = b.readiness_details
         b.classrooms = b.backup_settings = b.readiness_details = Mock(return_value=None)
         app = FastAPI()
         app.include_router(b.router)
@@ -104,6 +105,68 @@ class BackupTakeoverTest(unittest.TestCase):
     def take(self, user="alt", alert="a", path=BASE, **changes):
         return self.client.post(f"{path}/{alert}/coordination/takeover",
             headers={"Authorization":user}, json={**self.payload, **changes})
+
+    def test_live_incidents_stay_visible_ahead_of_newer_all_clears(self):
+        self.db.execute("UPDATE verifyd_safety_broadcasts SET created_at=datetime('now', '-1 hour')")
+        self.db.executemany("""
+            INSERT INTO verifyd_safety_broadcasts
+                (alert_id, school_id, sender_id, category, audience, instructions, created_at)
+            VALUES (?, 's', 'lead', 'all_clear', 'staff', 'TEST', datetime('now'))
+            """, [(f'clear-{i}',) for i in range(50)])
+        self.db.execute("""
+            INSERT INTO verifyd_safety_broadcast_recipients(alert_id, recipient_id, role_kind)
+            SELECT alert_id, 'teacher', 'staff' FROM verifyd_safety_broadcasts WHERE category='all_clear'
+            """)
+        for user in ("lead", "teacher"):
+            with self.subTest(user=user):
+                response = self.client.get(BASE, headers={"Authorization":user})
+                self.assertEqual(response.status_code, 200, response.text)
+                items = response.json()["alerts"]
+                self.assertEqual(len(items), 50)
+                self.assertEqual({item["alert_id"] for item in items[:2]}, {"a", "b"})
+                self.assertTrue(all(item["category"] == "all_clear" for item in items[2:]))
+
+    def test_verified_backup_count_does_not_change_existing_send_or_clear_gate(self):
+        self.db.executescript("""
+            CREATE TABLE verifyd_safety_school_applications(school_id,status,reviewed_by);
+            CREATE TABLE verifyd_safety_live_school_activation(school_id,active);
+            CREATE TABLE verifyd_safety_staff_operational_ack(school_id,principal_id,policy_version,revoked_at);
+            INSERT INTO verifyd_safety_school_applications VALUES('s','approved','reviewed');
+            INSERT INTO verifyd_safety_staff_operational_ack
+                VALUES ('s','lead','2026-12-01.staff-operational.v1',NULL);
+        """)
+        spec = importlib.util.spec_from_file_location("readiness_fixture", ROOT / "trust_voice_school_principal_alerts.py")
+        principal = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {
+            spec.name:principal,
+            "database": NS(get_db=lambda:self.db),
+            "trust_voice_school_safety_training": NS(_actor=None, _audit=None,
+                _school_response_authorized=None, _school_response_recipients=None),
+            "trust_voice_school_safety_registration": NS(_application_schema=None),
+            "trust_voice_school_incident_chat": NS(_live_allowed_in_cursor=None),
+            "trust_voice_school_safety_consents": NS(_school_accepted=lambda *_:True),
+            "trust_voice_push": NS(notify_identity_push=self.push, _enabled=lambda:True, _configured=lambda:True),
+            "safety_attention_policy": NS(attention_schools=lambda:set(), attention_enabled=None),
+        }):
+            spec.loader.exec_module(principal)
+            principal._automatic_enabled = lambda:True
+            self.b._readiness = principal._readiness
+            self.b.readiness_details = self.readiness_details
+            self.b._auto_ready = principal._auto_ready
+            cur = self.db.cursor()
+            for verified in (True, False, True):
+                self.db.execute("UPDATE verifyd_identities SET email_verified=? WHERE id='deputy'", (verified,))
+                with self.subTest(verified=verified):
+                    status = principal._readiness(cur,"s")
+                    self.assertEqual(status["accepted_backups"], 1)
+                    self.assertEqual(status["verified_backups"], int(verified))
+                    self.assertTrue(principal._auto_ready(cur,"s"))
+                    summary = self.client.get(BASE, headers={"Authorization":"lead"}).json()
+                    self.assertTrue(summary["send_enabled"])
+                    self.assertEqual(summary["readiness"]["accepted_administrators"], int(verified))
+                    self.assertEqual(summary["readiness"]["warnings"], [] if verified else ["no_verified_administrator"])
+                    response = self.client.get(BASE, headers={"Authorization":"deputy"})
+                    self.assertEqual(response.status_code, 200 if verified else 403)
 
     def test_selected_backup_only_for_chosen_incident(self):
         before = self.snapshot("alt","b")
