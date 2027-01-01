@@ -127,6 +127,19 @@ def _notify_operator(receipt: str):
         log.warning("Account deletion operator notification unavailable")
 
 
+def _require_owner_transfer(identity_id):
+    """An active system owner must transfer duties before account deletion."""
+    keys = ("VERIFYD_SAFETY_TRAINING_OPERATOR_IDS",
+            "VERIFYD_ACCOUNT_DELETION_OPERATOR_IDS")
+    protected = {value.strip() for key in keys
+                 for value in os.getenv(key, "").split(",") if value.strip()}
+    if str(identity_id) in protected:
+        raise HTTPException(409, detail={
+            "error": "owner_transfer_required",
+            "message": "Transfer system-owner responsibilities through the authorized operator before deleting this account. Contact support@vfvid.com to arrange account deletion. No account data has been deleted."
+        })
+
+
 @router.post("/account-deletion",status_code=202)
 def create_deletion_request(payload: DeleteRequest,
                             authorization: Optional[str] = Header(default=None),
@@ -134,6 +147,7 @@ def create_deletion_request(payload: DeleteRequest,
     actor = _actor(authorization)
     _require_intake_ready()
     identity_id = str(actor["id"])
+    _require_owner_transfer(identity_id)
     if os.getenv('VERIFYD_ACCOUNT_ERASURE_IMMEDIATE', '').lower() in {'1','true','yes','on'}:
         return _erase_now(actor, background_tasks)
     _schema()
@@ -280,6 +294,7 @@ def _erase_now(actor, background_tasks=None):
         locked = cur.fetchone()
         if not locked or locked['status'] != 'active':
             raise HTTPException(401, detail={'message':'This account is no longer active.'})
+        _require_owner_transfer(str(locked['id']))
         placeholder = erase_in_transaction(cur, dict(locked))
         # Resolve the earlier manual request without leaving the deleted identity
         # in the receipt ledger. Nothing is marked completed before erasure.
