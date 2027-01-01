@@ -15,6 +15,7 @@ from nova_alerts import _send
 
 THERAPY = "test_therapy_review_01"
 HANDLE = "test_handle_review_01"
+TEST_HANDLES = {"therapy": "TherapyReviewQA", "handle": "dbdhandleqa"}
 _IDS = {"therapy": THERAPY, "handle": HANDLE}
 log = logging.getLogger(__name__)
 
@@ -92,14 +93,14 @@ def card(cur, product):
     if not x:
         return []
     if product == "therapy":
-        return [dict(identity_id=THERAPY,handle="TherapyReviewQA",display_name="TEST · Therapy review",
+        return [dict(identity_id=THERAPY,handle=TEST_HANDLES["therapy"],display_name="TEST · Therapy review",
             account_name="Simulated adult applicant",professional_role="TEST · Speech-Language Pathologist",
             specialty="Admin review exercise",organization="TEST · No real practice",
             licensing_board="Simulation only",license_jurisdiction="TEST",license_number="TEST-ONLY",
             npi=None,account_status="test",email_verified=False,status="pending",is_test=True,
             submitted_at=x["submitted_at"].isoformat(),test_email=x["applicant_email"],
             screening="test",can_review=True)]
-    return [dict(id=HANDLE,name="dbdhandleqa",email=x["applicant_email"],state="pending",
+    return [dict(id=HANDLE,name=TEST_HANDLES["handle"],email=x["applicant_email"],state="pending",
         notified=x["accepted_at"] is not None,approval_block=None,is_test=True,evidence=dict(
         organization="TEST · Organization review",category="Other",representative="Test representative",
         role="Simulation only",jurisdiction="TEST",registration="TEST-ONLY",

@@ -5,6 +5,7 @@ import os
 import sqlite3
 import sys
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -36,7 +37,7 @@ class Store:
                 created INTEGER DEFAULT 0, notified BOOLEAN DEFAULT FALSE, reviewed INTEGER);
             CREATE TABLE vf_org_updates(source TEXT, entries INTEGER, updated TEXT);
             CREATE TABLE vf_org_names(name TEXT PRIMARY KEY);
-            CREATE TABLE vf_org_log(request_id TEXT, action TEXT, name TEXT);
+            CREATE TABLE vf_org_log(request_id TEXT, action TEXT, name TEXT, event_at INTEGER DEFAULT (now()));
         """)
         with self.db as conn:
             conn.execute("""INSERT INTO verifyd_handle_challenges
@@ -58,7 +59,11 @@ class Store:
         self.result = self.db.execute(sql.replace("%s", "?").replace("::text", ""), params)
 
     def fetchall(self):
-        return self.result.fetchall()
+        rows = [dict(row) for row in self.result.fetchall()]
+        for row in rows:
+            if "decided_at" in row:
+                row["decided_at"] = datetime.fromtimestamp(row["decided_at"], timezone.utc)
+        return rows
 
     def fetchone(self):
         return self.result.fetchone()
@@ -146,6 +151,9 @@ class HandleConflict(unittest.TestCase):
         self.assertEqual(self.decide()["message"], "Decision saved. Email accepted.")
         self.assertEqual(self.db.execute("SELECT state FROM vf_org_requests").fetchone()[0], "approved")
         self.assertEqual(self.db.execute("SELECT action FROM vf_org_log").fetchone()[0], "approve")
+        history = self.http.get(ROOT + "/cases", headers=SESSION).json()["history"]
+        self.assertEqual(history, [{"handle": "example", "status": "approved", "is_test": False,
+                                    "decided_at": "1970-01-01T02:46:40+00:00"}])
         self.decide(expected=409)
         self.send.assert_called_once()
         mail = self.send.call_args.args[0]

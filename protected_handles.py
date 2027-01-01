@@ -371,13 +371,16 @@ def cases():
         from admin_review_trials import card
         rows=list(cur.fetchall())
         rows=card(cur,"handle")+rows
+        from admin_review_history import recent
+        history=recent(cur,"handle")
         cur.execute("SELECT count(*) AS n FROM vf_org_names")
         total=cur.fetchone()['n']
         cur.execute("SELECT source,entries,updated::text AS updated FROM vf_org_updates ORDER BY source")
         feeds=[dict(r) for r in cur.fetchall()]
         cur.execute("""SELECT handle_lower FROM verifyd_identities WHERE vf_is_protected(handle_lower)
           AND NOT organization_verified ORDER BY handle_lower""")
-        return JSONResponse({"total":total,"feeds":feeds,"cases":[dict(r) for r in rows],"audit":[r["handle_lower"] for r in cur.fetchall()]},
+        return JSONResponse({"total":total,"feeds":feeds,"cases":[dict(r) for r in rows],
+                             "history":history,"audit":[r["handle_lower"] for r in cur.fetchall()]},
                             headers={"Cache-Control":"no-store"})
 
 class Decision(BaseModel):
