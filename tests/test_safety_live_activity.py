@@ -117,7 +117,10 @@ class LiveActivityTests(unittest.TestCase):
         self.assertEqual(hdr["apns-priority"],"10")
         aps = call.kwargs["json"]["aps"]
         self.assertEqual(aps["event"],event)
-        self.assertEqual(aps["timestamp"],aps["content-state"]["sentAt"])
+        if event == "start":
+            self.assertEqual(aps["timestamp"],aps["content-state"]["sentAt"])
+        else:
+            self.assertLessEqual(aps["content-state"]["sentAt"], aps["timestamp"])
         self.assertEqual(aps["content-state"]["phase"],"active" if event=="start" else "all_clear")
         for value in ["sound", "session", "user", "fire", TAG, PHONE, token]:
             self.assertNotIn(value,repr(aps))
@@ -141,7 +144,7 @@ class LiveActivityTests(unittest.TestCase):
         self.db.execute("UPDATE verifyd_safety_activities SET started=started-901")
         self.clear(TAG)
         end = self.last("end", "04"*64)
-        self.assertEqual(end["dismissal-date"] - end["timestamp"],60)
+        self.assertEqual(end["dismissal-date"] - end["content-state"]["sentAt"],60)
         self.send()
         self.assertEqual(self.web.post.call_count,2)
 
@@ -156,6 +159,37 @@ class LiveActivityTests(unittest.TestCase):
             self.assertTrue(self.update(grant, aps["attributes"]["key"])["ended"])
         self.last("end",UPDATE)
         self.assertEqual(self.web.post.call_count,2)
+
+    def test_delayed_or_rotated_token_never_restarts_the_clear_display_window(self):
+        grant = self.enroll()["update_grant"]
+        self.send()
+        key = self.last("start",START)["attributes"]["key"]
+        self.clear(TAG)
+        ended = self.db.execute("SELECT ended FROM verifyd_safety_activities").fetchone()["ended"]
+        for delay, token in ((18, UPDATE), (61, "04"*64), (7200, "05"*64)):
+            with self.subTest(delay=delay), patch.object(live.time, "time", return_value=ended+delay):
+                result = self.update(grant, key, token)
+                end = self.last("end",token)
+                self.assertEqual(end["timestamp"], ended+delay)
+                self.assertEqual(end["content-state"]["sentAt"], ended)
+                self.assertEqual(end["dismissal-date"], ended+60)
+                self.assertEqual(result, {"registered":True, "ended":True, "ended_at":ended})
+                count = self.web.post.call_count
+                self.assertEqual(self.update(grant, key, token), result)
+                self.assertEqual(self.web.post.call_count, count)
+
+    def test_immediate_clear_has_newer_sequence_and_exact_wall_time(self):
+        now = int(time.time())
+        with patch.object(live.time, "time", return_value=now):
+            grant = self.enroll()["update_grant"]
+            self.send()
+            start = self.last("start", START)
+            self.update(grant, start["attributes"]["key"])
+            self.clear(TAG)
+            end = self.last("end", UPDATE)
+            self.assertGreater(end["timestamp"], start["timestamp"])
+            self.assertEqual(end["content-state"]["sentAt"], now)
+            self.assertEqual(end["dismissal-date"], now+60)
 
     def test_private_test_does_not_end_a_school_activity(self):
         proof = self.enroll()["update_grant"]
