@@ -5,7 +5,8 @@ import re
 import secrets
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
+import therapy_screening as screening
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -170,7 +171,7 @@ def lock(token: str = Header("", alias=_SESSION)):
 
 
 @router.get("/pending")
-def pending(token: str = Header("", alias=_SESSION)):
+def pending(token: str = Header("", alias=_SESSION), background_tasks: BackgroundTasks = None):
     from trust_voice_therapy_professionals import _schema, _display
     _schema()
     with get_db() as conn:
@@ -189,7 +190,32 @@ def pending(token: str = Header("", alias=_SESSION)):
             email = row.pop("email_lower")
             row["can_review"] = row["identity_id"] != actor and email != destination
             rows.append(row)
-    return {"applications": rows, "total": len(rows)}
+        extra = screening.dashboard(cur, actor, rows) if screening.enabled() else {}
+    if extra and background_tasks is not None:
+        from therapy_review_alerts import deliver
+        background_tasks.add_task(deliver)
+    return {"applications": rows, "total": len(rows), **extra}
+
+
+def _advance(token, data, operation):
+    from trust_voice_therapy_professionals import _schema
+    if not screening.enabled():
+        raise HTTPException(404, "Advance verification unavailable.")
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        actor, _ = _actor(cur, token)
+        return operation(cur, actor, data)
+
+
+@router.post("/preverify")
+def preverify(data: screening.Preverification, token: str = Header("", alias=_SESSION)):
+    return _advance(token, data, screening.save)
+
+
+@router.post("/cancel-preverification")
+def cancel_preverification(data: screening.Cancellation, token: str = Header("", alias=_SESSION)):
+    return _advance(token, data, screening.cancel)
 
 
 @router.post("/decision")
