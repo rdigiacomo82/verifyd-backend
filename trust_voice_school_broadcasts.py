@@ -494,8 +494,9 @@ def emergency_handoff_status(school_id: str, authorization: Optional[str] = Head
 def read(school_id:str,authorization:Optional[str]=Header(default=None)):
     return read_for(school_id,str(_actor(authorization)["id"]))
 
-def _broadcast_scope(cur,school_id,aid,payload):
-    kind,_=role(cur,school_id,aid)
+def _broadcast_scope(cur,school_id,aid,payload,principal_only=False):
+    kind,principal=role(cur,school_id,aid)
+    if principal_only and not principal:fail(403,"broadcast_principal_required")
     check_audience(kind,payload.audience)
     grade,label=classroom_values(payload,kind)
     if not gate(cur,school_id):fail(409,"broadcast_school_not_ready")
@@ -531,8 +532,156 @@ def _broadcast_recipients(cur,school_id,aid,payload,grade,label,expected=None):
     return recipients,version
 
 
+class BroadcastPreview(BroadcastAudience):
+    include_registration_gaps: StrictBool = False
+
+
+class RehearsalMember(BaseModel, extra="forbid"):
+    # Only existing school handles. No contact fields or identity lookup by email.
+    handle: str = Field(pattern=r"^@?[A-Za-z][A-Za-z0-9_]{2,23}$", max_length=25)
+    role: Literal["admin", "response", "staff", "guardian", "student"]
+
+
+class BroadcastRehearsal(BroadcastAudience):
+    audience: Literal["students", "staff", "guardians", "everyone"]
+    members: list[RehearsalMember] = Field(min_length=1, max_length=10)
+
+
+def _review_members(cur, recipients, selected):
+    handles = [p.handle.lstrip("@").lower() for p in selected]
+    if len(handles) != len(set(handles)):
+        fail(422, "broadcast_rehearsal_duplicate_member")
+    # Restrict matches to the exact would-be recipients after all scope checks.
+    # Return only booleans. No linked identities, contacts, names or roles are fetched.
+    cur.execute("""
+        WITH roster(id, kind) AS (SELECT * FROM unnest(%s::text[], %s::text[])),
+        wanted(handle, kind, n) AS (SELECT * FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY)
+        SELECT EXISTS(
+            SELECT 1 FROM roster r JOIN verifyd_identities i ON i.id=r.id
+            WHERE i.handle_lower=w.handle AND r.kind=w.kind
+        ) AS eligible FROM wanted w ORDER BY w.n
+    """, ([str(x["identity_id"]) for x in recipients], [x["kind"] for x in recipients],
+           handles, [p.role for p in selected]))
+    return [row["eligible"] for row in cur.fetchall()]
+
+
+@router.post("/schools/{school_id}/broadcasts/rehearsal")
+def rehearse(school_id:str, payload:BroadcastRehearsal, authorization:Optional[str]=Header(default=None)):
+    """Principal-only eligibility comparison. Members are never a sending filter."""
+    from fastapi.responses import JSONResponse
+
+    aid = str(_actor(authorization)["id"])
+    if not enabled():
+        fail(503, "broadcast_disabled")
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        grade, label = _broadcast_scope(cur, school_id, aid, payload, principal_only=True)
+        recipients, _ = _broadcast_recipients(cur, school_id, aid, payload, grade, label)
+        matches = _review_members(cur, recipients, payload.members)
+    return JSONResponse({
+        "ok": True, "rehearsal_only": True, "notifications_sent": 0,
+        "member_eligible": matches, "full_scope_count": len(recipients),
+        "full_scope_role_counts": dict(Counter(x["kind"] for x in recipients)),
+        "additional_recipient_count": len(recipients) - sum(matches),
+    }, headers={"Cache-Control":"private, no-store", "Vary":"Authorization"})
+
+
+def _registration_gaps(cur, school_id, recipients):
+    """Count accounts with candidate registrations, not devices or successful delivery."""
+    from trust_voice_safety_native_push import enabled as native_enabled, student_enabled
+    from trust_voice_push import _enabled, _configured, _student_push_enabled
+
+    native = bool(native_enabled())
+    web = bool(_enabled() and _configured())
+    students = any(x["kind"] == "student" for x in recipients)
+    sn = students and native and student_enabled(school_id)
+    sw = students and web and _student_push_enabled(school_id)
+    channels = {"native_enabled":native, "web_enabled":web,
+                "supervised_native_included":sn, "supervised_web_included":sw}
+    if not (native or web):
+        return {"status":"disabled", **channels}
+
+    # Reuse the dispatcher's active registration predicates in one bounded query.
+    # Do not call delivery helpers: they fetch encrypted tokens and may initialize tables.
+    checks = []
+    args = [[str(x["identity_id"]) for x in recipients], [x["kind"] for x in recipients]]
+    if native:
+        checks.append("""SELECT r.id, 'native' AS channel FROM roster r
+            JOIN verifyd_safety_native_devices d ON d.identity_id=r.id
+            JOIN verifyd_voice_sessions s ON s.identity_id=d.identity_id AND s.session_id=d.session_id
+            WHERE s.revoked_at IS NULL AND d.transport IN ('apns-production','apns-sandbox','fcm')""")
+    if web:
+        checks.append("""SELECT r.id, 'web' AS channel FROM roster r
+            JOIN verifyd_voice_push_subscriptions p ON p.identity_id=r.id
+            WHERE p.student_school_id IS NULL AND p.disabled_at IS NULL AND (p.session_id IS NULL OR EXISTS (
+                SELECT 1 FROM verifyd_voice_sessions s
+                WHERE s.identity_id=p.identity_id AND s.session_id=p.session_id AND s.revoked_at IS NULL))""")
+    if sn:
+        checks.append("""SELECT r.id, 'native' AS channel FROM roster r
+            JOIN verifyd_safety_student_native_devices d ON d.identity_id=r.id
+            JOIN verifyd_safety_student_device_sessions s ON s.session_hash=d.session_hash
+                AND s.school_id=d.school_id AND s.student_id=d.identity_id
+            WHERE r.kind='student' AND d.school_id=%s AND s.revoked_at IS NULL AND s.expires_at>NOW()
+                AND d.transport IN ('apns-production','apns-sandbox','fcm')""")
+        args.append(school_id)
+    if sw:
+        checks.append("""SELECT r.id, 'web' AS channel FROM roster r
+            JOIN verifyd_voice_push_subscriptions p ON p.identity_id=r.id
+            JOIN verifyd_safety_student_device_sessions s ON s.session_hash=p.student_session_hash
+                AND s.school_id=p.student_school_id AND s.student_id=p.identity_id
+            WHERE r.kind='student' AND p.student_school_id=%s AND p.disabled_at IS NULL
+                AND s.revoked_at IS NULL AND s.expires_at>NOW()""")
+        args.append(school_id)
+
+    # Check the optional schema without passing user data. A missing table must not
+    # cause a logged SQL error containing the roster, or be counted as zero devices.
+    required = {"verifyd_voice_sessions":"identity_id,session_id,revoked_at"}
+    if native:
+        required["verifyd_safety_native_devices"]="identity_id,session_id,transport"
+    if web:
+        required["verifyd_voice_push_subscriptions"]="identity_id,session_id,student_school_id,disabled_at"
+    if sn:
+        required["verifyd_safety_student_native_devices"]="identity_id,transport,school_id,session_hash"
+    if sw:
+        required["verifyd_voice_push_subscriptions"]+=",student_session_hash"
+    if sn or sw:
+        required["verifyd_safety_student_device_sessions"]="student_id,session_hash,school_id,revoked_at,expires_at"
+    cur.execute("""
+        WITH needed AS (
+            SELECT to_regclass(t) AS rel, unnest(string_to_array(cols,',')) AS col
+            FROM unnest(%s::text[], %s::text[]) AS names(t,cols)
+        ) SELECT NOT EXISTS (
+            SELECT 1 FROM needed n WHERE NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid=n.rel AND a.attname=n.col AND NOT a.attisdropped
+                    AND has_column_privilege(a.attrelid, a.attnum, 'SELECT')
+            )
+        ) AS available
+    """, (list(required), list(required.values())))
+    if not cur.fetchone()["available"]:
+        return {"status":"unavailable", **channels}
+
+    cur.execute("""
+        WITH roster(id,kind) AS (SELECT * FROM unnest(%s::text[], %s::text[])), routes AS (
+    """ + " UNION ALL ".join(checks) + """
+        ) SELECT count(DISTINCT id) AS any_count,
+                 count(DISTINCT id) FILTER (WHERE channel='native') AS native_count,
+                 count(DISTINCT id) FILTER (WHERE channel='web') AS web_count
+            FROM routes
+    """, tuple(args))
+    row = cur.fetchone()
+    total = len(recipients)
+    return {"status":"counted", **channels,
+            "accounts_with_native": row["native_count"] if native else None,
+            "accounts_without_native": total-row["native_count"] if native else None,
+            "accounts_with_web": row["web_count"] if web else None,
+            "accounts_with_any": row["any_count"],
+            "accounts_without_any": total-row["any_count"]}
+
+
 @router.post("/schools/{school_id}/broadcasts/preview")
-def preview(school_id:str,payload:BroadcastAudience,authorization:Optional[str]=Header(default=None)):
+def preview(school_id:str,payload:BroadcastPreview,authorization:Optional[str]=Header(default=None)):
     """Count eligible accounts only. This does not check device delivery or send a notification."""
     from fastapi.responses import JSONResponse
 
@@ -542,13 +691,15 @@ def preview(school_id:str,payload:BroadcastAudience,authorization:Optional[str]=
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        grade,label=_broadcast_scope(cur,school_id,aid,payload)
+        include_gaps = getattr(payload, "include_registration_gaps", False)
+        grade,label=_broadcast_scope(cur,school_id,aid,payload,principal_only=include_gaps)
         recipients,version=_broadcast_recipients(cur,school_id,aid,payload,grade,label)
+        extra = {"registration_gaps": _registration_gaps(cur,school_id,recipients)} if include_gaps else {}
     return JSONResponse({
         "ok": True, "recipient_count": len(recipients),
         "recipient_role_counts": dict(Counter(row["kind"] for row in recipients)),
-        "audience_version": version,
-    }, headers={"Cache-Control":"no-store"})
+        "audience_version": version, **extra,
+    }, headers={"Cache-Control":"private, no-store" if extra else "no-store", "Vary":"Authorization"})
 
 
 @router.post("/schools/{school_id}/broadcasts")
