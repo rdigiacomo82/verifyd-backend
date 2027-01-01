@@ -131,7 +131,7 @@ class AppleDeviceTest(unittest.TestCase):
         headers = self.post.call_args.kwargs["headers"]
         self.assertEqual(headers, {"authorization": "bearer synthetic-provider", "apns-push-type": "alert",
                          "apns-topic": "com.verifyd.safety", "apns-priority": "10", "apns-id": test_id,
-                         "apns-expiration": "0", "apns-collapse-id": "safety-test-" + test_id})
+                         "apns-expiration": "0", "apns-collapse-id": "safety-private-device-test"})
         push = self.post.call_args.kwargs["json"]
         self.assertEqual(set(push), {"verifyd_safety", "aps"})
         expires = push["verifyd_safety"]["expires_at"]
@@ -140,6 +140,10 @@ class AppleDeviceTest(unittest.TestCase):
         self.assertEqual(push["verifyd_safety"], {"type": "remote_test", "kind": kind,
                          "test_id": test_id, "expires_at": expires})
         aps = push["aps"]
+        if kind == "all_clear":
+            self.assertEqual(aps["content-available"], 1)
+        else:
+            self.assertNotIn("content-available", aps)
         self.assertEqual(aps["sound"], sound)
         self.assertEqual(aps["category"], category)
         self.assertEqual(aps["interruption-level"], "time-sensitive")
@@ -154,6 +158,24 @@ class AppleDeviceTest(unittest.TestCase):
 
     def test_only_current_iphone_all_clear(self):
         self.assert_delivery("all_clear", "verifyd_all_clear.wav", "VERIFYD_SAFETY_ALL_CLEAR")
+
+    def test_private_pair_shares_banner_but_keeps_unique_test_ids_and_activity_tags(self):
+        with patch.object(native.live_activity, "after_alert") as activity:
+            self.queue()
+            self.run_task()
+            self.db.execute("UPDATE verifyd_safety_apple_test_limit SET queued_at=datetime('now','-31 seconds')")
+            self.db.commit()
+            self.queue("all_clear")
+            self.run_task()
+        first, second = [call.kwargs["headers"] for call in self.post.call_args_list]
+        self.assertEqual(first["apns-collapse-id"], second["apns-collapse-id"])
+        self.assertNotEqual(first["apns-id"], second["apns-id"])
+        self.assertEqual(activity.call_count, 2)
+        for request, event in zip(self.post.call_args_list, activity.call_args_list):
+            meta = request.kwargs["json"]["verifyd_safety"]
+            self.assertEqual(request.kwargs["headers"]["apns-id"], meta["test_id"])
+            self.assertEqual(event.args[-2:], (meta["kind"], "safety-test-" + meta["test_id"]))
+            self.assertTrue(event.kwargs["private"])
 
     def test_reject_arbitrary_targets_payloads_digests_and_kinds(self):
         for invalid in ({"kind": "message"}, {"installation": "858C66AD"}, {"token_digest": "A"*64},

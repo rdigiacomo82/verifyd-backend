@@ -119,6 +119,7 @@ class LiveActivityTests(unittest.TestCase):
         self.assertEqual(aps["event"],event)
         if event == "start":
             self.assertEqual(aps["timestamp"],aps["content-state"]["sentAt"])
+            self.assertEqual(hdr["apns-expiration"], "0")
         else:
             self.assertLessEqual(aps["content-state"]["sentAt"], aps["timestamp"])
         self.assertEqual(aps["content-state"]["phase"],"active" if event=="start" else "all_clear")
@@ -145,6 +146,11 @@ class LiveActivityTests(unittest.TestCase):
         self.clear(TAG)
         end = self.last("end", "04"*64)
         self.assertEqual(end["dismissal-date"] - end["content-state"]["sentAt"],60)
+        self.assertEqual(end["alert"], {"title": "All Clear",
+                                        "body": "For this alert only. Check Safety for other alerts."})
+        self.assertNotIn("attributes", end)
+        self.assertNotIn("content-available", end)
+        self.assertNotIn("stale-date", end)
         self.send()
         self.assertEqual(self.web.post.call_count,2)
 
@@ -166,13 +172,20 @@ class LiveActivityTests(unittest.TestCase):
         key = self.last("start",START)["attributes"]["key"]
         self.clear(TAG)
         ended = self.db.execute("SELECT ended FROM verifyd_safety_activities").fetchone()["ended"]
-        for delay, token in ((18, UPDATE), (61, "04"*64), (7200, "05"*64)):
+        for delay, token in ((18, UPDATE), (59, "04"*64), (60, "05"*64),
+                             (61, "06"*64), (7200, "07"*64)):
             with self.subTest(delay=delay), patch.object(live.time, "time", return_value=ended+delay):
                 result = self.update(grant, key, token)
                 end = self.last("end",token)
                 self.assertEqual(end["timestamp"], ended+delay)
                 self.assertEqual(end["content-state"]["sentAt"], ended)
                 self.assertEqual(end["dismissal-date"], ended+60)
+                headers = self.web.post.call_args.kwargs["headers"]
+                self.assertEqual(headers["apns-expiration"], str(ended+60) if delay < 60 else "0")
+                if delay < 60:
+                    self.assertEqual(end["alert"]["title"], "All Clear")
+                else:
+                    self.assertNotIn("alert", end)
                 self.assertEqual(result, {"registered":True, "ended":True, "ended_at":ended})
                 count = self.web.post.call_count
                 self.assertEqual(self.update(grant, key, token), result)
@@ -207,9 +220,24 @@ class LiveActivityTests(unittest.TestCase):
         self.assertNotEqual(test_key,key)
         self.update(proof,test_key,"05"*64)
         send("all_clear")
-        self.last("end","05"*64)
+        end = self.last("end","05"*64)
+        self.assertEqual(end["alert"]["title"], "TEST ONLY · All Clear")
+        self.assertIn("No school alert was sent", end["alert"]["body"])
         self.assertFalse(self.update(proof,key)["ended"])
         self.assertEqual(self.web.post.call_count,3)
+
+    def test_private_token_after_clear_window_sends_only_final_cleanup(self):
+        proof = self.enroll()["update_grant"]
+        self.send("safety-test-"+str(uuid4()), private=True)
+        test_key = self.last("start",START)["attributes"]["key"]
+        self.send("safety-test-"+str(uuid4()), "all_clear", private=True)
+        ended = self.db.execute("SELECT ended FROM verifyd_safety_activities").fetchone()["ended"]
+        with patch.object(live.time, "time", return_value=ended+61):
+            self.update(proof,test_key)
+        end = self.last("end",UPDATE)
+        self.assertNotIn("alert", end)
+        self.assertEqual(end["dismissal-date"], ended+60)
+        self.assertEqual(self.web.post.call_args.kwargs["headers"]["apns-expiration"], "0")
 
     def test_guard_wrong_auth_registration_rotation_and_opt_out(self):
         for args in [{"auth":None}, {"auth":None,"grant":"a"*64}, {"token_digest":"f"*64},

@@ -8,7 +8,7 @@ import trust_voice_safety_native_push as native
 
 
 class SafetyAppleDeliveryTests(unittest.TestCase):
-    def dispatch(self, category, status=200, current=True):
+    def dispatch(self, category, status=200, current=True, tag="synthetic-incident"):
         calls = MagicMock()
         calls._provider_token.return_value = "synthetic-authorization"
         calls._token_cipher.return_value.decrypt.return_value = b"synthetic-token"
@@ -22,7 +22,7 @@ class SafetyAppleDeliveryTests(unittest.TestCase):
             cursor.fetchall.return_value = [{"transport": "apns-production", "ciphertext": "synthetic-secret"}]
             post = client.return_value.__enter__.return_value.post
             post.return_value = httpx.Response(status, text="synthetic-response")
-            outcome = native.deliver("synthetic-person", category, "synthetic-incident", 120)
+            outcome = native.deliver("synthetic-person", category, tag, 120)
         logs = "\n".join(logged.output)
         self.assertNotIn("synthetic-", logs)
         return outcome, post, logs
@@ -53,6 +53,33 @@ class SafetyAppleDeliveryTests(unittest.TestCase):
                 self.assertEqual(outcome, (1, 1))
                 self.assertNotIn("apns-priority", post.call_args.kwargs["headers"])
                 self.assertEqual(set(post.call_args.kwargs["json"]), {"aps"})
+
+    def test_school_clear_merges_only_the_corresponding_apple_broadcast(self):
+        def request(category, tag):
+            outcome, post, _ = self.dispatch(category, tag=tag)
+            self.assertEqual(outcome, (1, 1))
+            result = post.call_args.kwargs
+            self.assertEqual(result["headers"]["apns-push-type"], "alert")
+            self.assertEqual(result["headers"]["apns-priority"], "10")
+            return result["headers"]["apns-collapse-id"], result["json"]
+
+        tag = "verifyd-broadcast-ssbc_" + "a"*32
+        parent, original = request("urgent", tag)
+        clear, payload = request("all_clear", tag)
+        self.assertEqual(parent, original["verifyd_safety"]["key"])
+        self.assertEqual(clear, parent)
+        self.assertEqual(clear, payload["verifyd_safety"]["clears_key"])
+        self.assertNotEqual(clear, payload["verifyd_safety"]["key"])
+        self.assertNotIn("content-available", original["aps"])
+        self.assertEqual(payload["aps"]["content-available"], 1)
+        self.assertNotIn(tag, repr(payload))
+        other, _ = request("all_clear", "verifyd-broadcast-ssbc_" + "b"*32)
+        self.assertNotEqual(other, clear)
+        for unlinked in (tag+"x", "safety-test-" + "a"*36, "synthetic-incident"):
+            identifier, payload = request("all_clear", unlinked)
+            self.assertNotEqual(identifier, parent)
+            self.assertEqual(identifier, payload["verifyd_safety"]["key"])
+            self.assertNotIn("content-available", payload["aps"])
 
     def test_no_send_for_stale_device(self):
         outcome, post, _ = self.dispatch("all_clear", current=False)
