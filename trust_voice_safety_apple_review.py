@@ -5,7 +5,7 @@ import hmac
 import time
 import secrets
 from contextvars import ContextVar
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Header
 from pydantic import BaseModel, Field
 from database import get_db
 
@@ -36,6 +36,8 @@ def config():
             os.getenv("VERIFYD_SAFETY_APP_REVIEW_PASSWORD_HASH", "").strip())
 
 def allowed(method, path, school):
+    if method == "POST" and path == PREFIX + "/reviewer-logout":
+        return bool(school)
     if method != "GET" or not school:
         return False
     return (path in {PREFIX + p for p in GLOBAL_READS} or
@@ -104,13 +106,58 @@ def reserve_attempt():
     if not accepted:
         raise HTTPException(429, detail="review_login_throttled")
 
+def persistent_enabled():
+    # Explicit opt-in only after operator verifies the school has synthetic data.
+    return os.getenv("VERIFYD_SAFETY_APP_REVIEW_PERSISTENT_ENABLED", "").strip() == "1"
+
+def _session_table(cur):
+    cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_safety_review_sessions (
+        session_id TEXT PRIMARY KEY,
+        identity_id TEXT NOT NULL,
+        school_id TEXT NOT NULL,
+        config_digest TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        revoked_at TIMESTAMPTZ
+    )""")
+
+def _config_digest(spec):
+    return hashlib.sha256(spec.encode("utf-8")).hexdigest()
+
+def create_review_session(identity_id, school, spec):
+    session_id = secrets.token_hex(32)
+    with get_db() as conn:
+        cur = conn.cursor()
+        _session_table(cur)
+        cur.execute("""INSERT INTO verifyd_safety_review_sessions
+            (session_id, identity_id, school_id, config_digest)
+            VALUES (%s,%s,%s,%s)""",
+            (session_id, str(identity_id), str(school), _config_digest(spec)))
+    return session_id
+
+def review_session_active(session_id, identity_id, school, spec):
+    if not persistent_enabled() or not isinstance(session_id, str) or len(session_id) != 64:
+        return False
+    with get_db() as conn:
+        cur = conn.cursor()
+        _session_table(cur)
+        cur.execute("""SELECT 1 FROM verifyd_safety_review_sessions
+            WHERE session_id=%s AND identity_id=%s AND school_id=%s
+            AND config_digest=%s AND revoked_at IS NULL""",
+            (session_id, str(identity_id), str(school), _config_digest(spec)))
+        return bool(cur.fetchone())
+
 def verify_scope(payload):
     identity_id, school, spec = config()
     scope = request_scope.get()
     if not enabled() or not spec or not scope or not allowed(*scope, school):
         raise HTTPException(403, detail="review_scope_denied")
-    if (payload.get("identity_id") != identity_id or payload.get("school_id") != school or
-        int(payload.get("exp", 0)) <= int(time.time()) or not eligible(identity_id, school)):
+    if (payload.get("identity_id") != identity_id or payload.get("school_id") != school
+            or not eligible(identity_id, school)):
+        raise HTTPException(401, detail="review_session_expired")
+    if payload.get("session_id"):
+        if not review_session_active(payload["session_id"], identity_id, school, spec):
+            raise HTTPException(401, detail="review_session_revoked")
+    elif int(payload.get("exp", 0)) <= int(time.time()):
         raise HTTPException(401, detail="review_session_expired")
     return payload
 
@@ -144,7 +191,34 @@ def login(payload: Login):
     identity_id, school = authenticated_principal(payload)
     from trust_voice_signaling import _sign
     now = int(time.time())
-    token = _sign({"purpose": PURPOSE, "identity_id": identity_id,
-                   "school_id": school, "iat": now, "exp": now+TTL,
-                   "nonce": secrets.token_hex(16)})
-    return {"ok": True, "token": token, "expires_in_seconds": TTL, "read_only": True}
+    payload_data = {"purpose": PURPOSE, "identity_id": identity_id,
+                    "school_id": school, "iat": now, "nonce": secrets.token_hex(16)}
+    persistent = persistent_enabled()
+    if persistent:
+        _, _, spec = config()
+        payload_data["session_id"] = create_review_session(identity_id, school, spec)
+    else:
+        payload_data["exp"] = now + TTL
+    token = _sign(payload_data)
+    return {"ok": True, "token": token, "persistent": persistent,
+            "expires_in_seconds": None if persistent else TTL, "read_only": True}
+
+
+@router.post("/reviewer-logout")
+def reviewer_logout(authorization: str = Header(default="")):
+    from trust_voice_signaling import _verify_token
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, detail="session_required")
+    payload = _verify_token(authorization[7:])
+    if payload.get("purpose") != PURPOSE:
+        raise HTTPException(403, detail="review_scope_denied")
+    if payload.get("session_id"):
+        with get_db() as conn:
+            cur = conn.cursor()
+            _session_table(cur)
+            cur.execute("""UPDATE verifyd_safety_review_sessions SET revoked_at=NOW()
+                WHERE session_id=%s AND identity_id=%s AND school_id=%s
+                AND revoked_at IS NULL""",
+                (payload["session_id"], str(payload["identity_id"]), str(payload["school_id"])))
+    return {"ok": True}
+
