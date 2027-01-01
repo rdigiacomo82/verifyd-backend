@@ -56,16 +56,20 @@ def _readiness(cur, school_id):
     from trust_voice_school_safety_consents import _school_accepted
     from trust_voice_push import _enabled as push_enabled, _configured as push_configured
     accepted = bool(row.get("approved") and _school_accepted(cur,school_id))
-    backups = 0
+    backups = verified_backups = 0
     if accepted:
-        cur.execute("""SELECT count(*) AS n FROM verifyd_safety_school_admin_delegations d
+        cur.execute("""SELECT count(*) AS n, count(*) FILTER (WHERE i.email_verified) AS verified
+            FROM verifyd_safety_school_admin_delegations d
             JOIN verifyd_safety_training_members m ON m.school_id=d.school_id
                 AND m.identity_id=d.identity_id AND m.role='responder'
             JOIN verifyd_identities i ON i.id=d.identity_id AND i.status='active'
             WHERE d.school_id=%s AND d.accepted_at IS NOT NULL AND d.revoked_at IS NULL""",(school_id,))
-        backups = int((cur.fetchone() or {}).get("n") or 0)
+        delegation = cur.fetchone() or {}
+        backups = int(delegation.get("n") or 0)
+        verified_backups = int(delegation.get("verified") or 0)
     return {"approved":accepted,"suspended":bool(row.get("suspended")),
         "acknowledged":bool(row.get("acknowledged")),"accepted_backups":backups,
+        "verified_backups":verified_backups,
         "push_configured":bool(push_enabled() and push_configured()),
         "automatic_enabled":_automatic_enabled()}
 

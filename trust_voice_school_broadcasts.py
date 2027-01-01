@@ -2,7 +2,10 @@
 Separate district authorization; no conversion of training/student reports.
 """
 from __future__ import annotations
+import hashlib
+import json
 import os
+from collections import Counter
 import uuid
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -167,19 +170,22 @@ class Authorization(BaseModel):
     controlled_delivery_verified:Literal[True]
     emergency_procedures_reviewed:Literal[True]
 
-class Classroom(BaseModel):
+class Classroom(BaseModel, extra="forbid"):
     grade_label:str=Field(default="",max_length=30)
     class_label:str=Field(min_length=1,max_length=50)
 
-class Send(BaseModel):
-    client_id:uuid.UUID
+class BroadcastAudience(BaseModel, extra="forbid"):
     audience:Literal["students","staff","guardians","everyone"]="students"
     classroom:Optional[Classroom]=None
+
+class Send(BroadcastAudience):
+    client_id:uuid.UUID
+    audience_version:Optional[str]=Field(default=None, pattern=r"^[0-9a-f]{64}$", strict=True)
     category:Literal["lockdown","fire","shelter","medical","assembly","reunification","transport","other"]
     instructions:str=Field(default="",max_length=400)
     hold_confirmed:Literal[True]
 
-class AllClear(BaseModel):
+class AllClear(BaseModel, extra="forbid"):
     client_id:uuid.UUID
     instructions:str=Field(default="",max_length=400)
     hold_confirmed:Literal[True]
@@ -371,7 +377,11 @@ def readiness_details(cur,school_id,kind,authorized):
         ("schoolwide_authorization_required",not authorized),
     ):
         if condition:blockers.append(key)
-    return {"blockers":blockers,"accepted_administrators":state["accepted_backups"],
+    # Count only delegates who can actually receive as admins. Losing an email
+    # verification must not strand an incident by disabling the principal's All Clear.
+    verified=state.get("verified_backups",state["accepted_backups"])
+    warnings=["no_verified_administrator"] if state["accepted_backups"] and not verified else []
+    return {"blockers":blockers,"accepted_administrators":verified,"warnings":warnings,
             "schoolwide_authorization_recorded":bool(authorized)}
 
 def read_for(school_id,aid):
@@ -406,7 +416,9 @@ def read_for(school_id,aid):
             WHERE a.school_id=%s AND (%s IN ('admin','response') OR a.sender_id=%s OR
                 (r.recipient_id IS NOT NULL AND r.revoked_at IS NULL AND r.role_kind=%s))
               AND (a.closed_at IS NULL OR a.closed_at>NOW()-INTERVAL '24 hours')
-            ORDER BY (a.closed_at IS NULL) DESC,a.created_at DESC LIMIT 50""",
+            -- All Clear notices stay open for receipts. Keep them from displacing live incidents.
+            ORDER BY (a.closed_at IS NULL AND a.category <> 'all_clear') DESC,
+                     (a.closed_at IS NULL) DESC, a.created_at DESC, a.alert_id DESC LIMIT 50""",
             (kind,kind,kind,aid,aid,aid,kind,aid,school_id,kind,aid,kind))
         alerts=[dict(x) for x in cur.fetchall()]
         backup_candidate = (ready and extensions_enabled() and kind in COMMAND_ROLES
@@ -482,6 +494,63 @@ def emergency_handoff_status(school_id: str, authorization: Optional[str] = Head
 def read(school_id:str,authorization:Optional[str]=Header(default=None)):
     return read_for(school_id,str(_actor(authorization)["id"]))
 
+def _broadcast_scope(cur,school_id,aid,payload):
+    kind,_=role(cur,school_id,aid)
+    check_audience(kind,payload.audience)
+    grade,label=classroom_values(payload,kind)
+    if not gate(cur,school_id):fail(409,"broadcast_school_not_ready")
+    return grade,label
+
+
+def _audience_version(school_id,aid,audience,grade,label,recipients):
+    # A concurrency check, never authorization. Bind the complete set, not just totals.
+    members = sorted((str(row["identity_id"]), row["kind"]) for row in recipients)
+    state = ["school-broadcast-v1", school_id, aid, audience, grade, label, members]
+    return hashlib.sha256(json.dumps(state, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _broadcast_recipients(cur,school_id,aid,payload,grade,label,expected=None):
+    try:
+        recipients=roster(cur,school_id,aid,payload.audience,grade,label)
+    except HTTPException as exc:
+        if expected is not None and exc.detail == {"error":"broadcast_classroom_no_eligible_students"}:
+            fail(409,"broadcast_audience_changed")
+        raise
+    version=_audience_version(school_id,aid,payload.audience,grade,label,recipients)
+    if expected is not None and version != expected:
+        fail(409,"broadcast_audience_changed")
+    if not recipients:fail(409,"broadcast_no_recipients")
+    # Do not silently narrow an explicitly requested audience to staff only.
+    if payload.audience=="students" and not any(x["kind"]=="student" for x in recipients):
+        fail(409,"broadcast_no_eligible_students_choose_staff_only")
+    if payload.audience=="guardians" and not any(x["kind"]=="guardian" for x in recipients):
+        fail(409,"broadcast_no_eligible_guardians_choose_staff_only")
+    if payload.audience=="everyone" and not all(any(x["kind"]==k for x in recipients) for k in ("student","guardian")):
+        fail(409,"broadcast_entire_school_missing_eligible_student_or_guardian_choose_scope")
+    if len(recipients)>5000:fail(409,"broadcast_capacity_exceeded")
+    return recipients,version
+
+
+@router.post("/schools/{school_id}/broadcasts/preview")
+def preview(school_id:str,payload:BroadcastAudience,authorization:Optional[str]=Header(default=None)):
+    """Count eligible accounts only. This does not check device delivery or send a notification."""
+    from fastapi.responses import JSONResponse
+
+    aid=str(_actor(authorization)["id"])
+    if not enabled():fail(503,"broadcast_disabled")
+    # Do not call schema() here: it performs DDL. Use a consistent, read-only snapshot.
+    with get_db() as conn:
+        cur=conn.cursor()
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        grade,label=_broadcast_scope(cur,school_id,aid,payload)
+        recipients,version=_broadcast_recipients(cur,school_id,aid,payload,grade,label)
+    return JSONResponse({
+        "ok": True, "recipient_count": len(recipients),
+        "recipient_role_counts": dict(Counter(row["kind"] for row in recipients)),
+        "audience_version": version,
+    }, headers={"Cache-Control":"no-store"})
+
+
 @router.post("/schools/{school_id}/broadcasts")
 def send(school_id:str,payload:Send,background_tasks:BackgroundTasks,authorization:Optional[str]=Header(default=None)):
     aid=str(_actor(authorization)["id"]);schema()
@@ -491,10 +560,7 @@ def send(school_id:str,payload:Send,background_tasks:BackgroundTasks,authorizati
     with get_db() as conn:
         cur=conn.cursor()
         cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("broadcast:"+school_id,))
-        kind,_=role(cur,school_id,aid)
-        check_audience(kind,payload.audience)
-        grade,label=classroom_values(payload,kind)
-        if not gate(cur,school_id):fail(409,"broadcast_school_not_ready")
+        grade,label=_broadcast_scope(cur,school_id,aid,payload)
         cur.execute("""SELECT alert_id,audience,category,instructions,grade_label,class_label FROM verifyd_safety_broadcasts
             WHERE school_id=%s AND sender_id=%s AND client_id=%s""",(school_id,aid,str(payload.client_id)))
         old=cur.fetchone()
@@ -502,16 +568,8 @@ def send(school_id:str,payload:Send,background_tasks:BackgroundTasks,authorizati
             if (old["audience"],old["category"],old["instructions"],old["grade_label"],old["class_label"])!=(payload.audience,payload.category,instructions,grade,label):
                 fail(409,"broadcast_id_conflict")
             return {"ok":True,"server_recorded":True,"alert_id":old["alert_id"],"duplicate":True}
-        recipients=roster(cur,school_id,aid,payload.audience,grade,label)
-        if not recipients:fail(409,"broadcast_no_recipients")
-        # Do not silently narrow an explicitly requested audience to staff only.
-        if payload.audience=="students" and not any(x["kind"]=="student" for x in recipients):
-            fail(409,"broadcast_no_eligible_students_choose_staff_only")
-        if payload.audience=="guardians" and not any(x["kind"]=="guardian" for x in recipients):
-            fail(409,"broadcast_no_eligible_guardians_choose_staff_only")
-        if payload.audience=="everyone" and not all(any(x["kind"]==k for x in recipients) for k in ("student","guardian")):
-            fail(409,"broadcast_entire_school_missing_eligible_student_or_guardian_choose_scope")
-        if len(recipients)>5000:fail(409,"broadcast_capacity_exceeded")
+        # An idempotent retry must return the original receipt even after roster changes.
+        recipients,_=_broadcast_recipients(cur,school_id,aid,payload,grade,label,payload.audience_version)
         alert="ssbc_"+uuid.uuid4().hex
         cur.execute("""INSERT INTO verifyd_safety_broadcasts(alert_id,school_id,sender_id,client_id,audience,category,instructions,grade_label,class_label,attention_repeat)
             VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(alert,school_id,aid,str(payload.client_id),payload.audience,payload.category,instructions,grade,label,attention_enabled(school_id,payload.category)))
