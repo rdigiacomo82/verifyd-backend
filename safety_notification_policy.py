@@ -70,5 +70,8 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
         metadata = {"type": category, "key": key, "expires_at": str(expires_at)}
         if "clears_key" in android["data"]:
             metadata["clears_key"] = android["data"]["clears_key"]
+            # The visible alert remains primary. A background callback can
+            # additionally reconcile a missed Live Activity end on this phone.
+            aps["content-available"] = 1
         apple["verifyd_safety"] = metadata
     return apple, android

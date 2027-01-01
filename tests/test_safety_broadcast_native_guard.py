@@ -55,6 +55,15 @@ class NativeBroadcastDelivery(TestCase):
         db.create_function("hashtext", 1, lambda key: key)
         db.create_function("to_regclass", 1, lambda table: table)
         native.schema(db.cursor())
+        self.parent = "ssbc_" + "a"*32
+        db.executescript("""
+            CREATE TABLE verifyd_safety_broadcasts(alert_id, closed_at, district_origin_id, category);
+            CREATE TABLE verifyd_safety_broadcast_recipients(alert_id, recipient_id, revoked_at, acknowledged_at);
+        """)
+        db.execute("INSERT INTO verifyd_safety_broadcasts VALUES (?,NULL,NULL,'shelter')", (self.parent,))
+        # This fixture tests dispatch up to the provider boundary. The activity
+        # worker has its own database and token fixtures in test_safety_live_activity.
+        self.enterContext(patch.object(native.live_activity, "after_alert"))
         db.execute("CREATE TABLE verifyd_voice_sessions (identity_id, session_id, revoked_at)")
         db.execute("""CREATE TABLE verifyd_safety_student_device_sessions
                       (school_id, student_id, session_hash, revoked_at, expires_at)""")
@@ -72,6 +81,7 @@ class NativeBroadcastDelivery(TestCase):
 
     def enroll(self, kind):
         self.roles[kind] = kind
+        self.db.execute("INSERT INTO verifyd_safety_broadcast_recipients VALUES (?,?,NULL,NULL)", (self.parent, kind))
         if kind != "student":
             self.db.execute("INSERT INTO verifyd_voice_sessions VALUES (?,?,NULL)", (kind, "voice"))
         for transport in ("fcm", "apns-production"):
@@ -84,7 +94,7 @@ class NativeBroadcastDelivery(TestCase):
                                 (str(body.installation), transport, kind, "voice", digest, ciphertext))
 
     def deliver(self, kind, clear=False):
-        parent = "ssbc_" + "a" * 32
+        parent = self.parent
         self.send.reset_mock()
         return broadcasts._deliver(dict(
             school_id="fixture", sender_id="sender", recipient_id=kind, role_kind=kind,
@@ -113,12 +123,36 @@ class NativeBroadcastDelivery(TestCase):
                     headers = apple.kwargs["headers"]
                     self.assertEqual(headers["apns-topic"], "com.verifyd.safety")
                     self.assertEqual(headers["apns-push-type"], "alert")
-                    self.assertEqual(headers["apns-collapse-id"], data["key"])
+                    self.assertEqual(headers["apns-collapse-id"], keys["urgent"])
+                    self.assertEqual(apple.kwargs["json"]["verifyd_safety"]["key"], data["key"])
+                    self.assertEqual(apple.kwargs["json"]["aps"].get("content-available"), 1 if clear else None)
                     self.assertEqual(apple.kwargs["json"]["aps"]["sound"],
                                      "verifyd_all_clear.wav" if clear else "verifyd_emergency_v2.wav")
                     if clear:
                         self.assertNotEqual(keys["urgent"], keys["all_clear"])
                         self.assertEqual(data["clears_key"], keys["urgent"])
+
+    def test_queued_apple_urgent_revalidates_the_original_incident_and_recipient(self):
+        for role in ("staff", "student"):
+            self.enroll(role)
+            def send(ttl):
+                self.send.reset_mock()
+                return native.deliver(role, "urgent", "verifyd-broadcast-"+self.parent, ttl, apns_only=True,
+                                      student_school_id="fixture" if role == "student" else None)
+            for ttl in (30, 120):
+                with self.subTest(role=role, ttl=ttl):
+                    self.assertEqual(send(ttl), (1, 1))
+                    self.send.assert_called_once()
+                    for table, field in (("broadcasts", "closed_at"), ("broadcasts", "district_origin_id"),
+                                         ("broadcast_recipients", "revoked_at")):
+                        self.db.execute(f"UPDATE verifyd_safety_{table} SET {field}=1")
+                        self.assertEqual(send(ttl), (0, 0))
+                        self.send.assert_not_called()
+                        self.db.execute(f"UPDATE verifyd_safety_{table} SET {field}=NULL")
+            self.db.execute("UPDATE verifyd_safety_broadcast_recipients SET acknowledged_at=1 WHERE recipient_id=?", (role,))
+            self.assertEqual(send(30), (0, 0))
+            self.send.assert_not_called()
+            self.assertEqual(send(120), (1, 1))  # Keep authorized backup delivery possible.
 
     def assert_suppressed(self, kind):
         for clear in (False, True):

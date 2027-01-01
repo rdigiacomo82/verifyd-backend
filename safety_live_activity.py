@@ -248,6 +248,15 @@ def _payload(item, event, now):
                         if test else {"title": "Safety alert", "body": "Open Safety for current instructions."})
     else:
         aps["dismissal-date"] = event_time + 60
+        # Request a visual refresh for the matching card. Only the regular
+        # notification owns sound. Late token recovery must still end a red
+        # card without announcing an expired All Clear as new.
+        if event_time <= now < aps["dismissal-date"]:
+            aps["alert"] = (
+                {"title": "TEST ONLY · All Clear", "body": "Private test only. No school alert was sent."}
+                if test else
+                {"title": "All Clear", "body": "For this alert only. Check Safety for other alerts."}
+            )
     return {"aps": aps}
 
 
@@ -280,11 +289,15 @@ def _safe_send(installation, key, event):
             token = _open(item[kind + "_cipher"])
             if not re.fullmatch(_TOKEN, token) or not secrets.compare_digest(_digest(token), item[kind + "_digest"]):
                 return
+            payload = _payload(item, event, now)
+            # Never extend the APNs storage window on token rotation. Ask for
+            # an immediate, non-stored cleanup when the minute has elapsed.
+            dismiss_at = payload["aps"].get("dismissal-date", 0)
             headers = {"authorization": "bearer " + bearer, "apns-push-type": "liveactivity",
                        "apns-topic": "com.verifyd.safety.push-type.liveactivity", "apns-priority": "10",
-                       "apns-expiration": "0" if event == "start" else str(now + 60)}
+                       "apns-expiration": str(dismiss_at) if dismiss_at > now else "0"}
             response = client.post("https://api.push.apple.com/3/device/" + token,
-                                   headers=headers, json=_payload(item, event, now))
+                                   headers=headers, json=payload)
             log.info("Safety ActivityKit APNs event=%s test=%s status=%d result=%s match=%s",
                      event, item["is_test"], response.status_code, _outcome(response), _match(installation))
     except Exception as exc:

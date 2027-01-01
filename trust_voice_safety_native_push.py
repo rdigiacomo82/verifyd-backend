@@ -362,13 +362,15 @@ def _send_apple_test(body, owner, test_id, queued_at):
             label = "emergency" if body.kind == "urgent" else "All Clear"
             aps["alert"] = {"title": f"TEST ONLY · Safety {label} sound",
                             "body": "This is a test on this device. No school alert was sent."}
+            if body.kind == "all_clear":
+                aps["content-available"] = 1
             payload = {"aps": aps, "verifyd_safety": {"type": "remote_test", "kind": body.kind,
                        "test_id": test_id, "expires_at": expires}}
-            # Send once while online. A queued test must never replace a stored
-            # school notification. The app separately ignores stale previews.
+            # APNs coalesces this device's private banners only. Keep individual
+            # test IDs and Live Activity tags distinct from the shared banner ID.
             headers = {"authorization": "bearer " + bearer, "apns-push-type": "alert",
                        "apns-topic": "com.verifyd.safety", "apns-priority": "10",
-                       "apns-id": test_id, "apns-expiration": "0", "apns-collapse-id": tag}
+                       "apns-id": test_id, "apns-expiration": "0", "apns-collapse-id": "safety-private-device-test"}
             response = client.post(f"https://api.push.apple.com/3/device/{token}", headers=headers, json=payload)
             log.info("Safety private Apple test APNs id=%s kind=%s status=%d result=%s",
                      test_id, body.kind, response.status_code, "accepted" if response.is_success else "rejected")
@@ -451,7 +453,7 @@ def _student_devices(identity_id,school_id):
             ORDER BY d.installation LIMIT 8""",(identity_id,school_id))
         return [dict(d) for d in cur.fetchall()]
 
-def _current_device(device,identity_id,student_school_id=None):
+def _current_device(device,identity_id,student_school_id=None, *, urgent_parent=None, reminder=False):
     # A shared device may have switched accounts since the initial lookup.
     # Re-encrypting an unchanged registration rotates ciphertext. Match the token
     # digest and the exact session instead, including on a shared installation.
@@ -469,6 +471,17 @@ def _current_device(device,identity_id,student_school_id=None):
             sql="""SELECT 1 FROM verifyd_safety_native_devices d JOIN verifyd_voice_sessions s USING(session_id,identity_id)
                 WHERE d.installation=%s AND d.transport=%s AND d.digest=%s AND d.identity_id=%s AND d.session_id=%s AND s.revoked_at IS NULL"""
             args=(device["installation"],device["transport"],device["digest"],identity_id,device["session_id"])
+        if urgent_parent is not None:
+            # A queued alert may have waited behind other deliveries while
+            # the incident closed. Only repeats require an unacknowledged
+            # recipient here, since authorized backups may already have read it.
+            sql += """ AND EXISTS (
+                SELECT 1 FROM verifyd_safety_broadcasts b
+                JOIN verifyd_safety_broadcast_recipients r ON r.alert_id=b.alert_id
+                WHERE b.alert_id=%s AND b.closed_at IS NULL AND b.district_origin_id IS NULL
+                AND b.category<>'all_clear' AND r.recipient_id=%s AND r.revoked_at IS NULL
+                AND (%s OR r.acknowledged_at IS NULL))"""
+            args += (urgent_parent, identity_id, not reminder)
         with get_db() as conn:
             cur=conn.cursor();cur.execute(sql,args);return bool(cur.fetchone())
     except Exception as exc:
@@ -533,6 +546,10 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
         ttl = max(0, min(int(ttl), 86400))
         expires = int(time.time()) + ttl
         apns, android = native_payloads(category, tag, ttl, expires)
+        # The dispatcher gives enhanced repeats 30 seconds and initial
+        # alerts or backup requests 120 seconds. Recheck both before APNs.
+        urgent_parent = (tag.removeprefix("verifyd-broadcast-") if category == "urgent"
+                         and re.fullmatch(r"verifyd-broadcast-ssbc_[0-9a-f]{32}", tag) else None)
         # A slow Apple request must not delay Android dispatch.
         devices.sort(key=lambda d: d["transport"] != "fcm")
         with httpx.Client(http2=True, timeout=3) as client:
@@ -546,7 +563,9 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                     except (IndexError, KeyError, TypeError):
                         pass
                 match = f" match={code}" if code else ""
-                if not _current_device(device,identity_id,student_school_id):
+                parent = urgent_parent if device["transport"].startswith("apns-") else None
+                if not _current_device(device, identity_id, student_school_id,
+                                       urgent_parent=parent, reminder=ttl == 30):
                     log.warning("Safety native skipped transport=%s reason=binding_not_current%s", device["transport"], match)
                     continue
                 attempted += 1
@@ -570,9 +589,13 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                         bearer = _provider_token()
                         stage = "apns_request"
                         host = "api.sandbox.push.apple.com" if device["transport"] == "apns-sandbox" else "api.push.apple.com"
+                        # Merge only the corresponding school alert in Apple's
+                        # notification list. Preserve both distinct payload IDs
+                        # for delivery history, Android, and incident matching.
+                        collapse = android["data"].get("clears_key", android["data"]["key"])
                         headers = {"authorization": "bearer " + bearer, "apns-push-type": "alert",
                                    "apns-topic": "com.verifyd.safety", "apns-expiration": str(expires),
-                                   "apns-collapse-id": android["data"]["key"]}
+                                   "apns-collapse-id": collapse}
                         if category in {"urgent", "all_clear"}:
                             headers["apns-priority"] = "10"
                         response = client.post(f"https://{host}/3/device/{token}", headers=headers, json=apns)
