@@ -5564,8 +5564,7 @@ def admin_update_apikey(
 @app.get("/admin-delete-user/")
 def admin_delete_user(email: str = "", key: str = Depends(_legacy_admin_credential)):
     """
-    Permanently delete a user from the database.
-    Used for testing — removes all traces of the user so they can re-register fresh.
+    Remove the verification account and its pending email codes only.
     """
     if not _is_admin(key):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -5578,6 +5577,8 @@ def admin_delete_user(email: str = "", key: str = Depends(_legacy_admin_credenti
             cur = conn.cursor()
             cur.execute("DELETE FROM users WHERE email_lower = %s", (email_lower,))
             deleted = cur.rowcount
+            if not deleted:
+                return JSONResponse({"error": "User not found. Refresh the user list."}, status_code=404)
             cur.execute("DELETE FROM email_otp WHERE email_lower = %s", (email_lower,))
             conn.commit()
         log.info("Admin deleted user: %s", email_lower)
@@ -5819,7 +5820,8 @@ def admin_reset_user(email: str = "", key: str = Depends(_legacy_admin_credentia
     if not email:
         return JSONResponse({"error": "email required"}, status_code=400)
     try:
-        reset_period_uses(email)
+        if not reset_period_uses(email):
+            return JSONResponse({"error": "User not found. Refresh the user list."}, status_code=404)
         return {"status": "reset", "email": email}
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -5836,8 +5838,9 @@ def admin_upgrade_user(email: str = "", plan: str = "enterprise", key: str = Dep
     if plan not in valid_plans:
         return JSONResponse({"error": f"invalid plan, must be one of {valid_plans}"}, status_code=400)
     try:
-        get_or_create_user(email)
-        upgrade_user_plan(email, plan)
+        # A stale dashboard entry must never re-create a deleted account.
+        if not upgrade_user_plan(email, plan):
+            return JSONResponse({"error": "User not found. Refresh the user list."}, status_code=404)
         return {"status": "upgraded", "email": email, "plan": plan}
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)

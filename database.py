@@ -594,7 +594,7 @@ def increment_user_uses(email: str) -> dict:
     return get_user_status(email)
 
 
-def upgrade_user_plan(email: str, plan: str, paypal_sub_id: str = None) -> None:
+def upgrade_user_plan(email: str, plan: str, paypal_sub_id: str = None) -> bool:
     email_lower = email.strip().lower()
     now = datetime.now(timezone.utc).isoformat()
 
@@ -612,10 +612,13 @@ def upgrade_user_plan(email: str, plan: str, paypal_sub_id: str = None) -> None:
             """,
             (plan, now, paypal_sub_id, now, email_lower)
         )
-    log.info("User %s upgraded to plan: %s", email_lower, plan)
+        updated = cur.rowcount > 0
+    if updated:
+        log.info("User %s upgraded to plan: %s", email_lower, plan)
+    return updated
 
 
-def reset_period_uses(email: str) -> None:
+def reset_period_uses(email: str) -> bool:
     email_lower = email.strip().lower()
     now = datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
@@ -624,6 +627,7 @@ def reset_period_uses(email: str) -> None:
             "UPDATE users SET period_uses = 0, period_start = %s WHERE email_lower = %s",
             (now, email_lower)
         )
+        return cur.rowcount > 0
 
 
 # ─────────────────────────────────────────────────────────────
