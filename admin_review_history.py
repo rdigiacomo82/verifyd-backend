@@ -18,11 +18,12 @@ _EVENTS = {
         SELECT name AS handle,
                CASE action WHEN 'approve' THEN 'approved' WHEN 'reject' THEN 'rejected'
                    WHEN 'information' THEN 'information' WHEN 'revoke' THEN 'revoked'
+                   WHEN 'withdraw' THEN 'withdrawn'
                END AS status,
                event_at AS decided_at, FALSE AS is_test
         FROM vf_org_log
         WHERE request_id IS NOT NULL AND event_at IS NOT NULL AND name IS NOT NULL
-          AND action IN ('approve','reject','information','revoke')
+          AND action IN ('approve','reject','information','revoke','withdraw')
     """,
 }
 

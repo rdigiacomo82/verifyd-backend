@@ -64,6 +64,13 @@ class History(unittest.TestCase):
         self.assertEqual([r["status"] for r in events], ["revoked","approved","rejected"])
         self.assertTrue(all(r["handle"] == "Candidate" and not r["is_test"] for r in events))
 
+    def test_withdrawal_is_distinct_from_denial(self):
+        self.db.execute("PRAGMA query_only = 0")
+        self.db.execute("INSERT INTO vf_org_log VALUES ('sample','other','withdraw',8)")
+        self.db.execute("PRAGMA query_only = 1")
+        event = self.api.recent(self, "handle")[0]
+        self.assertEqual((event["handle"], event["status"]), ("sample", "withdrawn"))
+
     def test_latest_fifty_including_confirmed_trial(self):
         self.db.execute("PRAGMA query_only = 0")
         self.db.executemany("INSERT INTO vf_org_log VALUES ('group','case','reject',?)",
