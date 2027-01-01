@@ -1,4 +1,4 @@
-"""Read-only receipt counts for a single authorized school broadcast."""
+"""Aggregate broadcast receipts and isolated, audited staff follow-up."""
 from typing import Optional
 
 from fastapi import APIRouter, Header, HTTPException
@@ -84,3 +84,72 @@ def reach(school_id: str, alert_id: str, authorization: Optional[str] = Header(d
             raise HTTPException(404, detail={"error": "broadcast_not_found"})
 
     return JSONResponse(_summary(row), headers={"Cache-Control": "private, no-store"})
+
+
+# The access decision and the names must describe the same incident snapshot.
+# Only active staff roles from the original assignment can appear. An All Clear
+# is never a new opportunity to look up the people on its parent's recipient list.
+_STAFF_FOLLOW_UP = """
+    WITH members AS (
+        {role_sql} AND m.role IN ('principal','responder')
+    ), incident AS (
+        SELECT a.alert_id
+          FROM verifyd_safety_broadcasts a
+          JOIN members me ON me.identity_id = %s AND me.kind = %s
+     LEFT JOIN verifyd_safety_broadcast_recipients mine
+            ON mine.alert_id = a.alert_id AND mine.recipient_id = me.identity_id
+         WHERE a.school_id = %s AND a.alert_id = %s
+           AND a.closed_at IS NULL AND a.category <> 'all_clear'
+           AND a.parent_alert_id IS NULL
+           AND mine.revoked_at IS NULL
+           AND (me.kind = 'admin' OR
+                (me.kind = 'response' AND a.coordinator_id = me.identity_id
+                 AND (a.sender_id = me.identity_id OR mine.role_kind = me.kind)))
+    ), pending AS (
+        SELECT r.alert_id, i.display_name, i.handle
+          FROM incident a
+          JOIN verifyd_safety_broadcast_recipients r ON r.alert_id = a.alert_id
+          JOIN members m ON m.identity_id = r.recipient_id AND m.kind = r.role_kind
+          JOIN verifyd_identities i ON i.id = m.identity_id
+         WHERE r.role_kind IN ('admin','response','staff')
+           AND r.acknowledged_at IS NULL AND r.revoked_at IS NULL
+    )
+    SELECT p.alert_id IS NOT NULL AS present, p.display_name, p.handle
+      FROM incident a LEFT JOIN pending p ON p.alert_id = a.alert_id
+     ORDER BY p.handle
+"""
+
+
+@router.get("/schools/{school_id}/broadcasts/{alert_id}/staff-follow-up")
+def staff_follow_up(school_id: str, alert_id: str, authorization: Optional[str] = Header(default=None)):
+    """List outstanding staff on demand. No contact details, notifications or welfare claims."""
+    from database import get_db
+    from trust_voice_school_broadcasts import ROLE_SQL, enabled, extensions_enabled, gate, role
+    from trust_voice_school_safety_consents import POLICY_VERSION
+    from trust_voice_school_safety_training import _actor, _audit
+
+    actor_id = str(_actor(authorization)["id"])
+    if not enabled():
+        raise HTTPException(503, detail={"error": "broadcast_disabled"})
+
+    with get_db() as conn:
+        cur = conn.cursor()
+        kind, _ = role(cur, school_id, actor_id)
+        if kind != "admin" and not (kind == "response" and extensions_enabled()):
+            raise HTTPException(403, detail={"error": "broadcast_command_required"})
+        if not gate(cur, school_id):
+            raise HTTPException(403, detail={"error": "broadcast_school_not_ready"})
+        cur.execute(_STAFF_FOLLOW_UP.format(role_sql=ROLE_SQL),
+                    (POLICY_VERSION, POLICY_VERSION, school_id, actor_id, kind, school_id, alert_id))
+        rows = cur.fetchall()
+        if not rows:
+            raise HTTPException(404, detail={"error": "broadcast_not_found"})
+        # An accessible incident always returns one row, even if nobody is pending.
+        staff = [{"display_name": r["display_name"], "handle": r["handle"]}
+                 for r in rows if r["present"]]
+        if any(not (person["handle"] or "").strip() for person in staff):
+            raise HTTPException(409, detail={"error": "broadcast_follow_up_unavailable"})
+        _audit(cur, school_id, actor_id, "broadcast_staff_follow_up_viewed", alert_id)
+
+    return JSONResponse({"ok": True, "count": len(staff), "staff": staff},
+                        headers={"Cache-Control": "private, no-store", "Vary": "Authorization"})

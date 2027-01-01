@@ -8,7 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Literal, Optional
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from database import get_db
 from trust_voice_school_safety_training import _actor, _audit
 from trust_voice_school_safety_consents import _school_accepted, POLICY_VERSION
@@ -187,6 +187,11 @@ class AllClear(BaseModel):
 class Confirm(BaseModel):
     confirmed:Literal[True]
 
+class BackupTakeover(BaseModel):
+    confirmed: StrictBool
+    lead_unavailable: StrictBool
+    takeover_version: uuid.UUID
+
 class Reply(BaseModel):
     client_id:uuid.UUID
     body:str=Field(min_length=1,max_length=400)
@@ -280,6 +285,35 @@ def eligible_response_members(cur,school_id):
         WHERE q.kind IN ('admin','response') AND q.role='responder' AND i.email_verified
         ORDER BY i.handle""",(POLICY_VERSION,POLICY_VERSION,school_id))
     return [dict(x) for x in cur.fetchall()]
+
+
+def _selected_broadcast_backup(cur, school_id, aid, kind, *, lock=False):
+    # A legacy student-report escalation list does not authorize replacement
+    # of an active broadcast lead. Require an explicit, enabled broadcast team.
+    if kind not in COMMAND_ROLES:
+        return False
+    cur.execute("""SELECT m.response_accepted_at
+        FROM verifyd_safety_broadcast_response_policies p
+        JOIN verifyd_safety_training_members m ON m.school_id=p.school_id
+             AND m.identity_id=ANY(p.responder_ids) AND m.role='responder'
+        JOIN verifyd_identities i ON i.id=m.identity_id AND i.status='active' AND i.email_verified
+        WHERE p.school_id=%s AND p.enabled AND m.identity_id=%s"""
+        + (" FOR SHARE OF p,m,i" if lock else ""), (school_id, aid))
+    member = cur.fetchone()
+    if not member:
+        return False
+    if kind == "response":
+        return member["response_accepted_at"] is not None
+    cur.execute("""SELECT 1 FROM verifyd_safety_school_admin_delegations
+        WHERE school_id=%s AND identity_id=%s AND accepted_at IS NOT NULL AND revoked_at IS NULL"""
+        + (" FOR SHARE" if lock else ""), (school_id, aid))
+    return bool(cur.fetchone())
+
+
+def _takeover_version(school_id, aid, row):
+    # Optimistic version only. All authorization is rechecked under lock.
+    state = (school_id, row["alert_id"], aid, row["coordinator_id"], str(row["coordinator_accepted_at"]))
+    return uuid.uuid5(uuid.NAMESPACE_URL, repr(state))
 
 class BroadcastResponsePolicy(BaseModel):
     enabled: bool
@@ -375,7 +409,13 @@ def read_for(school_id,aid):
             ORDER BY (a.closed_at IS NULL) DESC,a.created_at DESC LIMIT 50""",
             (kind,kind,kind,aid,aid,aid,kind,aid,school_id,kind,aid,kind))
         alerts=[dict(x) for x in cur.fetchall()]
+        backup_candidate = (ready and extensions_enabled() and kind in COMMAND_ROLES
+                            and _selected_broadcast_backup(cur, school_id, aid, kind))
         for a in alerts:
+            if (backup_candidate and a["assigned_to_me"] and not a["closed_at"]
+                    and a["category"] != "all_clear" and a["coordinator_id"]
+                    and a["coordinator_id"] != aid and a["coordinator_accepted_at"]):
+                a["takeover_version"] = str(_takeover_version(school_id, aid, a))
             if kind in COMMAND_ROLES or (kind=="staff" and a["my_alert"]):
                 cur.execute("""SELECT role_kind,count(*) AS recipients,
                     count(provider_accepted_at) AS provider_accepted,count(acknowledged_at) AS acknowledged,
@@ -541,6 +581,60 @@ def coordinate(school_id:str,alert:str,payload:Confirm,authorization:Optional[st
             _audit(cur,school_id,aid,"broadcast_response_responsibility_accepted",alert)
     return {"ok":True,"coordination_accepted":True}
 
+
+@router.post("/schools/{school_id}/broadcasts/{alert}/coordination/takeover")
+def take_over_coordination(school_id: str, alert: str, payload: BackupTakeover,
+                           authorization: Optional[str] = Header(default=None)):
+    """Accept responsibility for exactly the displayed lead assignment. Never send or close."""
+    aid = str(_actor(authorization)["id"])
+    if not payload.confirmed or not payload.lead_unavailable:
+        fail(422, "broadcast_unavailable_lead_confirmation_required")
+    if not enabled() or not extensions_enabled():
+        fail(409, "broadcast_school_not_ready")
+    schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        kind, _ = role(cur, school_id, aid)
+        if kind not in COMMAND_ROLES:
+            fail(403, "broadcast_command_required")
+        # Serialize with acceptance, release, closure and All Clear. A second
+        # backup or a replay must refresh once the displayed assignment changes.
+        cur.execute("""SELECT a.alert_id,a.coordinator_id,a.coordinator_accepted_at,a.category,a.closed_at,
+                """ + VALID_COORDINATOR_SQL + """ AS coordinator_valid
+            FROM verifyd_safety_broadcasts a WHERE a.school_id=%s AND a.alert_id=%s FOR UPDATE OF a""",
+            (school_id, alert))
+        row = cur.fetchone()
+        if not row or row["closed_at"] or row["category"] == "all_clear":
+            fail(409, "broadcast_not_active")
+        if not gate(cur, school_id):
+            fail(409, "broadcast_school_not_ready")
+        if not _selected_broadcast_backup(cur, school_id, aid, kind, lock=True):
+            fail(403, "broadcast_designated_backup_required")
+        cur.execute("""SELECT 1 FROM verifyd_safety_broadcast_recipients
+            WHERE alert_id=%s AND recipient_id=%s AND role_kind=%s AND revoked_at IS NULL FOR SHARE""",
+            (alert, aid, kind))
+        if not cur.fetchone():
+            fail(403, "broadcast_designated_backup_required")
+        # The row locks above can wait on other transactions. Confirm the
+        # designation still corresponds to the current accepted school role.
+        if role(cur, school_id, aid)[0] != kind:
+            fail(403, "broadcast_designated_backup_required")
+        if (not row["coordinator_valid"] or not row["coordinator_accepted_at"]
+                or row["coordinator_id"] == aid
+                or _takeover_version(school_id, aid, row) != payload.takeover_version):
+            fail(409, "broadcast_coordination_changed")
+        cur.execute("""UPDATE verifyd_safety_broadcasts AS a
+            SET coordinator_id=%s,coordinator_accepted_at=clock_timestamp()
+            WHERE school_id=%s AND alert_id=%s AND closed_at IS NULL
+              AND coordinator_id=%s AND coordinator_accepted_at=%s AND """
+            + VALID_COORDINATOR_SQL + " RETURNING alert_id",
+            (aid, school_id, alert, row["coordinator_id"], row["coordinator_accepted_at"]))
+        if not cur.fetchone():
+            fail(409, "broadcast_coordination_changed")
+        _audit(cur, school_id, aid, "broadcast_unavailable_lead_taken_over", alert)
+    return {"ok": True, "coordination_accepted": True, "notifications_sent": False}
+
+
 @router.post("/schools/{school_id}/broadcasts/{alert}/coordination/release")
 def release_coordination(school_id:str,alert:str,payload:Confirm,authorization:Optional[str]=Header(default=None)):
     aid=str(_actor(authorization)["id"]);schema()
@@ -591,6 +685,12 @@ def all_clear(school_id:str,alert:str,payload:AllClear,background_tasks:Backgrou
                 return {"ok":True,"server_recorded":True,"alert_id":old["alert_id"],"duplicate":True}
             fail(409,"broadcast_all_clear_already_recorded")
         if original["closed_at"]:fail(409,"broadcast_closed")
+        # The unique request key is scoped to the school and sender, not to
+        # the incident. Reject reuse on another record under the school lock.
+        cur.execute("""SELECT 1 FROM verifyd_safety_broadcasts
+            WHERE school_id=%s AND sender_id=%s AND client_id=%s""",
+            (school_id,aid,str(payload.client_id)))
+        if cur.fetchone():fail(409,"broadcast_id_conflict")
         # Intersect the original snapshot with current authorized members. Include
         # the original sender (e.g. a teacher) if still authorized. Never expand to a new class.
         current={str(x["identity_id"]):x["kind"] for x in roster(cur,school_id,aid,original["audience"])}

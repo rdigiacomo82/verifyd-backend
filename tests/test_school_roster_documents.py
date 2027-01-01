@@ -47,6 +47,23 @@ class SchoolRosterDocumentParserTests(unittest.TestCase):
                     roster_documents._docx_rows(raw)
                 self.assertNotIn("secret",str(err.exception))
 
+    def test_document_names_match_managed_roster_length(self):
+        header=["Student Number","First Name","Last Name"]
+        good=["ABC","A"*60,"Last"]
+        self.assertEqual(roster_documents._collect_rows([header,good])[0]["first_name"],good[1])
+        for field in (1,2):
+            invalid=list(good)
+            invalid[field]="A"*61
+            with self.assertRaisesRegex(ValueError,"row 2 .*60 characters"):
+                roster_documents._collect_rows([header,invalid])
+
+    def test_word_student_limit_is_for_the_whole_document(self):
+        header=["Student Number","First Name","Last Name"]
+        raw=self.word([header,["ABC","Pat","Lee"]],[header,["DEF","Taylor","Sample"]])
+        with patch.object(roster_documents,"_MAX_STUDENTS",1):
+            with self.assertRaisesRegex(ValueError,"roster_too_large_split_into_files"):
+                roster_documents._docx_rows(raw)
+
     def test_repeat_aliases_and_competing_ids_block_import(self):
         for left,right in [("local_ref","school_ref"),("Roster Reference","Student ID"),
                            ("Primary Guardian Email","primary_guardian_email"),
