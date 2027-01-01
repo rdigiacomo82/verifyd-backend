@@ -139,6 +139,20 @@ def classroom_login(payload: Login):
             "session_id": secrets.token_hex(16)}
 
 
+@router.post("/therapy-reviewer-login")
+def therapy_login(payload: Login):
+    """Authenticate a local synthetic Therapy review, without any service token.
+
+    The client must implement the sample workspace. Do not grant Principal
+    authority, a Trust Voice session, professional access, or patient access.
+    """
+    if os.getenv("VERIFYD_THERAPY_APP_REVIEW_ENABLED", "").strip() != "1":
+        raise HTTPException(404, detail="not_found")
+    authenticated_principal(payload)
+    return {"scope": "therapy_sample", "expires_in_seconds": TTL,
+            "session_id": secrets.token_hex(16)}
+
+
 @router.post("/reviewer-login")
 def login(payload: Login):
     identity_id, school = authenticated_principal(payload)
