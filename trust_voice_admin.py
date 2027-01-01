@@ -57,6 +57,12 @@ ORDER BY i.created_at DESC
 """
 
 
+def dashboard_review_email():
+    """Server-controlled mailbox for owner codes. Never accept an address from a client."""
+    address = (os.getenv("VERIFYD_DASHBOARD_REVIEW_EMAIL") or "").strip().lower()
+    return address or "support@vfvid.com"
+
+
 def _require_admin(supplied: str) -> None:
     """Match existing ADMIN_KEY, but never accept a missing key or a URL query key."""
     configured = (os.environ.get("ADMIN_KEY") or "").strip()

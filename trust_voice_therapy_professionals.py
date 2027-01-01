@@ -6,7 +6,8 @@ or HIPAA-compliant processing.  No client records, documents or images accepted.
 
 Flags: VERIFYD_CIRCLE_THERAPY_REGISTRATION_ENABLED (default 0)
        VERIFYD_CIRCLE_THERAPY_ADMIN_IDS (exact vetted VeriFYD identity IDs)
-This module does not use an administrator API key in a web client.
+The app uses the existing reviewer bearer flow. The dashboard also requires
+a separately verified, short-lived reviewer session bound to a vetted identity.
 """
 from __future__ import annotations
 
@@ -380,43 +381,61 @@ def admin_applications(status:Literal['pending','approved','rejected','revoked',
 def decide(applicant_id:str,payload:Decision,authorization:Optional[str]=Header(default=None)):
     user=_auth(authorization)
     _admin(user)
+    _schema()
+    with get_db() as conn:
+        return _record_decision(conn.cursor(), user, applicant_id, payload)
+
+
+def _record_decision(cur, user, applicant_id, payload, submitted_at=None, reviewer_email=None):
+    # Both channels share status transitions, self-review protection, audit and notice.
+    _admin(user)
     if applicant_id==user:
         raise HTTPException(403,detail={'error':'self_approval_prohibited'})
     if payload.action=='approve' and not (payload.credential_verified and payload.adult_test_only_confirmed):
         raise HTTPException(422,detail={'error':'independent_verification_required'})
     if payload.action in ('reject','revoke') and len(payload.reason.strip())<3:
         raise HTTPException(422,detail={'error':'reason_required'})
-    _schema()
-    with get_db() as conn:
-        cur=conn.cursor()
-        cur.execute('''SELECT a.status,i.email_verified,i.status AS account_status
-            FROM verifyd_therapy_professional_applications a
-            JOIN verifyd_identities i ON i.id=a.identity_id
-            WHERE a.identity_id=%s FOR UPDATE''',(applicant_id,))
-        prior=cur.fetchone()
-        if not prior:
-            raise HTTPException(404,detail={'error':'application_not_found'})
-        state=prior['status']
-        if payload.action=='approve':
-            if state!='pending' or not prior['email_verified'] or prior['account_status']!='active':
-                raise HTTPException(409,detail={'error':'application_not_approvable'})
-            new='approved'
-        elif payload.action=='reject':
-            if state!='pending':raise HTTPException(409,detail={'error':'application_not_pending'})
-            new='rejected'
-        else:
-            if state!='approved':raise HTTPException(409,detail={'error':'application_not_approved'})
-            new='revoked'
-        reason=payload.reason.strip()
-        cur.execute('''UPDATE verifyd_therapy_professional_applications
-            SET status=%s,reviewed_by=%s,reviewed_at=NOW(),review_note=%s,updated_at=NOW()
-            WHERE identity_id=%s''',(new,user,reason,applicant_id))
-        cur.execute('''INSERT INTO verifyd_therapy_professional_decisions
-            (event_id,applicant_id,reviewer_id,previous_status,next_status,
-             reason,credential_check_attested)
-            VALUES(%s,%s,%s,%s,%s,%s,%s)''',
-            (str(uuid.uuid4()),applicant_id,user,state,new,reason,payload.credential_verified))
-        cur.execute('''INSERT INTO verifyd_therapy_professional_notices(notice_id,identity_id,kind)
-            VALUES (%s,%s,%s)''',(str(uuid.uuid4()),applicant_id,new))
+    cur.execute('''SELECT a.status,a.submitted_at,i.email_verified,i.status AS account_status
+        FROM verifyd_therapy_professional_applications a
+        JOIN verifyd_identities i ON i.id=a.identity_id
+        WHERE a.identity_id=%s FOR UPDATE''',(applicant_id,))
+    prior=cur.fetchone()
+    if not prior:
+        raise HTTPException(404,detail={'error':'application_not_found'})
+    if reviewer_email:
+        # The dashboard mailbox can itself have a separate VeriFYD identity.
+        # Check its ownership while both application and account rows are locked.
+        cur.execute('SELECT 1 FROM verifyd_identities WHERE id=%s AND email_lower=%s',
+                    (applicant_id, reviewer_email))
+        if cur.fetchone():
+            raise HTTPException(403, detail={'error': 'self_approval_prohibited'})
+    if submitted_at is not None and _display(prior)['submitted_at'] != submitted_at:
+        raise HTTPException(409, detail={'error': 'application_changed'})
+    state=prior['status']
+    if payload.action=='approve':
+        if state!='pending' or not prior['email_verified'] or prior['account_status']!='active':
+            raise HTTPException(409,detail={'error':'application_not_approvable'})
+        new='approved'
+    elif payload.action=='reject':
+        if state!='pending':raise HTTPException(409,detail={'error':'application_not_pending'})
+        new='rejected'
+    else:
+        if state!='approved':raise HTTPException(409,detail={'error':'application_not_approved'})
+        new='revoked'
+    reason=payload.reason.strip()
+    cur.execute('''UPDATE verifyd_therapy_professional_applications
+        SET status=%s,reviewed_by=%s,reviewed_at=NOW(),review_note=%s,updated_at=NOW()
+        WHERE identity_id=%s''',(new,user,reason,applicant_id))
+    cur.execute('''INSERT INTO verifyd_therapy_professional_decisions
+        (event_id,applicant_id,reviewer_id,previous_status,next_status,
+         reason,credential_check_attested)
+        VALUES(%s,%s,%s,%s,%s,%s,%s)''',
+        (str(uuid.uuid4()),applicant_id,user,state,new,reason,payload.credential_verified))
+    cur.execute('''INSERT INTO verifyd_therapy_professional_notices(notice_id,identity_id,kind)
+        VALUES (%s,%s,%s)''',(str(uuid.uuid4()),applicant_id,new))
     return {'status':new,'applicant_id':applicant_id,'notification_created':True,
             'practice_enabled':os.getenv('VERIFYD_CIRCLE_THERAPY_PRACTICE_ENABLED','0').strip().lower() in _YES}
+
+
+from therapy_owner_review import router as owner_review_router
+router.include_router(owner_review_router)
