@@ -140,3 +140,36 @@ def check_certified_delivery(bucket, cid, *, package=False, connect=None, media=
         raise _unavailable() from None
     if blocked:
         raise _blocked()
+
+LENS_FLAG = "VERIFYD_LEGACY_LENS_DELIVERY_GUARD"
+
+
+def check_lens_installer_delivery(bucket, key, *, connect=None):
+    """Hold a mutable installer URL if its audited key has a policy block.
+
+    Off until independently reviewed and verified. No claim that an unknown
+    installer is clean; this does not revoke URLs already issued.
+    """
+    flag = os.getenv(LENS_FLAG, "0")
+    if flag == "0":
+        return
+    if (flag != "1" or key != "lens/releases/current/VeriFYD_Lens_Setup.exe"
+            or not eligible(bucket, key)):
+        raise _unavailable()
+    try:
+        if connect is None:
+            from database import get_db
+            connect = get_db
+        with connect() as db:
+            with db.cursor() as cursor:
+                cursor.execute(
+                    """SELECT 1 FROM verifyd_legacy_r2_scan_audit_v1
+                    WHERE bucket=%s AND object_key_sha256=%s
+                    AND scan_verdict='blocked_by_policy' LIMIT 1""",
+                    (bucket, key_hash(key)),
+                )
+                blocked = cursor.fetchone() is not None
+    except Exception:
+        raise _unavailable() from None
+    if blocked:
+        raise _blocked()
