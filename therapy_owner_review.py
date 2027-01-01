@@ -196,10 +196,12 @@ def pending(token: str = Header("", alias=_SESSION), background_tasks: Backgroun
         if approval_mail_enabled():
             extra["approval_email"] = True
         rows = card(cur,"therapy") + rows
+        from admin_review_history import recent
+        history = recent(cur, "therapy")
     if extra and background_tasks is not None:
         from therapy_review_alerts import deliver
         background_tasks.add_task(deliver)
-    return {"applications": rows, "total": len(rows), **extra}
+    return {"applications": rows, "total": len(rows), "history": history, **extra}
 
 
 def _advance(token, data, operation):
