@@ -7,6 +7,7 @@ from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 import therapy_screening as screening
+import admin_review_withdrawals as withdrawals
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -71,11 +72,15 @@ def _digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _dashboard_owner(person):
+    owner = os.getenv("VERIFYD_DASHBOARD_THERAPY_REVIEWER", "").strip()
+    return bool(owner and owner == person["handle"])
+
+
 def _destination(person):
     # A dashboard alias is only a delivery preference for a pre-authorized owner.
     # It never adds an ID to the allowlist or reroutes independent reviewers.
-    owner = os.getenv("VERIFYD_DASHBOARD_THERAPY_REVIEWER", "").strip()
-    if owner and owner == person["handle"]:
+    if _dashboard_owner(person):
         return dashboard_review_email()
     return person["email_lower"]
 
@@ -157,7 +162,7 @@ def _actor(cur, token):
                 WHERE id=%s AND status='active' AND email_verified=TRUE FOR SHARE""", (actor,))
             person = cur.fetchone()
             if person and row["handle_lower"] == _binding(person):
-                return actor, _destination(person)
+                return actor, _destination(person), _dashboard_owner(person)
     raise HTTPException(403, "Verify the reviewer again.")
 
 
@@ -165,7 +170,7 @@ def _actor(cur, token):
 def lock(token: str = Header("", alias=_SESSION)):
     with get_db() as conn:
         cur = conn.cursor()
-        actor, destination = _actor(cur, token)
+        actor, destination, _ = _actor(cur, token)
         cur.execute("DELETE FROM verifyd_handle_challenges WHERE owner_key=%s", (_PREFIX + actor,))
     return {"locked": True}
 
@@ -176,7 +181,7 @@ def pending(token: str = Header("", alias=_SESSION), background_tasks: Backgroun
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        actor, destination = _actor(cur, token)
+        actor, destination, can_withdraw = _actor(cur, token)
         cur.execute("""SELECT a.identity_id,i.email_lower,i.handle,i.display_name AS account_name,
             i.status AS account_status,i.email_verified,a.display_name,a.professional_role,
             a.specialty,a.organization,a.license_jurisdiction,a.licensing_board,
@@ -201,7 +206,21 @@ def pending(token: str = Header("", alias=_SESSION), background_tasks: Backgroun
     if extra and background_tasks is not None:
         from therapy_review_alerts import deliver
         background_tasks.add_task(deliver)
-    return {"applications": rows, "total": len(rows), "history": history, **extra}
+    return {"applications": rows, "total": len(rows), "history": history,
+            "can_withdraw": can_withdraw, **extra}
+
+
+@router.post("/withdraw")
+def withdraw(data: withdrawals.TherapyWithdrawal, token: str = Header("", alias=_SESSION)):
+    from trust_voice_therapy_professionals import _schema
+    _schema()
+    with get_db() as conn:
+        cur = conn.cursor()
+        actor, _, allowed = _actor(cur, token)
+        if not allowed:
+            raise HTTPException(403, "Dashboard owner verification required.")
+        withdrawals.therapy(cur, actor, data)
+    return withdrawals.result(data.identity_id)
 
 
 def _advance(token, data, operation):
@@ -211,7 +230,7 @@ def _advance(token, data, operation):
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        actor, _ = _actor(cur, token)
+        actor, _, _ = _actor(cur, token)
         return operation(cur, actor, data)
 
 
@@ -231,7 +250,7 @@ def decide(data: Resolution, token: str = Header("", alias=_SESSION), background
     _schema()
     with get_db() as conn:
         cur = conn.cursor()
-        actor, destination = _actor(cur, token)
+        actor, destination, _ = _actor(cur, token)
         if not data.confirmed:
             raise HTTPException(422, "Confirm your decision.")
         approve = data.action == "approve"
