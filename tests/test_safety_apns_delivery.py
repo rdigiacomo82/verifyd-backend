@@ -54,7 +54,7 @@ class SafetyAppleDeliveryTests(unittest.TestCase):
                 self.assertNotIn("apns-priority", post.call_args.kwargs["headers"])
                 self.assertEqual(set(post.call_args.kwargs["json"]), {"aps"})
 
-    def test_school_clear_merges_only_the_corresponding_apple_broadcast(self):
+    def test_school_clear_has_its_own_banner_and_links_only_the_matching_emergency(self):
         def request(category, tag):
             outcome, post, _ = self.dispatch(category, tag=tag)
             self.assertEqual(outcome, (1, 1))
@@ -67,14 +67,19 @@ class SafetyAppleDeliveryTests(unittest.TestCase):
         parent, original = request("urgent", tag)
         clear, payload = request("all_clear", tag)
         self.assertEqual(parent, original["verifyd_safety"]["key"])
-        self.assertEqual(clear, parent)
-        self.assertEqual(clear, payload["verifyd_safety"]["clears_key"])
-        self.assertNotEqual(clear, payload["verifyd_safety"]["key"])
+        self.assertNotEqual(clear, parent)
+        self.assertEqual(parent, payload["verifyd_safety"]["clears_key"])
+        self.assertEqual(clear, payload["verifyd_safety"]["key"])
+        self.assertEqual(request("urgent", tag)[0], parent)
+        self.assertEqual(request("all_clear", tag)[0], clear)
+        self.assertEqual(payload["aps"]["sound"], "verifyd_all_clear.wav")
+        self.assertEqual(payload["aps"]["interruption-level"], "time-sensitive")
         self.assertNotIn("content-available", original["aps"])
         self.assertEqual(payload["aps"]["content-available"], 1)
         self.assertNotIn(tag, repr(payload))
-        other, _ = request("all_clear", "verifyd-broadcast-ssbc_" + "b"*32)
+        other, other_payload = request("all_clear", "verifyd-broadcast-ssbc_" + "b"*32)
         self.assertNotEqual(other, clear)
+        self.assertNotEqual(other_payload["verifyd_safety"]["clears_key"], parent)
         for unlinked in (tag+"x", "safety-test-" + "a"*36, "synthetic-incident"):
             identifier, payload = request("all_clear", unlinked)
             self.assertNotEqual(identifier, parent)
