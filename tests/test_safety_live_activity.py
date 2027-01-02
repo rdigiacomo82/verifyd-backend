@@ -108,6 +108,101 @@ class LiveActivityTests(unittest.TestCase):
         response = live.update_token(live.UpdateToken(installation=phone,activity_key=key,update_token=token), grant)
         return json.loads(response.body)
 
+    def status(self, proof, key, phone=PHONE):
+        response = live.activity_status(live.ActivityStatus(installation=phone, activity_key=key), proof)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        return json.loads(response.body)
+
+    def unavailable(self, code, proof, key, phone=PHONE):
+        with self.assertRaises(HTTPException) as error:
+            self.status(proof, key, phone)
+        self.assertEqual(error.exception.status_code, code)
+        self.assertEqual(error.exception.headers["Cache-Control"], "no-store")
+
+    def test_status_recovers_only_the_matching_end_without_token_or_side_effects(self):
+        proof = self.enroll()["update_grant"]
+        self.send()
+        key = self.last("start", START)["attributes"]["key"]
+        self.send(TAG2)
+        other = self.last("start", START)["attributes"]["key"]
+        active = {"registered": True, "ended": False}
+        self.assertEqual(self.status(proof, key), active)
+        with self.assertLogs(live.log, level="INFO") as logs:
+            self.clear(TAG)
+            stamp = self.db.execute("SELECT ended FROM verifyd_safety_activities WHERE activity_key=?", (key,)).fetchone()[0]
+            changes = self.db.total_changes
+            for age in (0, 59, 60, 7200):
+                with patch.object(live.time, "time", return_value=stamp+age):
+                    self.assertEqual(self.status(proof, key), {"registered": True, "ended": True, "ended_at": stamp})
+                    self.assertEqual(self.status(proof, other), active)
+            self.assertEqual(self.db.total_changes, changes)
+        self.assertEqual(self.web.post.call_count, 2)
+        records = " ".join(logs.output)
+        self.assertIn("end committed without update token", records)
+        self.assertIn("status ended=True", records)
+        for value in (key, other, PHONE, START, APNS, proof, TAG, "session", "user"):
+            self.assertNotIn(value, records)
+        self.assertTrue(self.update(proof, key)["ended"])
+        self.last("end", UPDATE)
+        self.assertEqual(self.web.post.call_count, 3)
+        self.assertEqual(self.status(proof, key)["ended_at"], stamp)
+        self.assertEqual(self.web.post.call_count, 3)
+
+    def test_status_rejects_missing_or_invalid_grants_and_wrong_card_or_phone(self):
+        self.unavailable(401, "a"*64, str(uuid4()))
+        proof = self.enroll()["update_grant"]
+        self.send()
+        key = self.last("start", START)["attributes"]["key"]
+        with patch.dict(self.session, session_id="other"):
+            second = self.enroll(installation=OTHER, token_digest=live._digest('aa'*32),
+                                 start_token="af"*64)["update_grant"]
+        for invalid in (None, "f"*63, "f"*64, second):
+            self.unavailable(401, invalid, key)
+        self.unavailable(401, proof, key, OTHER)
+        self.unavailable(404, second, key, OTHER)
+        self.unavailable(404, proof, str(uuid4()))
+        with self.assertRaises(ValidationError):
+            live.ActivityStatus(installation=PHONE, activity_key=key, update_token=UPDATE)
+        with patch.object(native, "enabled", return_value=False):
+            self.unavailable(503, proof, key)
+        self.web.post.assert_called_once()
+
+    def test_status_revalidates_active_ownership_even_for_an_ended_card(self):
+        proof = self.enroll()["update_grant"]
+        self.send()
+        key = self.last("start", START)["attributes"]["key"]
+        self.clear(TAG)
+        for change in ("UPDATE verifyd_voice_sessions SET revoked_at='now'",
+                       "UPDATE verifyd_identities SET status='disabled'",
+                       "UPDATE verifyd_safety_native_devices SET digest='changed'",
+                       "UPDATE verifyd_safety_native_devices SET session_id='other'",
+                       "DELETE FROM verifyd_safety_native_devices"):
+            with self.subTest(change=change):
+                self.db.execute(change)
+                self.unavailable(401, proof, key)  # The rejected request rolls back the change.
+        self.assertTrue(self.status(proof, key)["ended"])
+        self.enroll(start_token="")
+        self.unavailable(401, proof, key)
+
+    def test_status_private_deadline_and_unapproved_end(self):
+        proof = self.enroll()["update_grant"]
+        self.send()
+        school = self.last("start", START)["attributes"]["key"]
+        self.send(TAG, "all_clear")  # No authorized All Clear exists.
+        self.send("safety-test-"+str(uuid4()), private=True)
+        start = self.last("start", START)
+        private = start["attributes"]["key"]
+        self.send("safety-test-"+str(uuid4()), "all_clear", private=True)
+        with patch.object(live.time, "time", return_value=start["timestamp"] + 119):
+            self.assertTrue(self.status(proof, private)["ended"])
+            self.assertFalse(self.status(proof, school)["ended"])
+        with patch.object(live.time, "time", return_value=start["timestamp"] + 120):
+            self.unavailable(404, proof, private)
+            self.assertFalse(self.status(proof, school)["ended"])
+        self.db.execute("UPDATE verifyd_safety_activities SET ended=started-1")
+        self.db.commit()
+        self.unavailable(404, proof, school)
+
     def last(self, event, token):
         call = self.web.post.call_args
         self.assertEqual(call.args, ("https://api.push.apple.com/3/device/"+token,))

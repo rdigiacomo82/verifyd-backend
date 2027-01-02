@@ -105,7 +105,7 @@ class SafetyNotificationTests(unittest.TestCase):
         self.assertEqual(apple["aps"]["content-available"], 1)
         self.assertEqual(apple["aps"]["sound"], "verifyd_all_clear.wav")
         self.assertEqual(apple["aps"]["category"], "VERIFYD_SAFETY_ALL_CLEAR")
-        self.assertEqual(apple["aps"]["alert"]["title"], "All Clear update")
+        self.assertEqual(apple["aps"]["alert"]["title"], "🟢 Authorized All Clear")
         self.assertNotIn("content-available", repr(clear))
 
     def test_apple_routing_allowlist_and_time_sensitive_all_clear(self):
@@ -129,7 +129,8 @@ class SafetyNotificationTests(unittest.TestCase):
             with self.subTest(category=category):
                 apple, android = native_payloads(category, parent, 120, 900)
                 self.assertNotIn("clears_key", android["data"])
-                self.assertNotIn("content-available", apple["aps"])
+                self.assertEqual(apple["aps"].get("content-available"), 1 if category == "urgent" else None)
+                self.assertNotIn("content-available", android["data"])
         for tag in ("", "verifyd-principal-123", parent[:-1], parent + "x", parent + "\n"):
             with self.subTest(tag=tag):
                 apple, android = native_payloads("all_clear", tag, 120, 900)

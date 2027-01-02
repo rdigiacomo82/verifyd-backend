@@ -31,9 +31,12 @@ class StartToken(BaseModel, extra="forbid"):
     ios_major: int = Field(strict=True, ge=17, le=99)
 
 
-class UpdateToken(BaseModel, extra="forbid"):
+class ActivityStatus(BaseModel, extra="forbid"):
     installation: UUID
     activity_key: UUID
+
+
+class UpdateToken(ActivityStatus):
     update_token: str = Field(strict=True, max_length=1024, pattern=_TOKEN)
 
 
@@ -112,7 +115,7 @@ def _current(cur, installation, *, lock=False):
 
 def _check_grant(row, grant):
     if not row or not secrets.compare_digest(_open(row["grant_cipher"]), grant):
-        raise HTTPException(401, "Safety activity enrollment required")
+        raise HTTPException(401, "Safety activity enrollment required", headers={"Cache-Control": "no-store"})
 
 
 def _valid_grant(grant):
@@ -190,6 +193,43 @@ def start_token(body: StartToken, authorization: Optional[str] = Header(None),
         cur.execute("DELETE FROM verifyd_safety_activities WHERE deadline < %s", (int(time.time()) - 3600,))
     log.info("Safety ActivityKit start token enrolled ios=%d match=%s", body.ios_major, _match(installation))
     return _reply(registered=True, update_grant=proof)
+
+
+@router.post("/status")
+def activity_status(body: ActivityStatus, grant: Optional[str] = Header(None, alias=_GRANT)):
+    """Read one authenticated card receipt even if iOS has not supplied its update token."""
+    from trust_voice_safety_native_push import enabled, get_db
+    installation, key = str(body.installation), str(body.activity_key)
+    no_store = {"Cache-Control": "no-store"}
+    if not enabled():
+        raise HTTPException(503, "Safety push unavailable", headers=no_store)
+    if not _valid_grant(grant):
+        raise HTTPException(401, "Safety activity enrollment required", headers=no_store)
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT to_regclass('verifyd_safety_activities') AS activities")
+        if not cur.fetchone()["activities"]:
+            raise HTTPException(401, "Safety activity enrollment required", headers=no_store)
+        # A single read snapshot binds this key to the current signed-in phone.
+        # Never enroll a device, save a token, trigger a push or derive an end
+        # from a missing key, an ordinary notification or another card.
+        cur.execute("""SELECT d.grant_cipher, b.started, b.ended, b.deadline
+            FROM (SELECT a.installation, a.grant_cipher""" + _CURRENT + """) d
+            LEFT JOIN verifyd_safety_activities b
+              ON b.installation=d.installation AND b.activity_key=%s""", (installation, key))
+        row = cur.fetchone()
+        _check_grant(row, grant)
+    now = int(time.time())
+    if (row["deadline"] is None or not 0 < row["started"] <= now < row["deadline"]
+            or (row["ended"] is not None and not row["started"] <= row["ended"] <= now)):
+        raise HTTPException(404, "Activity unavailable", headers=no_store)
+    ended = row["ended"] is not None
+    log.info("Safety ActivityKit status ended=%s age_s=%d match=%s",
+             ended, now - row["started"], _match(installation))
+    if ended:
+        # Return the original end time so late reads never renew the green window.
+        return _reply(registered=True, ended=True, ended_at=int(row["ended"]))
+    return _reply(registered=True, ended=False)
 
 
 @router.post("/update-token")
@@ -336,7 +376,8 @@ def _transition(cur, installation, identity, session, digest, category, tag, pri
         WHERE installation=%s AND is_test=%s AND (route=%s OR is_test)
         AND ended IS NULL AND deadline>%s RETURNING activity_key,update_cipher""",
         (now, installation, test, route, now))
-    return [(str(r["activity_key"]), "end") for r in cur.fetchall() if r["update_cipher"]]
+    # A missing update token still leaves a committed receipt for the phone.
+    return [(str(r["activity_key"]) if r["update_cipher"] else None, "end") for r in cur.fetchall()]
 
 
 def _process(installation, identity, session, digest, category, tag, private, queued):
@@ -351,6 +392,9 @@ def _process(installation, identity, session, digest, category, tag, private, qu
                 return
             sends = _transition(cur, installation, identity, session, digest, category, tag, private)
         for key, event in sends:
+            if key is None:
+                log.info("Safety ActivityKit end committed without update token match=%s", _match(installation))
+                continue
             _safe_send(installation, key, event)
     except Exception as exc:
         log.warning("Safety ActivityKit unavailable error=%s", type(exc).__name__)

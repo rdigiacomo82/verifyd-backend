@@ -125,7 +125,7 @@ class NativeBroadcastDelivery(TestCase):
                     self.assertEqual(headers["apns-push-type"], "alert")
                     self.assertEqual(headers["apns-collapse-id"], keys[category])
                     self.assertEqual(apple.kwargs["json"]["verifyd_safety"]["key"], data["key"])
-                    self.assertEqual(apple.kwargs["json"]["aps"].get("content-available"), 1 if clear else None)
+                    self.assertEqual(apple.kwargs["json"]["aps"]["content-available"], 1)
                     self.assertEqual(apple.kwargs["json"]["aps"]["sound"],
                                      "verifyd_all_clear.wav" if clear else "verifyd_emergency_v2.wav")
                     if clear:
