@@ -38,7 +38,7 @@ def schema(cur):
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_dashboard_trials (
         product TEXT PRIMARY KEY CHECK(product IN ('therapy','handle')),
         applicant_email TEXT NOT NULL, submitted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','information')),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','information','withdrawn')),
         decided_at TIMESTAMPTZ, reviewer TEXT
     )""")
     cur.execute("""CREATE TABLE IF NOT EXISTS verifyd_dashboard_trial_mail (
@@ -124,6 +124,36 @@ def record(cur, product, actor, action, submitted_at=None):
         WHERE product=%s""",(states[action],actor,product))
     _queue(cur,product,"decision",x["applicant_email"])
     return states[action]
+
+
+def withdraw(cur, product, actor, confirm_handle, submitted_at=None):
+    if not enabled() or product not in _IDS:
+        raise HTTPException(404, "Test case unavailable.")
+    if confirm_handle != "@" + TEST_HANDLES[product]:
+        raise HTTPException(409, "Check the test handle and refresh the pending list.")
+    cur.execute("SELECT pg_advisory_xact_lock(541821553)")
+    cur.execute("""SELECT submitted_at FROM verifyd_dashboard_trials
+        WHERE product=%s AND status='pending' FOR UPDATE""", (product,))
+    row = cur.fetchone()
+    if not row or (product == "therapy" and row["submitted_at"].isoformat() != submitted_at):
+        raise HTTPException(409, "Test already decided or changed.")
+
+    # An existing two-row exercise table predates withdrawal. Upgrade only its
+    # known check constraint on first use, inside this same transaction.
+    cur.execute("""SELECT 1 FROM pg_constraint
+        WHERE conrelid='verifyd_dashboard_trials'::regclass
+          AND conname='verifyd_dashboard_trials_status_check' AND contype='c'
+          AND position('withdrawn' in pg_get_constraintdef(oid))=0""")
+    if cur.fetchone():
+        cur.execute("""ALTER TABLE verifyd_dashboard_trials
+            DROP CONSTRAINT verifyd_dashboard_trials_status_check,
+            ADD CONSTRAINT verifyd_dashboard_trials_status_check
+            CHECK (status IN ('pending','approved','rejected','information','withdrawn'))""")
+    cur.execute("""UPDATE verifyd_dashboard_trials
+        SET status='withdrawn',reviewer=%s,decided_at=NOW() WHERE product=%s""",
+                (actor, product))
+    cur.execute("""UPDATE verifyd_dashboard_trial_mail SET due_at=NULL
+        WHERE product=%s AND event='alert' AND receipt IS NULL""", (product,))
 
 
 def _claim(product=None):

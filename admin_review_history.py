@@ -38,7 +38,7 @@ def recent(cur, product):
                 UNION ALL
                 SELECT %s AS handle, status, decided_at, TRUE AS is_test
                 FROM verifyd_dashboard_trials
-                WHERE product=%s AND status IN ('approved','rejected','information')
+                WHERE product=%s AND status IN ('approved','rejected','information','withdrawn')
                   AND decided_at IS NOT NULL
             """
             params = (trials.TEST_HANDLES[product], product)

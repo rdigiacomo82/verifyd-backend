@@ -3,6 +3,7 @@ import hashlib
 import re
 import uuid, hmac, secrets, os
 import org_sources
+import admin_review_withdrawals as withdrawals
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -382,6 +383,14 @@ def cases():
         return JSONResponse({"total":total,"feeds":feeds,"cases":[dict(r) for r in rows],
                              "history":history,"audit":[r["handle_lower"] for r in cur.fetchall()]},
                             headers={"Cache-Control":"no-store"})
+
+@router.post("/withdraw", dependencies=[Depends(admin_key), Depends(owner)])
+def withdraw(data: withdrawals.HandleWithdrawal):
+    with get_db() as conn:
+        withdrawals.handle(conn.cursor(), data)
+    return JSONResponse(withdrawals.result(data.target),
+                        headers={"Cache-Control": "private, no-store"})
+
 
 class Decision(BaseModel):
     action: Literal["approve","reject","information","revoke","reserve","notify"]
