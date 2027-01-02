@@ -366,11 +366,11 @@ def _send_apple_test(body, owner, test_id, queued_at):
                 aps["content-available"] = 1
             payload = {"aps": aps, "verifyd_safety": {"type": "remote_test", "kind": body.kind,
                        "test_id": test_id, "expires_at": expires}}
-            # APNs coalesces this device's private banners only. Keep individual
-            # test IDs and Live Activity tags distinct from the shared banner ID.
+            # Give each private test its own banner. ActivityKit still limits
+            # a test All Clear to private cards on the same installation.
             headers = {"authorization": "bearer " + bearer, "apns-push-type": "alert",
                        "apns-topic": "com.verifyd.safety", "apns-priority": "10",
-                       "apns-id": test_id, "apns-expiration": "0", "apns-collapse-id": "safety-private-device-test"}
+                       "apns-id": test_id, "apns-expiration": "0", "apns-collapse-id": tag}
             response = client.post(f"https://api.push.apple.com/3/device/{token}", headers=headers, json=payload)
             log.info("Safety private Apple test APNs id=%s kind=%s status=%d result=%s",
                      test_id, body.kind, response.status_code, "accepted" if response.is_success else "rejected")
@@ -589,13 +589,12 @@ def deliver(identity_id, category, tag, ttl, *, apns_only=False, student_school_
                         bearer = _provider_token()
                         stage = "apns_request"
                         host = "api.sandbox.push.apple.com" if device["transport"] == "apns-sandbox" else "api.push.apple.com"
-                        # Merge only the corresponding school alert in Apple's
-                        # notification list. Preserve both distinct payload IDs
-                        # for delivery history, Android, and incident matching.
-                        collapse = android["data"].get("clears_key", android["data"]["key"])
+                        # Group retries of the same event only. All Clear has its
+                        # own banner and sound. The original tag still selects
+                        # the Live Activity, and clears_key links the in-app alert.
                         headers = {"authorization": "bearer " + bearer, "apns-push-type": "alert",
                                    "apns-topic": "com.verifyd.safety", "apns-expiration": str(expires),
-                                   "apns-collapse-id": collapse}
+                                   "apns-collapse-id": android["data"]["key"]}
                         if category in {"urgent", "all_clear"}:
                             headers["apns-priority"] = "10"
                         response = client.post(f"https://{host}/3/device/{token}", headers=headers, json=apns)

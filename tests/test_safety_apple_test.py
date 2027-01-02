@@ -131,7 +131,7 @@ class AppleDeviceTest(unittest.TestCase):
         headers = self.post.call_args.kwargs["headers"]
         self.assertEqual(headers, {"authorization": "bearer synthetic-provider", "apns-push-type": "alert",
                          "apns-topic": "com.verifyd.safety", "apns-priority": "10", "apns-id": test_id,
-                         "apns-expiration": "0", "apns-collapse-id": "safety-private-device-test"})
+                         "apns-expiration": "0", "apns-collapse-id": "safety-test-" + test_id})
         push = self.post.call_args.kwargs["json"]
         self.assertEqual(set(push), {"verifyd_safety", "aps"})
         expires = push["verifyd_safety"]["expires_at"]
@@ -159,7 +159,7 @@ class AppleDeviceTest(unittest.TestCase):
     def test_only_current_iphone_all_clear(self):
         self.assert_delivery("all_clear", "verifyd_all_clear.wav", "VERIFYD_SAFETY_ALL_CLEAR")
 
-    def test_private_pair_shares_banner_but_keeps_unique_test_ids_and_activity_tags(self):
+    def test_private_pair_uses_separate_banners_and_private_activity_tags(self):
         with patch.object(native.live_activity, "after_alert") as activity:
             self.queue()
             self.run_task()
@@ -168,7 +168,7 @@ class AppleDeviceTest(unittest.TestCase):
             self.queue("all_clear")
             self.run_task()
         first, second = [call.kwargs["headers"] for call in self.post.call_args_list]
-        self.assertEqual(first["apns-collapse-id"], second["apns-collapse-id"])
+        self.assertNotEqual(first["apns-collapse-id"], second["apns-collapse-id"])
         self.assertNotEqual(first["apns-id"], second["apns-id"])
         self.assertEqual(activity.call_count, 2)
         for request, event in zip(self.post.call_args_list, activity.call_args_list):

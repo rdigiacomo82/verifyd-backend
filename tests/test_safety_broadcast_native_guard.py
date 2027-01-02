@@ -63,7 +63,7 @@ class NativeBroadcastDelivery(TestCase):
         db.execute("INSERT INTO verifyd_safety_broadcasts VALUES (?,NULL,NULL,'shelter')", (self.parent,))
         # This fixture tests dispatch up to the provider boundary. The activity
         # worker has its own database and token fixtures in test_safety_live_activity.
-        self.enterContext(patch.object(native.live_activity, "after_alert"))
+        self.activity = self.enterContext(patch.object(native.live_activity, "after_alert"))
         db.execute("CREATE TABLE verifyd_voice_sessions (identity_id, session_id, revoked_at)")
         db.execute("""CREATE TABLE verifyd_safety_student_device_sessions
                       (school_id, student_id, session_hash, revoked_at, expires_at)""")
@@ -123,7 +123,7 @@ class NativeBroadcastDelivery(TestCase):
                     headers = apple.kwargs["headers"]
                     self.assertEqual(headers["apns-topic"], "com.verifyd.safety")
                     self.assertEqual(headers["apns-push-type"], "alert")
-                    self.assertEqual(headers["apns-collapse-id"], keys["urgent"])
+                    self.assertEqual(headers["apns-collapse-id"], keys[category])
                     self.assertEqual(apple.kwargs["json"]["verifyd_safety"]["key"], data["key"])
                     self.assertEqual(apple.kwargs["json"]["aps"].get("content-available"), 1 if clear else None)
                     self.assertEqual(apple.kwargs["json"]["aps"]["sound"],
@@ -131,6 +131,22 @@ class NativeBroadcastDelivery(TestCase):
                     if clear:
                         self.assertNotEqual(keys["urgent"], keys["all_clear"])
                         self.assertEqual(data["clears_key"], keys["urgent"])
+
+    def test_separate_apple_alerts_still_reach_the_same_activity(self):
+        self.enroll("staff")
+        banners = []
+        for clear in (False, True):
+            self.assertEqual(self.deliver("staff", clear), 1)
+            apple = self.send.call_args_list[-1].kwargs
+            banners.append(apple["headers"]["apns-collapse-id"])
+        self.assertNotEqual(*banners)
+        start, end = self.activity.call_args_list
+        self.assertEqual(start.args[:4], end.args[:4])
+        tag = "verifyd-broadcast-" + self.parent
+        self.assertEqual(start.args[4:], ("urgent", tag))
+        self.assertEqual(end.args[4:], ("all_clear", tag))
+        self.assertEqual(apple["json"]["verifyd_safety"]["clears_key"], banners[0])
+        self.assertEqual(apple["json"]["aps"]["content-available"], 1)
 
     def test_queued_apple_urgent_revalidates_the_original_incident_and_recipient(self):
         for role in ("staff", "student"):
