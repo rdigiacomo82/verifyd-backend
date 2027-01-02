@@ -1176,6 +1176,73 @@ def _student_subscriptions(identity_id,school_id):
             ORDER BY ps.updated_at DESC LIMIT 8""",(identity_id,school_id))
         return [dict(row) for row in cur.fetchall()]
 
+def _browser_registration_check(payload, endpoint, identity_id, *, session_id=None,
+                                school_id=None, student_session_hash=None):
+    """Test the exact binding. A shared browser must never move accounts on page load."""
+    from fastapi.responses import JSONResponse
+
+    # An absent, disabled, stale or differently owned endpoint always yields the
+    # same negative answer. Never return or log a subscription or another owner.
+    args = (identity_id, endpoint, payload.keys.p256dh.strip(), payload.keys.auth.strip())
+    if school_id is not None:
+        predicate = """
+            AND p.student_school_id = %s AND p.student_session_hash = %s
+            AND p.session_id IS NULL
+            AND EXISTS (
+                SELECT 1 FROM verifyd_safety_student_device_sessions s
+                 WHERE s.session_hash=p.student_session_hash
+                   AND s.student_id=p.identity_id AND s.school_id=p.student_school_id
+                   AND s.revoked_at IS NULL AND s.expires_at>NOW()
+            )"""
+        args += (school_id, student_session_hash)
+    else:
+        predicate = """
+            AND p.student_school_id IS NULL AND p.student_session_hash IS NULL
+            AND p.session_id = %s AND EXISTS (
+                SELECT 1 FROM verifyd_voice_sessions s
+                 WHERE s.session_id=p.session_id AND s.identity_id=p.identity_id
+                   AND s.revoked_at IS NULL
+            )"""
+        args += (session_id,)
+    with get_db() as conn:
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT 1 FROM verifyd_voice_push_subscriptions p
+             WHERE p.identity_id=%s AND p.endpoint=%s AND p.p256dh=%s
+               AND p.auth_secret=%s AND p.disabled_at IS NULL
+        """ + predicate, args)
+        subscribed = cur.fetchone() is not None
+    return JSONResponse(
+        {"ok": True, "subscribed": subscribed},
+        headers={"Cache-Control": "private, no-store",
+                 "Vary": "Authorization, X-VeriFYD-Safety-Session"},
+    )
+
+
+@router.post("/push/subscriptions/check")
+def check_browser_subscription(payload: PushSubscriptionPayload,
+                               authorization: Optional[str] = Header(default=None)):
+    identity, token = _auth_context(authorization)
+    if token.get("purpose") != "trust_voice_session" or not token.get("session_id"):
+        raise HTTPException(401, detail={"error":"persistent_session_required"})
+    if not _enabled() or not _configured():
+        raise HTTPException(503, detail={"error":"push_not_configured"})
+    return _browser_registration_check(
+        payload, _validate_endpoint(payload.endpoint), str(identity["id"]),
+        session_id=str(token["session_id"]),
+    )
+
+
+@router.post("/push/student-subscriptions/check")
+def check_student_browser_subscription(payload: PushSubscriptionPayload,
+        session: Optional[str] = Header(None, alias="X-VeriFYD-Safety-Session")):
+    ctx, digest = _student_push_context(session)
+    return _browser_registration_check(
+        payload, _student_endpoint(payload), ctx["student_id"],
+        school_id=ctx["school_id"], student_session_hash=digest,
+    )
+
+
 @router.get("/push/student-config")
 def student_push_config(response: Response, session: Optional[str]=Header(None,alias="X-VeriFYD-Safety-Session")):
     _student_push_context(session)

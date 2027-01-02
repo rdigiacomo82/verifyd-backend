@@ -15,6 +15,7 @@ else:
 
 BASE = "/trust-voice/school-safety/schools/a/broadcasts"
 PREVIEW = {"audience":"everyone", "include_registration_gaps":True}
+ROLE_PREVIEW = PREVIEW | {"include_role_counts":True}
 SELECTION = {"audience":"everyone", "members":[
     {"handle":"@Test_s", "role":"student"},
     {"handle":"test_g", "role":"guardian"},
@@ -140,3 +141,67 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(preview["audience_version"],missing["audience_version"])
         self.assertEqual(missing["registration_gaps"]["status"],"unavailable")
         self.assertNotIn("accounts_without_any",missing["registration_gaps"])
+
+    def test_role_counts_require_principal_and_both_explicit_flags(self):
+        roles_only = {"audience":"everyone", "include_role_counts":True}
+        self.post(roles_only,"/preview",422)
+        for value in ("true",1,None):
+            self.post(PREVIEW | {"include_role_counts":value},"/preview",422)
+        for user in ("a1","t","g","s","pb"):
+            for body in (roles_only,ROLE_PREVIEW):
+                self.post(body,"/preview",403,user)
+        self.post(SELECTION | {"include_role_counts":True},status=422)
+        self.post(roles_only | {"client_id":str(uuid4()),"category":"fire","hold_confirmed":True},"",422)
+        missing = self.post(ROLE_PREVIEW,"/preview")["registration_gaps"]
+        self.assertEqual(missing["status"],"unavailable")
+        self.assertNotIn("by_role",missing)
+        self.flags.update(native=False,web=False)
+        disabled = self.post(ROLE_PREVIEW,"/preview")["registration_gaps"]
+        self.assertEqual(disabled["status"],"disabled")
+        self.assertNotIn("by_role",disabled)
+
+    def test_six_account_role_counts_deduplicate_devices_and_respect_scope(self):
+        self.rows("""
+            DELETE FROM verifyd_safety_training_members WHERE identity_id='t2';
+            UPDATE verifyd_safety_training_members SET response_accepted_at=NOW() WHERE identity_id='t';
+            INSERT INTO verifyd_safety_training_signoffs VALUES
+                ('a','su','su','student','synthetic',NULL),('a','gu','su','guardian','synthetic',NULL);
+            INSERT INTO verifyd_safety_training_guardians VALUES('a','su','gu');
+            CREATE TABLE verifyd_voice_sessions(identity_id TEXT,session_id TEXT,revoked_at TIMESTAMPTZ);
+            CREATE TABLE verifyd_safety_native_devices(identity_id TEXT,session_id TEXT,transport TEXT);
+            CREATE TABLE verifyd_safety_student_native_devices(identity_id TEXT,session_hash TEXT,school_id TEXT,transport TEXT);
+            CREATE TABLE verifyd_voice_push_subscriptions(identity_id TEXT,session_id TEXT,disabled_at TIMESTAMPTZ,
+                student_school_id TEXT,student_session_hash TEXT);
+            CREATE TABLE verifyd_safety_student_device_sessions(student_id TEXT,session_hash TEXT,school_id TEXT,
+                revoked_at TIMESTAMPTZ,expires_at TIMESTAMPTZ);
+            INSERT INTO verifyd_voice_sessions VALUES ('a1','live',NULL),('p','sender',NULL),('gu','expired',NOW());
+            INSERT INTO verifyd_safety_native_devices VALUES
+                ('a1','live','apns-production'),('a1','live','apns-production'),('a1','live','fcm'),
+                ('p','sender','fcm'),('gu','expired','fcm');
+            INSERT INTO verifyd_voice_push_subscriptions VALUES ('a1','live',NULL,NULL,NULL),('g',NULL,NOW(),NULL,NULL);
+            INSERT INTO verifyd_safety_student_device_sessions VALUES
+                ('s','current','a',NULL,NOW()+INTERVAL '1 hour'),('su','elsewhere','b',NULL,NOW()+INTERVAL '1 hour');
+            INSERT INTO verifyd_safety_student_native_devices VALUES ('su','elsewhere','b','fcm');
+        """)
+        def summary(eligible,registered):
+            return {"eligible":eligible,"registered":registered,"missing":eligible-registered}
+        def check(audience,expected):
+            plain=self.post(PREVIEW | {"audience":audience},"/preview")
+            report=self.post(ROLE_PREVIEW | {"audience":audience},"/preview")
+            by_role=report["registration_gaps"].pop("by_role")
+            self.assertEqual(report,plain)
+            self.assertEqual(by_role,dict(zip(("staff","student","guardian"),expected)))
+            self.assertEqual(sum(x["registered"] for x in by_role.values()),plain["registration_gaps"]["accounts_with_any"])
+        empty=summary(0,0)
+        none,one,both=(summary(2,n) for n in range(3))
+        check("everyone",(one,none,none))
+        check("staff",(one,empty,empty))
+        self.rows("""INSERT INTO verifyd_safety_student_native_devices VALUES ('s','current','a','fcm');
+            INSERT INTO verifyd_voice_push_subscriptions VALUES ('g',NULL,NULL,NULL,NULL),('s',NULL,NULL,'a','current');
+            INSERT INTO verifyd_voice_sessions VALUES ('t','ready',NULL);
+            INSERT INTO verifyd_safety_native_devices VALUES ('t','ready','fcm');""")
+        check("everyone",(both,one,one))
+        check("students",(both,one,empty))
+        check("guardians",(both,empty,one))
+        self.flags.update(supervised_web=False,supervised_native=False)
+        check("everyone",(both,none,one))
