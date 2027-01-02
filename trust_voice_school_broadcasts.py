@@ -534,6 +534,7 @@ def _broadcast_recipients(cur,school_id,aid,payload,grade,label,expected=None):
 
 class BroadcastPreview(BroadcastAudience):
     include_registration_gaps: StrictBool = False
+    include_role_counts: StrictBool = False
 
 
 class RehearsalMember(BaseModel, extra="forbid"):
@@ -587,7 +588,7 @@ def rehearse(school_id:str, payload:BroadcastRehearsal, authorization:Optional[s
     }, headers={"Cache-Control":"private, no-store", "Vary":"Authorization"})
 
 
-def _registration_gaps(cur, school_id, recipients):
+def _registration_gaps(cur, school_id, recipients, *, include_role_counts=False):
     """Count accounts with candidate registrations, not devices or successful delivery."""
     from trust_voice_safety_native_push import enabled as native_enabled, student_enabled
     from trust_voice_push import _enabled, _configured, _student_push_enabled
@@ -607,18 +608,18 @@ def _registration_gaps(cur, school_id, recipients):
     checks = []
     args = [[str(x["identity_id"]) for x in recipients], [x["kind"] for x in recipients]]
     if native:
-        checks.append("""SELECT r.id, 'native' AS channel FROM roster r
+        checks.append("""SELECT r.id, r.kind, 'native' AS channel FROM roster r
             JOIN verifyd_safety_native_devices d ON d.identity_id=r.id
             JOIN verifyd_voice_sessions s ON s.identity_id=d.identity_id AND s.session_id=d.session_id
             WHERE s.revoked_at IS NULL AND d.transport IN ('apns-production','apns-sandbox','fcm')""")
     if web:
-        checks.append("""SELECT r.id, 'web' AS channel FROM roster r
+        checks.append("""SELECT r.id, r.kind, 'web' AS channel FROM roster r
             JOIN verifyd_voice_push_subscriptions p ON p.identity_id=r.id
             WHERE p.student_school_id IS NULL AND p.disabled_at IS NULL AND (p.session_id IS NULL OR EXISTS (
                 SELECT 1 FROM verifyd_voice_sessions s
                 WHERE s.identity_id=p.identity_id AND s.session_id=p.session_id AND s.revoked_at IS NULL))""")
     if sn:
-        checks.append("""SELECT r.id, 'native' AS channel FROM roster r
+        checks.append("""SELECT r.id, r.kind, 'native' AS channel FROM roster r
             JOIN verifyd_safety_student_native_devices d ON d.identity_id=r.id
             JOIN verifyd_safety_student_device_sessions s ON s.session_hash=d.session_hash
                 AND s.school_id=d.school_id AND s.student_id=d.identity_id
@@ -626,7 +627,7 @@ def _registration_gaps(cur, school_id, recipients):
                 AND d.transport IN ('apns-production','apns-sandbox','fcm')""")
         args.append(school_id)
     if sw:
-        checks.append("""SELECT r.id, 'web' AS channel FROM roster r
+        checks.append("""SELECT r.id, r.kind, 'web' AS channel FROM roster r
             JOIN verifyd_voice_push_subscriptions p ON p.identity_id=r.id
             JOIN verifyd_safety_student_device_sessions s ON s.session_hash=p.student_session_hash
                 AND s.school_id=p.student_school_id AND s.student_id=p.identity_id
@@ -662,22 +663,38 @@ def _registration_gaps(cur, school_id, recipients):
     if not cur.fetchone()["available"]:
         return {"status":"unavailable", **channels}
 
+    # Count distinct accounts across all routes once per group. Keep individual
+    # registration status, identities, channel ownership and devices private.
+    role_columns = """
+        , count(DISTINCT id) FILTER (WHERE kind IN ('admin','response','staff')) AS staff_registered
+        , count(DISTINCT id) FILTER (WHERE kind='student') AS student_registered
+        , count(DISTINCT id) FILTER (WHERE kind='guardian') AS guardian_registered
+    """ if include_role_counts else ""
     cur.execute("""
         WITH roster(id,kind) AS (SELECT * FROM unnest(%s::text[], %s::text[])), routes AS (
     """ + " UNION ALL ".join(checks) + """
         ) SELECT count(DISTINCT id) AS any_count,
                  count(DISTINCT id) FILTER (WHERE channel='native') AS native_count,
                  count(DISTINCT id) FILTER (WHERE channel='web') AS web_count
+    """ + role_columns + """
             FROM routes
     """, tuple(args))
     row = cur.fetchone()
     total = len(recipients)
-    return {"status":"counted", **channels,
+    result = {"status":"counted", **channels,
             "accounts_with_native": row["native_count"] if native else None,
             "accounts_without_native": total-row["native_count"] if native else None,
             "accounts_with_web": row["web_count"] if web else None,
             "accounts_with_any": row["any_count"],
             "accounts_without_any": total-row["any_count"]}
+    if include_role_counts:
+        eligible = Counter("staff" if x["kind"] in SENDER_ROLES else x["kind"] for x in recipients)
+        result["by_role"] = {}
+        for group in ("staff", "student", "guardian"):
+            registered = row[group + "_registered"]
+            result["by_role"][group] = {"eligible":eligible[group], "registered":registered,
+                                        "missing":eligible[group]-registered}
+    return result
 
 
 @router.post("/schools/{school_id}/broadcasts/preview")
@@ -692,9 +709,13 @@ def preview(school_id:str,payload:BroadcastPreview,authorization:Optional[str]=H
         cur=conn.cursor()
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         include_gaps = getattr(payload, "include_registration_gaps", False)
-        grade,label=_broadcast_scope(cur,school_id,aid,payload,principal_only=include_gaps)
+        include_roles = getattr(payload, "include_role_counts", False)
+        grade,label=_broadcast_scope(cur,school_id,aid,payload,principal_only=include_gaps or include_roles)
+        if include_roles and not include_gaps:
+            fail(422,"broadcast_role_counts_require_registration_gaps")
         recipients,version=_broadcast_recipients(cur,school_id,aid,payload,grade,label)
-        extra = {"registration_gaps": _registration_gaps(cur,school_id,recipients)} if include_gaps else {}
+        extra = {"registration_gaps": _registration_gaps(
+            cur,school_id,recipients,include_role_counts=include_roles)} if include_gaps else {}
     return JSONResponse({
         "ok": True, "recipient_count": len(recipients),
         "recipient_role_counts": dict(Counter(row["kind"] for row in recipients)),
