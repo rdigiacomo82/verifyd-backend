@@ -362,8 +362,7 @@ def _send_apple_test(body, owner, test_id, queued_at):
             label = "emergency" if body.kind == "urgent" else "All Clear"
             aps["alert"] = {"title": f"TEST ONLY · Safety {label} sound",
                             "body": "This is a test on this device. No school alert was sent."}
-            if body.kind == "all_clear":
-                aps["content-available"] = 1
+            aps["content-available"] = 1
             payload = {"aps": aps, "verifyd_safety": {"type": "remote_test", "kind": body.kind,
                        "test_id": test_id, "expires_at": expires}}
             # Give each private test its own banner. ActivityKit still limits

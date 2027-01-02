@@ -62,16 +62,20 @@ def native_payloads(category, tag, ttl, expires_at, *, critical=False):
         android["data"]["notice"] = category
     # School broadcasts reuse the original ssbc_ parent tag on an authorized
     # all-clear. Link only that alert without changing either push key.
-    if category == "all_clear" and re.fullmatch(r"verifyd-broadcast-ssbc_[0-9a-f]{32}", tag):
+    school_broadcast = bool(re.fullmatch(r"verifyd-broadcast-ssbc_[0-9a-f]{32}", tag))
+    if category == "all_clear" and school_broadcast:
         android["data"]["clears_key"] = hashlib.sha256(tag.encode()).hexdigest()
     apple = {"aps": aps}
     if time_sensitive:
         # Only opaque routing data. Never forward an entire provider payload.
         metadata = {"type": category, "key": key, "expires_at": str(expires_at)}
+        if school_broadcast:
+            # Keep the visible alert and sound. Let iOS wake Safety to collect
+            # the card token at start, or verify the matching end without it.
+            aps["content-available"] = 1
+            aps["alert"]["title"] = ("🟢 Authorized All Clear" if category == "all_clear"
+                                     else "🔴 Urgent school alert")
         if "clears_key" in android["data"]:
             metadata["clears_key"] = android["data"]["clears_key"]
-            # The visible alert remains primary. A background callback can
-            # additionally reconcile a missed Live Activity end on this phone.
-            aps["content-available"] = 1
         apple["verifyd_safety"] = metadata
     return apple, android

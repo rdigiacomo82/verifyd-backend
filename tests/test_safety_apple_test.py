@@ -140,10 +140,7 @@ class AppleDeviceTest(unittest.TestCase):
         self.assertEqual(push["verifyd_safety"], {"type": "remote_test", "kind": kind,
                          "test_id": test_id, "expires_at": expires})
         aps = push["aps"]
-        if kind == "all_clear":
-            self.assertEqual(aps["content-available"], 1)
-        else:
-            self.assertNotIn("content-available", aps)
+        self.assertEqual(aps["content-available"], 1)
         self.assertEqual(aps["sound"], sound)
         self.assertEqual(aps["category"], category)
         self.assertEqual(aps["interruption-level"], "time-sensitive")
