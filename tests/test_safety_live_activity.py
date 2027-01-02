@@ -321,6 +321,79 @@ class LiveActivityTests(unittest.TestCase):
         self.assertFalse(self.update(proof,key)["ended"])
         self.assertEqual(self.web.post.call_count,3)
 
+    def test_private_wake_pair_preserves_banners_and_adds_only_nested_activity_sounds(self):
+        proof = self.enroll(ios_major=27)["update_grant"]
+        self.db.execute("ALTER TABLE verifyd_identities ADD COLUMN handle_lower TEXT DEFAULT 'fixture'")
+        self.db.execute("UPDATE verifyd_safety_native_devices SET ciphertext=? WHERE installation=?",
+                        (live._seal(APNS), PHONE))
+        self.db.commit()
+        now = int(time.time())
+        def request(kind):
+            body = native.AppleTest(installation=PHONE, token_digest=live._digest(APNS), kind=kind)
+            with patch.object(native, "_TEST_HANDLE", "fixture"):
+                native._send_apple_test(body, ("user", "session"), str(uuid4()), time.monotonic()-15)
+        with self.assertLogs(live.log, level="INFO") as logs:
+            request("urgent")
+            self.assertEqual(self.web.post.call_count, 2)
+            start = self.web.post.call_args.kwargs["json"]["aps"]
+            key = start["attributes"]["key"]
+            self.assertTrue(start["attributes"]["isTest"])
+            self.update(proof, key)
+            with patch.object(live.time, "time", return_value=now+45):
+                request("all_clear")
+        self.assertEqual(self.web.post.call_count, 4)
+        for i, event, sound, token in [(0, "start", "verifyd_emergency_v2.wav", START),
+                                        (2, "end", "verifyd_all_clear.wav", UPDATE)]:
+            banner, card = self.web.post.call_args_list[i:i+2]
+            self.assertEqual(banner.kwargs["headers"]["apns-push-type"], "alert")
+            self.assertEqual(banner.kwargs["json"]["verifyd_safety"]["type"], "remote_test")
+            self.assertEqual(banner.kwargs["json"]["aps"]["sound"], sound)
+            self.assertEqual(banner.kwargs["json"]["aps"]["interruption-level"], "time-sensitive")
+            self.assertEqual(card.kwargs["headers"]["apns-push-type"], "liveactivity")
+            self.assertEqual(card.kwargs["headers"]["apns-priority"], "10")
+            self.assertTrue(card.args[0].endswith("/"+token))
+            aps = card.kwargs["json"]["aps"]
+            self.assertEqual(aps["event"], event)
+            self.assertTrue(aps["alert"]["title"].startswith("TEST ONLY"))
+            self.assertEqual(aps["alert"]["sound"], sound)
+            self.assertNotIn("sound", aps)
+            self.assertIn("private ActivityKit sound event="+event+" status=200 result=accepted", str(logs.output))
+        self.assertEqual(aps["content-state"], {"phase":"all_clear", "sentAt":now+45})
+        self.assertEqual(aps["dismissal-date"], now+105)
+        # Rebinding on the same card must never replay the sound.
+        with patch.object(live.time, "time", return_value=now+47):
+            self.assertTrue(self.update(proof, key, "97"*64)["ended"])
+            self.last("end", "97"*64)
+
+    def test_private_sound_is_not_used_for_school_or_late_token(self):
+        proof = self.enroll()["update_grant"]
+        args = (PHONE, "user", "session", live._digest(APNS))
+        live._process(*args, "urgent", TAG, False, time.monotonic(), test_sound="verifyd_emergency_v2.wav")
+        school = self.last("start", START)["attributes"]["key"]
+        self.update(proof, school)
+        self.send("safety-test-"+str(uuid4()), private=True)
+        test = self.last("start", START)["attributes"]["key"]
+        live.after_alert(*args, "all_clear", "safety-test-"+str(uuid4()), private=True,
+                         test_sound="verifyd_all_clear.wav")
+        self.assertEqual(self.web.post.call_count, 2)
+        self.assertTrue(self.update(proof, test, "06"*64)["ended"])
+        self.last("end", "06"*64)
+        self.assertFalse(self.status(proof, school)["ended"])
+        self.clear(TAG)
+        self.last("end", UPDATE)
+
+    def test_multiple_private_cards_clear_without_extra_sounds(self):
+        proof = self.enroll()["update_grant"]
+        for token in ("06"*64, "07"*64):
+            self.send("safety-test-"+str(uuid4()), private=True)
+            self.update(proof, self.last("start",START)["attributes"]["key"], token)
+        live.after_alert(PHONE, "user", "session", live._digest(APNS), "all_clear",
+                         "safety-test-"+str(uuid4()), private=True, test_sound="verifyd_all_clear.wav")
+        self.assertEqual(self.web.post.call_count, 4)
+        for call in self.web.post.call_args_list[2:]:
+            self.assertEqual(call.kwargs["json"]["aps"]["event"], "end")
+            self.assertNotIn("sound", call.kwargs["json"]["aps"]["alert"])
+
     def test_private_token_after_clear_window_sends_only_final_cleanup(self):
         proof = self.enroll()["update_grant"]
         self.send("safety-test-"+str(uuid4()), private=True)

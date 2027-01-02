@@ -283,14 +283,13 @@ def _payload(item, event, now):
         aps["stale-date"] = item["started"] + (120 if test else 900)
         if item["ios_major"] >= 18:
             aps["input-push-token"] = 1
-        # A visible alert is required for remote start. The ordinary notification owns sound.
+        # A visible alert is required for remote start. School sounds stay on ordinary notifications.
         aps["alert"] = ({"title": "TEST ONLY · Safety", "body": "This is a private test. No school alert was sent."}
                         if test else {"title": "Safety alert", "body": "Open Safety for current instructions."})
     else:
         aps["dismissal-date"] = event_time + 60
-        # Request a visual refresh for the matching card. Only the regular
-        # notification owns sound. Late token recovery must still end a red
-        # card without announcing an expired All Clear as new.
+        # Late token recovery must still end a red card without announcing
+        # an expired All Clear as new.
         if event_time <= now < aps["dismissal-date"]:
             aps["alert"] = (
                 {"title": "TEST ONLY · All Clear", "body": "Private test only. No school alert was sent."}
@@ -300,7 +299,7 @@ def _payload(item, event, now):
     return {"aps": aps}
 
 
-def _safe_send(installation, key, event):
+def _safe_send(installation, key, event, *, test_sound=None):
     try:
         import httpx
         from trust_voice_native_calls import _provider_token
@@ -330,6 +329,11 @@ def _safe_send(installation, key, event):
             if not re.fullmatch(_TOKEN, token) or not secrets.compare_digest(_digest(token), item[kind + "_digest"]):
                 return
             payload = _payload(item, event, now)
+            # The sound comes from the server's accepted private alert, never
+            # from client input. Token recovery uses the silent default.
+            alert = payload["aps"].get("alert")
+            if item["is_test"] and alert and test_sound:
+                alert["sound"] = test_sound
             # Never extend the APNs storage window on token rotation. Ask for
             # an immediate, non-stored cleanup when the minute has elapsed.
             dismiss_at = payload["aps"].get("dismissal-date", 0)
@@ -340,6 +344,9 @@ def _safe_send(installation, key, event):
                                    headers=headers, json=payload)
             log.info("Safety ActivityKit APNs event=%s test=%s status=%d result=%s match=%s",
                      event, item["is_test"], response.status_code, _outcome(response), _match(installation))
+            if alert and "sound" in alert:
+                log.info("Safety private ActivityKit sound event=%s status=%d result=%s",
+                         event, response.status_code, _outcome(response))
     except Exception as exc:
         log.warning("Safety ActivityKit send unavailable error=%s", type(exc).__name__)
 
@@ -380,7 +387,7 @@ def _transition(cur, installation, identity, session, digest, category, tag, pri
     return [(str(r["activity_key"]) if r["update_cipher"] else None, "end") for r in cur.fetchall()]
 
 
-def _process(installation, identity, session, digest, category, tag, private, queued):
+def _process(installation, identity, session, digest, category, tag, private, queued, *, test_sound=None):
     try:
         from trust_voice_safety_native_push import enabled, get_db
         if not enabled() or time.monotonic() - queued > 15:
@@ -395,12 +402,17 @@ def _process(installation, identity, session, digest, category, tag, private, qu
             if key is None:
                 log.info("Safety ActivityKit end committed without update token match=%s", _match(installation))
                 continue
-            _safe_send(installation, key, event)
+            # Limit the extra tone to one unambiguous private transition.
+            # A single clear can close multiple outstanding test cards.
+            if private and len(sends) == 1 and test_sound:
+                _safe_send(installation, key, event, test_sound=test_sound)
+            else:
+                _safe_send(installation, key, event)
     except Exception as exc:
         log.warning("Safety ActivityKit unavailable error=%s", type(exc).__name__)
 
 
-def after_alert(installation, identity, session, digest, category, tag, *, private=False):
+def after_alert(installation, identity, session, digest, category, tag, *, private=False, test_sound=None):
     """Only called for already authorized, exact production registrations. Never select recipients."""
     try:
         if (category not in ("urgent", "all_clear") or not session or
@@ -410,7 +422,7 @@ def after_alert(installation, identity, session, digest, category, tag, *, priva
             return
         args = (str(UUID(str(installation))), str(identity), str(session), digest, category, tag, private, time.monotonic())
         if private:  # The private test already runs in its own background task.
-            _process(*args)
+            _process(*args, test_sound=test_sound)
         elif _slots.acquire(blocking=False):
             try:
                 future = _workers.submit(_process, *args)
