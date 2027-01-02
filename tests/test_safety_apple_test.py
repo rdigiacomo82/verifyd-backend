@@ -173,11 +173,13 @@ class AppleDeviceTest(unittest.TestCase):
             self.assertEqual(request.kwargs["headers"]["apns-id"], meta["test_id"])
             self.assertEqual(event.args[-2:], (meta["kind"], "safety-test-" + meta["test_id"]))
             self.assertTrue(event.kwargs["private"])
+            self.assertEqual(event.kwargs["test_sound"], request.kwargs["json"]["aps"]["sound"])
 
     def test_reject_arbitrary_targets_payloads_digests_and_kinds(self):
         for invalid in ({"kind": "message"}, {"installation": "858C66AD"}, {"token_digest": "A"*64},
                         {"token_digest": "a"*63}, {"token": TOKEN}, {"recipients": [OTHER]},
                         {"school": "abc"}, {"identity_id": "user-a"}, {"delay_seconds": 2},
+                        {"test_sound": "other.wav"}, {"sound": "other.wav"},
                         {"body": "custom"}, {"transport": "apns-sandbox"}):
             with self.subTest(invalid=tuple(invalid)), self.assertRaises(ValidationError):
                 native.AppleTest(**{**REQUEST, "kind": "urgent", **invalid})
@@ -268,8 +270,10 @@ class AppleDeviceTest(unittest.TestCase):
             self.post.reset_mock()
             self.post.side_effect = [outcome]
             self.queue()
-            with self.assertLogs(native.log, level="INFO") as logs:
+            with self.assertLogs(native.log, level="INFO") as logs, \
+                    patch.object(native.live_activity, "after_alert") as activity:
                 self.run_task()
+            activity.assert_not_called()
             self.assertNotIn(TOKEN, repr(logs.output))
             self.assertNotIn("synthetic", repr(logs.output))
             self.assertRegex(repr(logs.output), r"result=rejected|error=ReadTimeout")

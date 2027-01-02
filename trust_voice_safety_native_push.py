@@ -374,7 +374,10 @@ def _send_apple_test(body, owner, test_id, queued_at):
             log.info("Safety private Apple test APNs id=%s kind=%s status=%d result=%s",
                      test_id, body.kind, response.status_code, "accepted" if response.is_success else "rejected")
             if response.is_success:
-                live_activity.after_alert(body.installation, *owner, body.token_digest, body.kind, tag, private=True)
+                # Only this device-bound diagnostic asks ActivityKit to play the same
+                # bundled tone. Keep the ordinary Watch alert and its sound intact.
+                live_activity.after_alert(body.installation, *owner, body.token_digest, body.kind, tag,
+                                          private=True, test_sound=aps["sound"])
     except Exception as exc:
         # No URLs, tokens, APNs response body, handles or school data in logs.
         log.warning("Safety private Apple test failed id=%s error=%s", test_id, type(exc).__name__)
